@@ -332,10 +332,38 @@ def build_audio_track(song_paths, output_path):
     if result.returncode != 0 or not os.path.exists(output_path):
         raise Exception("FFmpeg lỗi khi nối audio.")
 
-def _frame_filter(idx, w, h, in_label, out_label):
+def _num_bc(bc, key, default, lo, hi):
+    try: v = float((bc or {}).get(key, default))
+    except Exception: v = float(default)
+    return max(lo, min(hi, v))
+
+def _frame_filter(idx, w, h, in_label, out_label, bo_cuc=None):
     """Phóng khung PNG cho khớp khung hình rồi đè lên video, làm CHUNG 1 lần trong filter_complex
     (không cần thêm lượt render riêng -> không tốn thêm thời gian)."""
-    return f"[{idx}:v]scale={w}:{h},format=rgba[frm];[{in_label}][frm]overlay=0:0:shortest=1[{out_label}]"
+    # Bố cục khung: tâm khung nằm ở (khung_x %, khung_y %) của video, cỡ khung = khung_scale % (mặc định 50/50/100 = phủ kín như cũ)
+    ks = _num_bc(bo_cuc, 'khung_scale', 100, 20, 300) / 100.0
+    kx = _num_bc(bo_cuc, 'khung_x', 50, -100, 200) / 100.0
+    ky = _num_bc(bo_cuc, 'khung_y', 50, -100, 200) / 100.0
+    fw, fh = max(2, int(w * ks) // 2 * 2), max(2, int(h * ks) // 2 * 2)
+    x = f"main_w*{kx:.4f}-overlay_w/2"
+    y = f"main_h*{ky:.4f}-overlay_h/2"
+    return f"[{idx}:v]scale={fw}:{fh},format=rgba[frm];[{in_label}][frm]overlay={x}:{y}:shortest=1[{out_label}]"
+
+def _logo_filter(idx, w, in_label, out_label, pos="tr", pct=12, bo_cuc=None):
+    """Đè logo kênh (đã thu nhỏ theo % chiều rộng video) vào 1 trong 4 góc, làm CHUNG 1 lượt ffmpeg."""
+    try: pct = float(pct)
+    except Exception: pct = 12.0
+    lw = max(16, int(w * max(1.0, min(60.0, pct)) / 100.0) // 2 * 2)
+    m = max(6, int(w * 0.02))
+    x = f"{m}" if pos in ("tl", "bl") else f"main_w-overlay_w-{m}"
+    y = f"{m}" if pos in ("tl", "tr") else f"main_h-overlay_h-{m}"
+    if bo_cuc and bo_cuc.get('logo_tuy_chinh'):
+        # Vị trí tự chỉnh: tâm logo ở (logo_x %, logo_y %) của video, luôn giữ logo nằm trọn trong khung hình
+        lx = _num_bc(bo_cuc, 'logo_x', 90, 0, 100) / 100.0
+        ly = _num_bc(bo_cuc, 'logo_y', 10, 0, 100) / 100.0
+        x = f"min(max(main_w*{lx:.4f}-overlay_w/2\\,0)\\,main_w-overlay_w)"
+        y = f"min(max(main_h*{ly:.4f}-overlay_h/2\\,0)\\,main_h-overlay_h)"
+    return f"[{idx}:v]scale={lw}:-1,format=rgba[lgo];[{in_label}][lgo]overlay={x}:{y}:shortest=1[{out_label}]"
 
 def build_normalized_clip(input_path, target_size, fps, v_speed, output_path, chat_luong, update_status_func=None, index=0, ten_hien_thi="", file_khung=""):
     """Chuẩn hoá 1 clip đơn lẻ (dùng cho intro/outro): resize + fps + tốc độ, không hiệu ứng."""
@@ -374,7 +402,7 @@ def build_bridge(path_a, path_b, hieu_ung, T, fps, output_path, chat_luong, upda
     run_ffmpeg_gpu_first([path_a, path_b], fc, "[outv]", output_path, fps, chat_luong, update_status_func, index, total, ten_hien_thi)
     return get_video_duration(output_path)
 
-def build_phoi_video(segments, target_size, fps, v_speed, hieu_ung, T, output_path, chat_luong, update_status_func=None, index=0, ten_hien_thi="", file_khung="", loop_mode=False):
+def build_phoi_video(segments, target_size, fps, v_speed, hieu_ung, T, output_path, chat_luong, update_status_func=None, index=0, ten_hien_thi="", file_khung="", loop_mode=False, file_logo="", logo_pos="tr", logo_size=12, bo_cuc=None):
     """
     Nối nhiều clip lại (segments) kèm hiệu ứng chuyển cảnh, toàn bộ bằng filter native của ffmpeg
     (scale/xfade/fade/concat) thay vì MoviePy -> ram nhẹ hơn hẳn. Bước encode cuối ưu tiên GPU (NVENC).
@@ -453,9 +481,15 @@ def build_phoi_video(segments, target_size, fps, v_speed, hieu_ung, T, output_pa
 
     # Đè khung PNG ngay trong cùng 1 lượt ffmpeg (sau chuyển cảnh nên khung đứng yên xuyên suốt)
     if file_khung:
-        filter_lines.append(_frame_filter(n, w, h, final_label, "outk"))
+        filter_lines.append(_frame_filter(n, w, h, final_label, "outk", bo_cuc))
         inputs.append((file_khung, ["-loop", "1"]))
         final_label = "outk"
+
+    # Logo kênh nằm trên cùng (đè lên cả khung PNG)
+    if file_logo:
+        filter_lines.append(_logo_filter(len(inputs), w, final_label, "outl", logo_pos, logo_size, bo_cuc))
+        inputs.append((file_logo, ["-loop", "1"]))
+        final_label = "outl"
 
     filter_complex = ";".join(filter_lines)
     run_ffmpeg_gpu_first(inputs, filter_complex, f"[{final_label}]", output_path, fps, chat_luong, update_status_func, index, total_dur_est, ten_hien_thi)
@@ -762,9 +796,9 @@ def _nhan_dien_whisper(song_path, ngon_ngu, model_size, nhan, on_pct=None):
         if on_pct and total > 0:
             on_pct(min(99.0, seg.end / total * 100.0))
         # bỏ đoạn nhạc không lời bị Whisper "ảo giác" ra chữ
-        if (getattr(seg, 'no_speech_prob', 0) or 0) > 0.8 and (getattr(seg, 'avg_logprob', 0) or 0) < -1.0:
+        if (getattr(seg, 'no_speech_prob', 0) or 0) > 0.92 and (getattr(seg, 'avg_logprob', 0) or 0) < -1.3:
             continue
-        if (getattr(seg, 'compression_ratio', 0) or 0) > 2.4:
+        if (getattr(seg, 'compression_ratio', 0) or 0) > 3.0:
             continue
         words = []
         for w in (getattr(seg, 'words', None) or []):
@@ -1057,6 +1091,12 @@ def tao_ass(all_lines, cfg, w, h, ass_path):
     align, mv = {'duoi': (2, int(h * 0.07)), 'giua': (5, 0), 'tren': (8, int(h * 0.07))}.get(cfg.get('vi_tri', 'duoi'), (2, int(h * 0.07)))
     mx = int(w * 0.06)
     ax, ay = w // 2, {2: h - mv, 5: h // 2, 8: mv}[align]
+    lyric_tuy_chinh = cfg.get('lyric_x') is not None and cfg.get('lyric_y') is not None
+    if lyric_tuy_chinh:
+        # Vị trí tự chỉnh: tâm dòng lời nằm ở (lyric_x %, lyric_y %) của khung hình
+        align = 5
+        ax = int(w * max(0.0, min(100.0, float(cfg['lyric_x']))) / 100.0)
+        ay = int(h * max(0.0, min(100.0, float(cfg['lyric_y']))) / 100.0)
     font = cfg.get('font') or 'Arial'
     primary = _ass_mau(fill_hl)
     secondary = _ass_mau(fill_chua if hu != 'line' else fill_hl)
@@ -1083,7 +1123,13 @@ def tao_ass(all_lines, cfg, w, h, ass_path):
     for i, words in enumerate(lines):
         fs, le = words[0][0], words[-1][1]
         nxt_fs = lines[i + 1][0][0] if i + 1 < n else None
-        end = le + TAIL if nxt_fs is None else min(le + TAIL, nxt_fs)
+        # Giữ câu đang hát hiện cho tới khi câu sau sắp vào (không chớp tắt giữa 2 câu); chỉ ẩn khi có đoạn nghỉ/nhạc dài
+        if nxt_fs is None:
+            end = le + TAIL + 1.0
+        elif nxt_fs - le <= 6.0:
+            end = min(max(le + TAIL, nxt_fs - LEAD), nxt_fs)
+        else:
+            end = le + 1.5
         end = max(end, fs + 0.3)
         start = max(prev_end, fs - LEAD)
         if end - start < 0.2:
@@ -1114,6 +1160,11 @@ def tao_ass(all_lines, cfg, w, h, ass_path):
             hd += '\\fad(120,200)\\fscx140\\fscy140\\t(0,300,\\fscx100\\fscy100)'
         elif vao == 'nhoe':
             hd += '\\fad(100,200)\\blur14\\t(0,350,\\blur' + str(blur0) + ')'
+
+        if lyric_tuy_chinh:
+            hd = '\\an5' + hd
+            if vao not in ('up', 'down', 'left', 'right'):
+                hd += f'\\pos({ax},{ay})'
 
         txt, cur_cs = [], 0
         for k, (ws, we, tx) in enumerate(words):
@@ -1291,6 +1342,90 @@ def tao_preview_loi(cfg, text, video_path=''):
     return False, "ffmpeg không dựng được bản xem thử: " + loi
 
 
+def tao_preview_tong(cfg, text, video_path='', khung='', logo='', logo_pos='tr', logo_size=12, bo_cuc=None, tag='pv'):
+    """Dựng bản XEM TRƯỚC TỔNG HỢP đúng như khi render: video nền + khung PNG + logo (+ lời nếu bật).
+    Không bật lời -> ảnh tĩnh (rất nhanh). Có lời -> clip ngắn tự lặp.
+    Trả về (True, đường_dẫn, 'img'|'video') hoặc (False, thông_báo_lỗi, '')."""
+    import time as _t
+    flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+    pw, ph = 800, 450
+    co_video = bool(video_path) and os.path.exists(video_path)
+    if co_video:
+        w0, h0 = lay_kich_thuoc_video(video_path)
+        if w0 and h0:
+            sc = min(1.0, 800.0 / max(w0, h0))
+            pw, ph = max(2, int(w0 * sc) // 2 * 2), max(2, int(h0 * sc) // 2 * 2)
+        else:
+            co_video = False
+    khung_ok = khung if (khung and os.path.exists(khung)) else ''
+    logo_ok = logo if (logo and os.path.exists(logo)) else ''
+    co_loi = bool(cfg)
+    if co_loi and not ffmpeg_co_loc_ass():
+        return False, "Bản ffmpeg đang dùng không có bộ lọc 'ass' (libass) nên không dựng được lời.", ''
+
+    os.makedirs(PREVIEW_DIR, exist_ok=True)
+    for f in os.listdir(PREVIEW_DIR):
+        if f.startswith(tag + '_'):
+            try: os.remove(os.path.join(PREVIEW_DIR, f))
+            except Exception: pass
+    stamp = int(_t.time() * 1000)
+    ass_name = f"{tag}_{stamp}.ass"
+    out_name = f"{tag}_{stamp}.mp4" if co_loi else f"{tag}_{stamp}.jpg"
+
+    tong = 6.0
+    if co_loi:
+        dong = [l.strip() for l in (text or '').splitlines() if l.strip()][:3]
+        if not dong:
+            dong = ["Em ơi đừng đi xa anh nhé", "Mình cùng nhau hát khúc ca này"]
+        lines, t = [], 0.5
+        for l in dong:
+            toks = l.split()
+            d = max(2.0, 0.42 * len(toks))
+            lines.append(_chia_thoi_gian(toks, t, t + d))
+            t += d + 0.15
+        tong = min(14.0, max(4.0, t + 0.9))
+        cfg2 = dict(cfg); cfg2['lech'] = 0
+        tao_ass(lines, cfg2, pw, ph, os.path.join(PREVIEW_DIR, ass_name))
+
+    if co_video:
+        inputs = ["-stream_loop", "-1", "-i", os.path.abspath(video_path)]
+    else:
+        inputs = ["-f", "lavfi", "-i", f"color=c=0x1e293b:s={pw}x{ph}:r=30"]
+    fc = f"[0:v]scale={pw}:{ph},setsar=1,format=yuv420p[b0]"
+    label, idx = "b0", 1
+    if khung_ok:
+        fc += ";" + _frame_filter(idx, pw, ph, label, "b1", bo_cuc)
+        inputs += ["-loop", "1", "-i", os.path.abspath(khung_ok)]
+        label, idx = "b1", idx + 1
+    if logo_ok:
+        fc += ";" + _logo_filter(idx, pw, label, "b2", logo_pos, logo_size, bo_cuc)
+        inputs += ["-loop", "1", "-i", os.path.abspath(logo_ok)]
+        label, idx = "b2", idx + 1
+
+    fd = chon_fontsdir(cfg.get('font')) if co_loi else ''
+    thu = ([fd, ''] if fd else ['']) if co_loi else ['']
+    loi = ''
+    for dd in thu:
+        if co_loi:
+            fc2 = fc + f";[{label}]{_vf_ass(ass_name, dd)}[outv]"
+        else:
+            fc2 = fc + f";[{label}]null[outv]"
+        cmd = [FFMPEG_EXE, "-y", "-nostdin"] + inputs + ["-filter_complex", fc2, "-map", "[outv]"]
+        if co_loi:
+            cmd += ["-t", f"{tong:.2f}", "-an", "-pix_fmt", "yuv420p", "-r", "30", "-c:v", "libx264",
+                    "-preset", "ultrafast", "-crf", "23", "-movflags", "+faststart", out_name]
+        else:
+            cmd += ["-frames:v", "1", "-q:v", "3", out_name]
+        try:
+            r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags, cwd=os.path.abspath(PREVIEW_DIR))
+        except Exception as e:
+            loi = str(e)[:300]; continue
+        if r.returncode == 0 and os.path.exists(os.path.join(PREVIEW_DIR, out_name)):
+            return True, os.path.join(PREVIEW_DIR, out_name), ('video' if co_loi else 'img')
+        loi = r.stderr.decode(errors='ignore')[-300:]
+    return False, "ffmpeg không dựng được bản xem trước: " + loi, ''
+
+
 def tao_thumb_mot(ten, p, ds_font):
     # Ảnh minh hoạ 1 kiểu chữ (chữ "Hôm nay" đang hát dở), lưu cache theo nội dung kiểu nên chỉ dựng 1 lần.
     import hashlib as _h, json as _j
@@ -1384,7 +1519,7 @@ def fmt_mmss(total):
     m, sec = divmod(rest, 60)
     return f"{h}:{m:02d}:{sec:02d}" if h else f"{m:02d}:{sec:02d}"
 
-def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, ds_nhac_suno, file_intro, file_outro, target_seconds, output_dir, hieu_ung, tg_hieu_ung, v_speed, che_do_nhac, chat_luong, update_status_func=None, index=0, file_khung="", che_do_video="gop", cfg_loi=None, ds_nhac_chuan=None):
+def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, ds_nhac_suno, file_intro, file_outro, target_seconds, output_dir, hieu_ung, tg_hieu_ung, v_speed, che_do_nhac, chat_luong, update_status_func=None, index=0, file_khung="", che_do_video="gop", cfg_loi=None, ds_nhac_chuan=None, file_logo="", logo_pos="tr", logo_size=12, bo_cuc=None):
     project_temp = None
     try:
         flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
@@ -1553,6 +1688,14 @@ def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, d
             else:
                 print(f"⚠️ [DỰ ÁN {safe_name}] Không tìm thấy file khung PNG, bỏ qua.")
 
+        file_logo_ok = ""
+        if file_logo:
+            if os.path.exists(file_logo):
+                file_logo_ok = file_logo
+                print(f"🏷️ [DỰ ÁN {safe_name}] Dùng logo kênh (chỉ video nền): {os.path.basename(file_logo)}")
+            else:
+                print(f"⚠️ [DỰ ÁN {safe_name}] Không tìm thấy file logo, bỏ qua.")
+
         T = tg_hieu_ung
         seg_durs_est = []
         for seg in segments:
@@ -1574,9 +1717,9 @@ def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, d
         stage_video = _stage_status(update_status_func, _map(5), _map(65))
         if che_do_video == 'xuyen_suot':
             # Dựng 1 "đơn vị lặp" có chuyển cảnh ngay điểm nối đầu-cuối, sau đó lặp bằng concat copy -> rất nhanh
-            phoi_dur = build_phoi_video([{"path": ds_video_hop_le[0], "trim": None}], target_size, chung_fps, v_speed, hieu_ung, T, F_PHOI, chat_luong, stage_video, index, safe_name, file_khung_ok, loop_mode=True)
+            phoi_dur = build_phoi_video([{"path": ds_video_hop_le[0], "trim": None}], target_size, chung_fps, v_speed, hieu_ung, T, F_PHOI, chat_luong, stage_video, index, safe_name, file_khung_ok, loop_mode=True, file_logo=file_logo_ok, logo_pos=logo_pos, logo_size=logo_size, bo_cuc=bo_cuc)
         else:
-            phoi_dur = build_phoi_video(segments, target_size, chung_fps, v_speed, hieu_ung, T, F_PHOI, chat_luong, stage_video, index, safe_name, file_khung_ok)
+            phoi_dur = build_phoi_video(segments, target_size, chung_fps, v_speed, hieu_ung, T, F_PHOI, chat_luong, stage_video, index, safe_name, file_khung_ok, file_logo=file_logo_ok, logo_pos=logo_pos, logo_size=logo_size, bo_cuc=bo_cuc)
         print(f"✅ [DỰ ÁN {safe_name}] Dựng xong video nền, thời lượng {phoi_dur:.1f}s")
         gc.collect()
 
@@ -1759,9 +1902,9 @@ def quet_nhac_trong_thu_muc(folder):
     return files
 
 STATE_KEY = {'video': 'ds_video', 'nhac_hay': 'ds_nhac_hay', 'nhac_chuan': 'ds_nhac_chuan', 'nhac_thuong': 'ds_nhac_thuong', 'nhac_suno': 'ds_nhac_suno',
-             'intro': 'file_intro', 'outro': 'file_outro', 'khung': 'file_khung', 'video_don': 'video_don', 'video_auto': 'ds_video'}
+             'intro': 'file_intro', 'outro': 'file_outro', 'khung': 'ds_khung', 'logo': 'file_logo', 'video_don': 'video_don', 'video_auto': 'ds_video'}
 app_state = {
-    'ds_video': [], 'ds_nhac_hay': [], 'ds_nhac_chuan': [], 'ds_nhac_thuong': [], 'ds_nhac_suno': [], 'file_intro': "", 'file_outro': "", 'file_khung': "", 'video_don': [],
+    'ds_video': [], 'ds_nhac_hay': [], 'ds_nhac_chuan': [], 'ds_nhac_thuong': [], 'ds_nhac_suno': [], 'file_intro': "", 'file_outro': "", 'ds_khung': [], 'khung_hang_doi': [], 'khung_cuoi': "", 'file_logo': "", 'logo_pos': 'tr', 'logo_size': 12, 'video_don': [],
     'output_dir': os.path.abspath(os.path.join(WORKSPACE_DIR, "Output")),
     'hang_doi': [], 'is_rendering': False
 }
@@ -1797,11 +1940,11 @@ def _drain_log_queue():
         pass
 
 # ===== BẮT ĐẦU: HỆ THỐNG CẬP NHẬT =====
-import time, json, hashlib, asyncio, webbrowser
+import time, json, hashlib, asyncio, webbrowser, copy
 import urllib.request
 from urllib.parse import urljoin
 
-APP_VERSION = "8.1.0"
+APP_VERSION = "8.3.0"
 # Link tới file version.json trên mạng (xem hướng dẫn: GitHub raw / hosting bất kỳ, phải là HTTPS)
 UPDATE_URL = "https://raw.githubusercontent.com/duongcamphong/renstudio/main/version.json"
 LAUNCHER_VERSION = int(os.environ.get('RSP_LAUNCHER_VERSION', '999'))   # 999 = chạy từ mã nguồn
@@ -1885,11 +2028,144 @@ def tat_phan_mem():
     ui.notify('Đang tắt hệ thống...', type='info', position='top')
     os._exit(0)
 
+
+VT_LOI_MAC_DINH = {'duoi': (50, 90), 'giua': (50, 50), 'tren': (50, 8)}
+VT_LOGO_GOC = {'tl': (8, 10), 'tr': (92, 10), 'bl': (8, 90), 'br': (92, 90)}
+
+def bc_mac_dinh():
+    return {'loi': None, 'logo': None, 'khung': [50.0, 50.0, 100.0], 'loi_size': None, 'logo_size': None}
+
+def tinh_handles(bc, vi_tri_loi, co_chu, show_loi, logo_file, logo_pos, logo_size, co_khung):
+    """Dữ liệu các chấm kéo thả trên bản xem trước (x, y, size tính theo % khung hình)."""
+    loi = bc.get('loi') or VT_LOI_MAC_DINH.get(vi_tri_loi, (50, 90))
+    lg = bc.get('logo') or VT_LOGO_GOC.get(logo_pos, (92, 10))
+    kh = bc.get('khung') or [50.0, 50.0, 100.0]
+    co_logo = bool(logo_file) and os.path.exists(logo_file)
+    try: ls = float(bc.get('logo_size') or logo_size or 12)
+    except Exception: ls = 12.0
+    try: cc = float(bc.get('loi_size') or co_chu or 6.0)
+    except Exception: cc = 6.0
+    return {'loi': {'x': loi[0], 'y': loi[1], 'size': cc, 'show': bool(show_loi)},
+            'logo': {'x': lg[0], 'y': lg[1], 'size': ls, 'show': co_logo},
+            'khung': {'x': kh[0], 'y': kh[1], 's': kh[2], 'show': bool(co_khung)}}
+
+def bo_cuc_tu_bc(bc):
+    lg, kh = bc.get('logo'), bc.get('khung') or [50.0, 50.0, 100.0]
+    return {'logo_tuy_chinh': lg is not None, 'logo_x': float(lg[0]) if lg else 90.0, 'logo_y': float(lg[1]) if lg else 10.0,
+            'khung_x': float(kh[0]), 'khung_y': float(kh[1]), 'khung_scale': float(kh[2])}
+
+def ap_bc_vao_du_an(d):
+    """Ghi vị trí/cỡ đã kéo thả của 1 video trong hàng đợi vào các thông số sẽ dùng khi render."""
+    bc = d.get('bc_state') or bc_mac_dinh()
+    d['bo_cuc'] = bo_cuc_tu_bc(bc)
+    if bc.get('logo_size'):
+        d['logo_size'] = bc['logo_size']
+    cfg = d.get('cfg_loi')
+    if cfg:
+        if bc.get('loi'):
+            cfg['lyric_x'], cfg['lyric_y'] = float(bc['loi'][0]), float(bc['loi'][1])
+        else:
+            cfg.pop('lyric_x', None); cfg.pop('lyric_y', None)
+        if bc.get('loi_size'):
+            cfg['co_chu'] = float(bc['loi_size'])
+
 @ui.page('/')
 def main_page():
     global log_console
+    bc_state = bc_mac_dinh()   # vị trí kéo thả: lời/logo = [x%, y%] (None = mặc định), khung = [x%, y%, cỡ%], loi_size = cỡ chữ (% chiều cao)
     ui.colors(primary='#3b82f6', secondary='#6366f1', accent='#f43f5e', dark='#0f172a', positive='#10b981', negative='#ef4444')
     
+    ui.add_head_html('''
+        <script>
+        (function(){
+          var P = {}, DRAG = null;
+          var COL = {loi:['Lời','#f472b6'], logo:['Logo','#22d3ee'], khung:['Khung','#fbbf24']};
+          var LIM = {loi:[2,16,0.5], logo:[3,50,1], khung:[30,200,5]};
+          function clamp(v,a,b){ return Math.max(a, Math.min(b, v)); }
+          function wrapEl(id){ return document.getElementById(id==='main' ? 'rsp-pv-wrap' : 'rsp-pv-wrap-'+id); }
+          function rect(id){
+            var w = wrapEl(id); if(!w) return null;
+            var br = w.getBoundingClientRect(); if(br.width < 10 || br.height < 10) return null;
+            var cL = br.left, cT = br.top, cR = br.right, cB = br.bottom, p = w.parentElement;
+            while(p && p !== document.body){
+              var cs = getComputedStyle(p);
+              if(/(auto|scroll|hidden|clip)/.test(cs.overflow + ' ' + cs.overflowX + ' ' + cs.overflowY)){
+                var q = p.getBoundingClientRect(); cL = Math.max(cL,q.left); cT = Math.max(cT,q.top); cR = Math.min(cR,q.right); cB = Math.min(cB,q.bottom);
+              }
+              p = p.parentElement;
+            }
+            if(cR - cL < 10 || cB - cT < 10) return null;
+            var nw = 0, nh = 0, els = w.querySelectorAll('img,video');
+            for (var i=0;i<els.length;i++){ var c = els[i]; if(getComputedStyle(c).display === 'none') continue;
+              nw = c.naturalWidth || c.videoWidth || 0; nh = c.naturalHeight || c.videoHeight || 0; if(nw && nh) break; }
+            if(!nw || !nh){ nw = 16; nh = 9; }
+            var s = Math.min(br.width/nw, br.height/nh), cw = nw*s, ch = nh*s;
+            return {l: br.left + (br.width-cw)/2, t: br.top + (br.height-ch)/2, w: cw, h: ch, cL:cL, cT:cT, cR:cR, cB:cB};
+          }
+          function send(d){ var b = document.getElementById('rsp-bridge'); if(b) b.dispatchEvent(new CustomEvent('rsp_drag', {detail: d})); }
+          function sizeKey(k){ return k === 'khung' ? 's' : 'size'; }
+          function mk(id, k, kind){
+            var e = document.createElement('div');
+            var isR = (kind === 'r');
+            if(isR){
+              e.textContent = '⤡';
+              e.style.cssText = 'position:fixed;z-index:9999;transform:translate(-50%,-50%);width:18px;height:18px;line-height:16px;text-align:center;border-radius:4px;font:700 12px Inter,sans-serif;color:#0f172a;cursor:nwse-resize;user-select:none;touch-action:none;box-shadow:0 2px 6px rgba(0,0,0,.6);border:2px solid #fff;background:'+COL[k][1];
+              e.title = 'Kéo để phóng to / thu nhỏ ' + (k==='loi' ? 'chữ' : k==='logo' ? 'logo' : 'khung');
+            } else {
+              e.textContent = COL[k][0];
+              e.style.cssText = 'position:fixed;z-index:9999;transform:translate(-50%,-50%);padding:2px 8px;border-radius:999px;font:700 11px Inter,sans-serif;color:#0f172a;cursor:grab;user-select:none;touch-action:none;box-shadow:0 2px 8px rgba(0,0,0,.6);border:2px solid #fff;background:'+COL[k][1];
+              e.title = 'Kéo để dời';
+            }
+            e.addEventListener('pointerdown', function(ev){ DRAG = {id:id, k:k, kind:kind}; e.setPointerCapture(ev.pointerId); ev.preventDefault(); });
+            e.addEventListener('pointermove', function(ev){
+              if(!DRAG || DRAG.id !== id || DRAG.k !== k || DRAG.kind !== kind) return;
+              var pn = P[id], r = rect(id); if(!pn || !pn.cfg || !r) return; var c = pn.cfg[k];
+              if(!isR){
+                c.x = clamp((ev.clientX - r.l)/r.w*100, 0, 100); c.y = clamp((ev.clientY - r.t)/r.h*100, 0, 100);
+              } else {
+                var cx = r.l + c.x/100*r.w, cy = r.t + c.y/100*r.h, lim = LIM[k];
+                if(k === 'khung') c.s = clamp(Math.round(Math.max(Math.abs(ev.clientX-cx)/r.w, Math.abs(ev.clientY-cy)/r.h)*200), lim[0], lim[1]);
+                else if(k === 'logo') c.size = clamp(Math.round(Math.abs(ev.clientX-cx)/r.w*200), lim[0], lim[1]);
+                else c.size = clamp(Math.round((ev.clientY-cy)/r.h*100/1.2*2)/2, lim[0], lim[1]);
+              }
+              layout(id);
+            });
+            function end(ev){
+              if(!DRAG || DRAG.id !== id || DRAG.k !== k || DRAG.kind !== kind) return; DRAG = null;
+              var pn = P[id]; if(!pn || !pn.cfg) return; var c = pn.cfg[k], d = {id:id, k:k};
+              if(!isR){ d.x = c.x; d.y = c.y; } else { d[sizeKey(k)] = c[sizeKey(k)]; }
+              send(d);
+            }
+            e.addEventListener('pointerup', end); e.addEventListener('pointercancel', end);
+            document.body.appendChild(e); return e;
+          }
+          function layout(id){
+            var pn = P[id]; if(!pn) return; var r = pn.cfg ? rect(id) : null;
+            for (var k in COL){
+              var hs = pn.H[k], c = pn.cfg ? pn.cfg[k] : null;
+              if(!hs){ if(!c) continue; hs = pn.H[k] = {m: mk(id,k,'m')}; }
+              if(!c || !c.show || !r){ hs.m.style.display = 'none'; continue; }
+              var cx = r.l + c.x/100*r.w, cy = r.t + c.y/100*r.h;
+              var inside = cx >= r.cL && cx <= r.cR && cy >= r.cT && cy <= r.cB;
+              hs.m.style.display = inside ? 'block' : 'none';
+              hs.m.style.left = cx + 'px'; hs.m.style.top = cy + 'px';
+            }
+          }
+          function layoutAll(){ for (var id in P) layout(id); }
+          window.rspSet = function(c, id){
+            id = id || 'main'; var pn = P[id] || (P[id] = {cfg:null, H:{}});
+            if(DRAG && DRAG.id === id) return;
+            pn.cfg = c; layout(id);
+          };
+          window.rspClearQ = function(){
+            for (var id in P){ if(id === 'main') continue;
+              for (var k in P[id].H){ P[id].H[k].m.remove(); }
+              delete P[id]; }
+          };
+          window.addEventListener('resize', layoutAll); window.addEventListener('scroll', layoutAll, true);
+        })();
+        </script>
+''')
     ui.add_head_html('''
         <style>
         @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
@@ -1998,6 +2274,51 @@ def main_page():
         </style>
     ''')
 
+    ui.add_head_html('''
+        <style>
+        :root { --pv-h: clamp(230px, 34vh, 480px); }
+        body {
+            background:
+                radial-gradient(1100px 520px at 8% -8%, rgba(59,130,246,.20), transparent 60%),
+                radial-gradient(900px 480px at 100% 0%, rgba(99,102,241,.18), transparent 55%),
+                #0b1220 !important;
+        }
+        .app-header { background: linear-gradient(90deg, rgba(30,41,59,.96), rgba(23,33,56,.96)); border-bottom: 1px solid rgba(71,85,105,.6); backdrop-filter: blur(6px); }
+        .logo-badge { width: 40px; height: 40px; border-radius: 12px; display: flex; align-items: center; justify-content: center;
+            background: linear-gradient(135deg, #3b82f6, #8b5cf6); box-shadow: 0 6px 18px rgba(99,102,241,.45); }
+        .app-title { font-size: 17px; font-weight: 800; letter-spacing: 2.5px; line-height: 1.1;
+            background: linear-gradient(90deg, #93c5fd, #c4b5fd); -webkit-background-clip: text; background-clip: text; color: transparent; }
+        .ver-pill { font-size: 11px; font-weight: 700; letter-spacing: 1.5px; padding: 4px 12px; border-radius: 999px;
+            color: #93c5fd; background: rgba(59,130,246,.12); border: 1px solid rgba(96,165,250,.35); }
+        .btn-update { border-radius: 999px !important; }
+        .marquee-container { background: rgba(15,23,42,.85); border-bottom: 1px solid rgba(51,65,85,.7); padding: 6px 0; box-shadow: none; }
+        .marquee-content { animation-duration: 55s; font-size: 12.5px; font-weight: 500; letter-spacing: .3px; color: #7dd3fc; }
+        .pro-card { background: linear-gradient(180deg, rgba(30,41,59,.94), rgba(22,32,50,.94)) !important; border: 1px solid rgba(71,85,105,.55) !important;
+            border-radius: 18px !important; box-shadow: 0 14px 32px -14px rgba(0,0,0,.65), inset 0 1px 0 rgba(255,255,255,.04) !important; }
+        .pro-card:hover { border-color: rgba(96,165,250,.45) !important; }
+        .step-badge { width: 28px; height: 28px; border-radius: 9px; display: flex; align-items: center; justify-content: center;
+            font-size: 13px; font-weight: 800; color: #fff; background: linear-gradient(135deg, #3b82f6, #6366f1); box-shadow: 0 4px 12px rgba(59,130,246,.4); }
+        .list-row { border-radius: 12px; }
+        .btn-main { border-radius: 12px !important; letter-spacing: .5px; }
+
+        /* ===== Bố cục toàn màn hình: màn rộng = 3 cột, vừa = 2 cột, hẹp = 1 cột ===== */
+        .rsp-main { display: grid !important; grid-template-columns: repeat(3, minmax(0, 1fr)); grid-template-rows: minmax(0, 1fr);
+            max-width: 2400px; gap: 20px; padding: 18px 22px 16px; }
+        .rsp-left { display: contents; }
+        .rsp-col { padding-right: 6px; }
+        .rsp-log { flex: 0 0 210px !important; }
+        @media (max-width: 1499px) {
+            .rsp-main { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; padding: 14px 14px 10px; }
+            .rsp-left { display: flex; flex-direction: column; gap: 16px; min-height: 0; overflow-y: auto; padding-right: 6px; }
+            .rsp-left > .rsp-col { flex: 0 0 auto; overflow: visible; padding-right: 0; }
+        }
+        @media (max-width: 980px) {
+            .rsp-main { display: flex !important; flex-direction: column; overflow-y: auto; }
+            .rsp-left { overflow: visible; padding-right: 0; flex: 0 0 auto; }
+        }
+        </style>
+    ''')
+
     # ---------- CẬP NHẬT PHẦN MỀM ----------
     up_state = {'m': None, 'full': False}
     with ui.dialog() as dlg_up, ui.card().classes('pro-card p-6 min-w-[460px] max-w-[580px]'):
@@ -2065,21 +2386,24 @@ def main_page():
         await asyncio.sleep(1.5)
         khoi_dong_lai_app()
 
-    with ui.row().classes('w-full shrink-0 min-h-[56px] py-2 bg-[#1e293b] border-b border-[#334155] items-center justify-between px-4 sm:px-8 gap-2 flex-nowrap'):
+    with ui.row().classes('app-header w-full shrink-0 min-h-[64px] py-2 items-center justify-between px-4 sm:px-8 gap-2 flex-nowrap'):
         with ui.row().classes('items-center gap-3 flex-nowrap'):
-            ui.icon('rocket_launch', size='sm', color='blue-400')
-            ui.label('RENDER STUDIO PRO').classes('text-lg text-glow whitespace-nowrap')
+            with ui.element('div').classes('logo-badge'):
+                ui.icon('movie_filter', size='sm').classes('text-white')
+            with ui.column().classes('gap-0'):
+                ui.label('RENDER STUDIO PRO').classes('app-title whitespace-nowrap')
+                ui.label('Dựng video nhạc hàng loạt • Lời karaoke • Xuất bằng GPU').classes('hidden sm:block text-[11px] text-slate-400 whitespace-nowrap')
         with ui.row().classes('items-center gap-3 flex-nowrap'):
-            ui.label(f'V{APP_VERSION} (SUNO AI FILLER 🤖)').classes('hidden md:block text-[11px] font-bold tracking-widest px-3 py-1 bg-[#0f172a] text-blue-400 border border-blue-500/30 rounded whitespace-nowrap')
-            btn_update = ui.button('Cập nhật', icon='system_update', on_click=lambda: kiem_tra_cap_nhat_ui(True)).props('unelevated dense no-caps size=sm color=primary').classes('px-3')
+            ui.label(f'V{APP_VERSION}').classes('hidden md:block ver-pill whitespace-nowrap')
+            btn_update = ui.button('Cập nhật', icon='system_update', on_click=lambda: kiem_tra_cap_nhat_ui(True)).props('unelevated dense no-caps size=sm color=primary').classes('px-3 btn-update')
             ui.button(icon='close', on_click=tat_phan_mem).props('flat round size="sm"').classes('text-slate-400 hover:bg-red-500/20 hover:text-red-400')
 
     with ui.element('div').classes('marquee-container shrink-0'):
-        ui.label('✨ RENDER STUDIO PRO V8.0 ✨ ĐÃ THÊM KHO "NHẠC SUNO" DỰ PHÒNG TỰ ĐỘNG ĐẮP BÙ CHO CHẾ ĐỘ "KHÔNG LẶP" ĐỂ ĐẢM BẢO THỜI LƯỢNG ✨ CẬP NHẬT MỚI: TỰ ĐỘNG PHÁT HẾT "NHẠC HAY" RỒI MỚI ĐẾN "NHẠC THƯỜNG" ✨ CHÚC SẾP LÊN XU HƯỚNG TRIỆU VIEW! 🚀').classes('marquee-content')
+        ui.label('✨ RENDER STUDIO PRO ✨ Ghép video nền, chuyển cảnh mượt, lời karaoke chạy theo nhạc  •  Kéo thả Lời / Logo / Khung ngay trên khung xem trước, mỗi video trong hàng đợi có ô xem trước riêng  •  Ưu tiên dựng bằng GPU (NVENC), tự chuyển sang CPU khi cần  •  Chúc bạn lên xu hướng, triệu view! 🚀').classes('marquee-content')
 
     def tieu_de_buoc(so, tieu_de, mo_ta):
         with ui.row().classes('items-center gap-3 mb-4 flex-nowrap'):
-            ui.label(str(so)).classes('w-7 h-7 rounded-full bg-blue-500/20 text-blue-300 text-[13px] font-bold flex items-center justify-center shrink-0')
+            ui.label(str(so)).classes('step-badge shrink-0')
             with ui.column().classes('gap-0'):
                 ui.label(tieu_de).classes('text-[13px] font-bold text-slate-100 tracking-wide uppercase')
                 ui.label(mo_ta).classes('text-[11px] text-slate-500')
@@ -2087,654 +2411,812 @@ def main_page():
     # Khung ứng dụng: 2 cột (mỗi cột tự cuộn riêng) + thanh nút cố định ở đáy. Cửa sổ hẹp -> xếp chồng 1 cột.
     with ui.element('div').classes('rsp-main'):
 
-        with ui.element('div').classes('rsp-col custom-scrollbar'):
+        with ui.element('div').classes('rsp-left'):
+            with ui.element('div').classes('rsp-col custom-scrollbar') as col_a:
 
-            with ui.card().classes('w-full p-5 pro-card flex-col'):
-                tieu_de_buoc(1, 'Kho tài nguyên', 'Đặt tên, chọn thư mục lưu, video nền và nhạc')
+                with ui.card().classes('w-full p-5 pro-card flex-col'):
+                    tieu_de_buoc(1, 'Kho tài nguyên', 'Đặt tên, chọn thư mục lưu, video nền và nhạc')
 
-                input_ten = ui.input('Tên Video', value='video1').classes('w-full mb-3').props('dark outlined dense')
-                with ui.row().classes('w-full gap-2 mb-5 items-center flex-nowrap'):
-                    lbl_out = ui.input('Thư mục lưu', value=app_state['output_dir']).classes('grow min-w-0').props('dark outlined dense readonly')
-                    lbl_out.tooltip('Thư mục chứa video sau khi render')
-                    async def pick_out_dir():
-                        res = await run.io_bound(get_file_safe_isolated, "Chọn thư mục lưu", "", False, True)
-                        if res: app_state['output_dir'] = res; lbl_out.value = res
-                        elif LAST_DIALOG_ERROR: ui.notify(f'Không mở được hộp thoại chọn thư mục: {LAST_DIALOG_ERROR}', type='negative', position='top', timeout=8000)
-                    ui.button(icon='folder_open', on_click=pick_out_dir).props('outline color="primary"').classes('h-[40px] w-[40px] border-[#334155] hover:border-blue-400')
+                    input_ten = ui.input('Tên Video', value='video1').classes('w-full mb-3').props('dark outlined dense')
+                    with ui.row().classes('w-full gap-2 mb-5 items-center flex-nowrap'):
+                        lbl_out = ui.input('Thư mục lưu', value=app_state['output_dir']).classes('grow min-w-0').props('dark outlined dense readonly')
+                        lbl_out.tooltip('Thư mục chứa video sau khi render')
+                        async def pick_out_dir():
+                            res = await run.io_bound(get_file_safe_isolated, "Chọn thư mục lưu", "", False, True)
+                            if res: app_state['output_dir'] = res; lbl_out.value = res
+                            elif LAST_DIALOG_ERROR: ui.notify(f'Không mở được hộp thoại chọn thư mục: {LAST_DIALOG_ERROR}', type='negative', position='top', timeout=8000)
+                        ui.button(icon='folder_open', on_click=pick_out_dir).props('outline color="primary"').classes('h-[40px] w-[40px] border-[#334155] hover:border-blue-400')
 
-                row_refs = {}
-                def _reset_row(key):
-                    if key in row_refs:
-                        ls, ic = row_refs[key]
-                        ls.text = "Chưa có dữ liệu"; ic.classes(replace='text-slate-500')
+                    row_refs = {}
+                    def _reset_row(key):
+                        if key in row_refs:
+                            ls, ic = row_refs[key]
+                            ls.text = "Chưa có dữ liệu"; ic.classes(replace='text-slate-500')
 
-                async def pick_file(loai, btn, lbl, icon_el):
-                    btn.disable()
-                    try:
-                        if loai == 'video_auto':
-                            loai = 'video_don' if tg_video.value == 'don' else 'video'
-                        if loai == 'video':
-                            res = await run.io_bound(get_file_safe_isolated, "Chọn Video Nền", "*.mp4 *.mov")
-                            if res:
-                                app_state['ds_video'] = list(res); app_state['video_don'] = []; _reset_row('video_don')
-                                lbl.text = f"Đã nạp {len(res)} video (gộp thành 1)"; icon_el.classes(replace='text-blue-400')
-                        elif loai == 'video_don':
-                            res = await run.io_bound(get_file_safe_isolated, "Chọn 1 hoặc nhiều Video (mỗi video chạy xuyên suốt)", "*.mp4 *.mov")
-                            if res:
-                                app_state['video_don'] = list(res); app_state['ds_video'] = []; _reset_row('video')
-                                lbl.text = (f"Xuyên suốt: {os.path.basename(res[0])}" if len(res) == 1
-                                            else f"Đã nạp {len(res)} video • mỗi video = 1 dự án riêng")
-                                icon_el.classes(replace='text-blue-400')
-                        elif loai == 'nhac_hay':
-                            res = await run.io_bound(get_file_safe_isolated, "Chọn Thư Mục Nhạc Ưu Tiên", "", False, True)
-                            if res: 
-                                files = quet_nhac_trong_thu_muc(res)
-                                if files: app_state['ds_nhac_hay'] = files; lbl.text = f"Đã nạp {len(files)} bài • {os.path.basename(res) or res}"; icon_el.classes(replace='text-amber-400')
-                                else: ui.notify(f'Không thấy file nhạc nào trong "{res}" (đã quét cả thư mục con). Hỗ trợ: mp3, wav, m4a, flac, aac, ogg, wma, opus.', type='warning', position='top', timeout=6000)
-                        elif loai == 'nhac_chuan':
-                            res = await run.io_bound(get_file_safe_isolated, "Chọn Thư Mục Nhạc Chuẩn", "", False, True)
-                            if res: 
-                                files = quet_nhac_trong_thu_muc(res)
-                                if files: app_state['ds_nhac_chuan'] = files; lbl.text = f"Đã nạp {len(files)} bài • {os.path.basename(res) or res}"; icon_el.classes(replace='text-cyan-400')
-                                else: ui.notify(f'Không thấy file nhạc nào trong "{res}" (đã quét cả thư mục con). Hỗ trợ: mp3, wav, m4a, flac, aac, ogg, wma, opus.', type='warning', position='top', timeout=6000)
-                        elif loai == 'nhac_thuong':
-                            res = await run.io_bound(get_file_safe_isolated, "Chọn Thư Mục Nhạc Phụ", "", False, True)
-                            if res: 
-                                files = quet_nhac_trong_thu_muc(res)
-                                if files: app_state['ds_nhac_thuong'] = files; lbl.text = f"Đã nạp {len(files)} bài • {os.path.basename(res) or res}"; icon_el.classes(replace='text-emerald-400')
-                                else: ui.notify(f'Không thấy file nhạc nào trong "{res}" (đã quét cả thư mục con). Hỗ trợ: mp3, wav, m4a, flac, aac, ogg, wma, opus.', type='warning', position='top', timeout=6000)
-                        elif loai == 'nhac_suno':
-                            res = await run.io_bound(get_file_safe_isolated, "Chọn Thư Mục Nhạc Suno", "", False, True)
-                            if res: 
-                                files = quet_nhac_trong_thu_muc(res)
-                                if files: app_state['ds_nhac_suno'] = files; lbl.text = f"Đã nạp {len(files)} bài • {os.path.basename(res) or res}"; icon_el.classes(replace='text-pink-400')
-                                else: ui.notify(f'Không thấy file nhạc nào trong "{res}" (đã quét cả thư mục con). Hỗ trợ: mp3, wav, m4a, flac, aac, ogg, wma, opus.', type='warning', position='top', timeout=6000)
-                        elif loai == 'intro':
-                            res = await run.io_bound(get_file_safe_isolated, "Chọn Video Intro", "*.mp4 *.mov", False)
-                            if res: app_state['file_intro'] = res; lbl.text = "Đã nạp Intro"; icon_el.classes(replace='text-purple-400')
-                        elif loai == 'outro':
-                            res = await run.io_bound(get_file_safe_isolated, "Chọn Video Outro", "*.mp4 *.mov", False)
-                            if res: app_state['file_outro'] = res; lbl.text = "Đã nạp Outro"; icon_el.classes(replace='text-purple-400')
-                        elif loai == 'khung':
-                            res = await run.io_bound(get_file_safe_isolated, "Chọn Khung PNG", "*.png", False)
-                            if res: app_state['file_khung'] = res; lbl.text = f"Đã nạp: {os.path.basename(res)}"; icon_el.classes(replace='text-cyan-400')
-                    finally:
-                        btn.enable()
-                        if LAST_DIALOG_ERROR:
-                            ui.notify(f'Không mở được hộp thoại chọn file: {LAST_DIALOG_ERROR}', type='negative', position='top', timeout=8000)
+                    async def pick_file(loai, btn, lbl, icon_el):
+                        btn.disable()
+                        try:
+                            if loai == 'video_auto':
+                                loai = 'video_don' if tg_video.value == 'don' else 'video'
+                            if loai == 'video':
+                                res = await run.io_bound(get_file_safe_isolated, "Chọn Video Nền", "*.mp4 *.mov")
+                                if res:
+                                    app_state['ds_video'] = list(res); app_state['video_don'] = []; _reset_row('video_don')
+                                    lbl.text = f"Đã nạp {len(res)} video (gộp thành 1)"; icon_el.classes(replace='text-blue-400')
+                            elif loai == 'video_don':
+                                res = await run.io_bound(get_file_safe_isolated, "Chọn 1 hoặc nhiều Video (mỗi video chạy xuyên suốt)", "*.mp4 *.mov")
+                                if res:
+                                    app_state['video_don'] = list(res); app_state['ds_video'] = []; _reset_row('video')
+                                    lbl.text = (f"Xuyên suốt: {os.path.basename(res[0])}" if len(res) == 1
+                                                else f"Đã nạp {len(res)} video • mỗi video = 1 dự án riêng")
+                                    icon_el.classes(replace='text-blue-400')
+                            elif loai == 'nhac_hay':
+                                res = await run.io_bound(get_file_safe_isolated, "Chọn Thư Mục Nhạc Ưu Tiên", "", False, True)
+                                if res: 
+                                    files = quet_nhac_trong_thu_muc(res)
+                                    if files: app_state['ds_nhac_hay'] = files; lbl.text = f"Đã nạp {len(files)} bài • {os.path.basename(res) or res}"; icon_el.classes(replace='text-amber-400')
+                                    else: ui.notify(f'Không thấy file nhạc nào trong "{res}" (đã quét cả thư mục con). Hỗ trợ: mp3, wav, m4a, flac, aac, ogg, wma, opus.', type='warning', position='top', timeout=6000)
+                            elif loai == 'nhac_chuan':
+                                res = await run.io_bound(get_file_safe_isolated, "Chọn Thư Mục Nhạc Chuẩn", "", False, True)
+                                if res: 
+                                    files = quet_nhac_trong_thu_muc(res)
+                                    if files: app_state['ds_nhac_chuan'] = files; lbl.text = f"Đã nạp {len(files)} bài • {os.path.basename(res) or res}"; icon_el.classes(replace='text-cyan-400')
+                                    else: ui.notify(f'Không thấy file nhạc nào trong "{res}" (đã quét cả thư mục con). Hỗ trợ: mp3, wav, m4a, flac, aac, ogg, wma, opus.', type='warning', position='top', timeout=6000)
+                            elif loai == 'nhac_thuong':
+                                res = await run.io_bound(get_file_safe_isolated, "Chọn Thư Mục Nhạc Phụ", "", False, True)
+                                if res: 
+                                    files = quet_nhac_trong_thu_muc(res)
+                                    if files: app_state['ds_nhac_thuong'] = files; lbl.text = f"Đã nạp {len(files)} bài • {os.path.basename(res) or res}"; icon_el.classes(replace='text-emerald-400')
+                                    else: ui.notify(f'Không thấy file nhạc nào trong "{res}" (đã quét cả thư mục con). Hỗ trợ: mp3, wav, m4a, flac, aac, ogg, wma, opus.', type='warning', position='top', timeout=6000)
+                            elif loai == 'nhac_suno':
+                                res = await run.io_bound(get_file_safe_isolated, "Chọn Thư Mục Nhạc Suno", "", False, True)
+                                if res: 
+                                    files = quet_nhac_trong_thu_muc(res)
+                                    if files: app_state['ds_nhac_suno'] = files; lbl.text = f"Đã nạp {len(files)} bài • {os.path.basename(res) or res}"; icon_el.classes(replace='text-pink-400')
+                                    else: ui.notify(f'Không thấy file nhạc nào trong "{res}" (đã quét cả thư mục con). Hỗ trợ: mp3, wav, m4a, flac, aac, ogg, wma, opus.', type='warning', position='top', timeout=6000)
+                            elif loai == 'intro':
+                                res = await run.io_bound(get_file_safe_isolated, "Chọn Video Intro", "*.mp4 *.mov", False)
+                                if res: app_state['file_intro'] = res; lbl.text = "Đã nạp Intro"; icon_el.classes(replace='text-purple-400')
+                            elif loai == 'outro':
+                                res = await run.io_bound(get_file_safe_isolated, "Chọn Video Outro", "*.mp4 *.mov", False)
+                                if res: app_state['file_outro'] = res; lbl.text = "Đã nạp Outro"; icon_el.classes(replace='text-purple-400')
+                            elif loai == 'khung':
+                                res = await run.io_bound(get_file_safe_isolated, "Chọn Khung PNG (chọn được nhiều khung cùng lúc)", "*.png", True)
+                                if res:
+                                    cu = list(app_state.get('ds_khung', []))
+                                    for f_ in res:
+                                        if f_ not in cu: cu.append(f_)
+                                    app_state['ds_khung'] = cu
+                                    lbl.text = (f"Đã nạp: {os.path.basename(cu[0])}" if len(cu) == 1 else f"Đã nạp {len(cu)} khung • mỗi video dùng 1 khung xoay vòng")
+                                    icon_el.classes(replace='text-cyan-400')
+                            elif loai == 'logo':
+                                res = await run.io_bound(get_file_safe_isolated, "Chọn Logo kênh", "*.png *.jpg *.jpeg *.webp", False)
+                                if res: app_state['file_logo'] = res; lbl.text = f"Đã nạp: {os.path.basename(res)}"; icon_el.classes(replace='text-cyan-400')
+                        finally:
+                            btn.enable()
+                            if LAST_DIALOG_ERROR:
+                                ui.notify(f'Không mở được hộp thoại chọn file: {LAST_DIALOG_ERROR}', type='negative', position='top', timeout=8000)
 
-                def nhom(title, icon_name):
-                    """Khung nhóm: luôn nằm cạnh nhau, chia đều bề ngang và co giãn theo cửa sổ (không xuống hàng)."""
-                    col = ui.column().classes('flex-1 basis-0 min-w-0 gap-2 p-3 rounded-xl border border-[#334155] bg-[#0f172a]/50')
-                    with col:
-                        with ui.row().classes('items-center gap-2 mb-1 flex-nowrap'):
-                            ui.icon(icon_name, size='xs').classes('text-blue-400')
-                            ui.label(title).classes('text-[11px] font-bold text-slate-300 tracking-widest uppercase')
-                    return col
+                    def nhom(title, icon_name):
+                        """Khung nhóm: luôn nằm cạnh nhau, chia đều bề ngang và co giãn theo cửa sổ (không xuống hàng)."""
+                        col = ui.column().classes('flex-1 basis-0 min-w-0 gap-2 p-3 rounded-xl border border-[#334155] bg-[#0f172a]/50')
+                        with col:
+                            with ui.row().classes('items-center gap-2 mb-1 flex-nowrap'):
+                                ui.icon(icon_name, size='xs').classes('text-blue-400')
+                                ui.label(title).classes('text-[11px] font-bold text-slate-300 tracking-widest uppercase')
+                        return col
 
-                def media_row(title, type_key, icon_name, is_folder=False):
-                    # Mỗi mục gọn trên 1 dòng: [icon] [tên + trạng thái] [nút chọn] [nút xoá]
-                    with ui.row().classes('w-full items-center gap-3 px-3 py-2 list-row flex-nowrap'):
-                        ic = ui.icon(icon_name, size='sm').classes('text-slate-500 transition-colors shrink-0')
-                        with ui.column().classes('gap-0 grow min-w-0'):
-                            ui.label(title).classes('font-semibold text-[13px] text-slate-100 w-full truncate')
-                            lbl_status = ui.label('Chưa có dữ liệu').classes('text-[11px] text-slate-400 w-full truncate')
-                        with ui.row().classes('gap-1 shrink-0 flex-nowrap'):
-                            btn_chon = ui.button(icon='add').props('flat round color="primary" size="sm"').classes('bg-[#1e293b] border border-[#334155] hover:border-blue-400 hover:bg-blue-500/10').tooltip('Chọn')
-                            btn_chon.on_click(lambda tk=type_key, bc=btn_chon, ls=lbl_status, i=ic: pick_file(tk, bc, ls, i))
-                            def xoa_file(tk=type_key, ls=lbl_status, i=ic):
-                                key = STATE_KEY.get(tk, tk)
-                                if tk == 'video_auto': app_state['video_don'] = []
-                                app_state[key] = [] if key in ['ds_video', 'ds_nhac_hay', 'ds_nhac_chuan', 'ds_nhac_thuong', 'ds_nhac_suno'] else ""; ls.text = "Chưa có dữ liệu"; i.classes(replace='text-slate-500')
-                            ui.button(icon='close').props('flat round color="slate-500" size="sm"').classes('hover:bg-red-500/20 hover:text-red-400').on_click(xoa_file).tooltip('Xoá')
-                    row_refs[type_key] = (lbl_status, ic)
-                    return lbl_status
+                    def media_row(title, type_key, icon_name, is_folder=False):
+                        # Mỗi mục gọn trên 1 dòng: [icon] [tên + trạng thái] [nút chọn] [nút xoá]
+                        with ui.row().classes('w-full items-center gap-3 px-3 py-2 list-row flex-nowrap'):
+                            ic = ui.icon(icon_name, size='sm').classes('text-slate-500 transition-colors shrink-0')
+                            with ui.column().classes('gap-0 grow min-w-0'):
+                                ui.label(title).classes('font-semibold text-[13px] text-slate-100 w-full truncate')
+                                lbl_status = ui.label('Chưa có dữ liệu').classes('text-[11px] text-slate-400 w-full truncate')
+                            with ui.row().classes('gap-1 shrink-0 flex-nowrap'):
+                                btn_chon = ui.button(icon='add').props('flat round color="primary" size="sm"').classes('bg-[#1e293b] border border-[#334155] hover:border-blue-400 hover:bg-blue-500/10').tooltip('Chọn')
+                                btn_chon.on_click(lambda tk=type_key, bc=btn_chon, ls=lbl_status, i=ic: pick_file(tk, bc, ls, i))
+                                def xoa_file(tk=type_key, ls=lbl_status, i=ic):
+                                    key = STATE_KEY.get(tk, tk)
+                                    if tk == 'video_auto': app_state['video_don'] = []
+                                    app_state[key] = [] if key in ['ds_video', 'ds_nhac_hay', 'ds_nhac_chuan', 'ds_nhac_thuong', 'ds_nhac_suno', 'ds_khung'] else ""; ls.text = "Chưa có dữ liệu"; i.classes(replace='text-slate-500')
+                                ui.button(icon='close').props('flat round color="slate-500" size="sm"').classes('hover:bg-red-500/20 hover:text-red-400').on_click(xoa_file).tooltip('Xoá')
+                        row_refs[type_key] = (lbl_status, ic)
+                        return lbl_status
 
-                # ---------- Xem trước: đối chiếu Nhạc Chuẩn <-> Nhạc Ưu Tiên ----------
-                with ui.dialog() as dlg_xem, ui.card().classes('w-[860px] max-w-[95vw] p-0 pro-card'):
-                    with ui.row().classes('w-full px-5 py-3 bg-[#1e293b] border-b border-[#334155] items-center justify-between flex-nowrap'):
-                        with ui.row().classes('items-center gap-2'):
-                            ui.icon('compare_arrows', size='sm').classes('text-blue-400')
-                            ui.label('ĐỐI CHIẾU NHẠC CHUẨN ↔ ƯU TIÊN').classes('text-xs font-bold text-blue-400 tracking-widest uppercase')
-                        ui.button(icon='close', on_click=lambda: dlg_xem.close()).props('flat round size="sm" color="slate-400"')
-                    lbl_xem_tom_tat = ui.label('').classes('px-5 pt-3 text-[12px] font-semibold text-slate-200')
-                    lbl_xem_ghi_chu = ui.label('').classes('px-5 pb-1 text-[11px] text-slate-500 leading-snug')
-                    xem_body = ui.column().classes('w-full max-h-[60vh] overflow-y-auto custom-scrollbar gap-1 px-4 pb-4')
+                    # ---------- Xem trước: đối chiếu Nhạc Chuẩn <-> Nhạc Ưu Tiên ----------
+                    with ui.dialog() as dlg_xem, ui.card().classes('w-[860px] max-w-[95vw] p-0 pro-card'):
+                        with ui.row().classes('w-full px-5 py-3 bg-[#1e293b] border-b border-[#334155] items-center justify-between flex-nowrap'):
+                            with ui.row().classes('items-center gap-2'):
+                                ui.icon('compare_arrows', size='sm').classes('text-blue-400')
+                                ui.label('ĐỐI CHIẾU NHẠC CHUẨN ↔ ƯU TIÊN').classes('text-xs font-bold text-blue-400 tracking-widest uppercase')
+                            ui.button(icon='close', on_click=lambda: dlg_xem.close()).props('flat round size="sm" color="slate-400"')
+                        lbl_xem_tom_tat = ui.label('').classes('px-5 pt-3 text-[12px] font-semibold text-slate-200')
+                        lbl_xem_ghi_chu = ui.label('').classes('px-5 pb-1 text-[11px] text-slate-500 leading-snug')
+                        xem_body = ui.column().classes('w-full max-h-[60vh] overflow-y-auto custom-scrollbar gap-1 px-4 pb-4')
 
-                def _ten_bai(pth):
-                    return os.path.splitext(os.path.basename(pth))[0]
+                    def _ten_bai(pth):
+                        return os.path.splitext(os.path.basename(pth))[0]
 
-                def mo_xem_truoc_nhac():
-                    chuan = sorted(app_state['ds_nhac_chuan'], key=lambda x: _ten_bai(x).lower())
-                    hay = list(app_state['ds_nhac_hay'])
-                    if not chuan and not hay:
-                        ui.notify('Chưa có Nhạc Chuẩn / Ưu Tiên để xem. Hãy chọn thư mục nhạc trước.', type='warning', position='top')
-                        return
-                    ordered, khop = ghep_thu_tu_chuan(chuan, hay)
-                    khop_nguoc = {c: u for u, c in khop.items()}
-                    xem_body.clear()
-                    with xem_body:
-                        with ui.row().classes('w-full items-center gap-3 px-3 py-1 flex-nowrap'):
-                            ui.label('#').classes('text-[10px] font-bold text-slate-500 w-8 shrink-0')
-                            ui.label('NHẠC CHUẨN').classes('text-[10px] font-bold text-cyan-300 tracking-wider basis-0 grow min-w-0')
-                            ui.label('NHẠC ƯU TIÊN (trùng)').classes('text-[10px] font-bold text-amber-300 tracking-wider basis-0 grow min-w-0')
-                        stt = 0
-                        for c in chuan:
-                            stt += 1
-                            u = khop_nguoc.get(c)
-                            with ui.row().classes('w-full items-center gap-3 px-3 py-1.5 rounded-lg bg-[#0f172a] flex-nowrap'):
-                                ui.label(f'{stt:02d}').classes('font-mono text-[12px] text-slate-500 w-8 shrink-0')
-                                ui.label(_ten_bai(c)).classes('text-[13px] text-slate-100 truncate basis-0 grow min-w-0')
-                                if u: ui.label(_ten_bai(u)).classes('text-[13px] text-slate-100 truncate basis-0 grow min-w-0')
-                                elif hay: ui.label('— không có bài trùng bên Ưu Tiên —').classes('text-[12px] text-amber-400 truncate basis-0 grow min-w-0')
-                                else: ui.label('').classes('basis-0 grow min-w-0')
-                        thua = [u for u in ordered if u not in khop]
-                        for u in thua:
-                            stt += 1
-                            with ui.row().classes('w-full items-center gap-3 px-3 py-1.5 rounded-lg bg-[#0f172a] flex-nowrap'):
-                                ui.label(f'{stt:02d}').classes('font-mono text-[12px] text-slate-500 w-8 shrink-0')
-                                ui.label('— không có bài trùng bên Chuẩn —' if chuan else '').classes('text-[12px] text-amber-400 truncate basis-0 grow min-w-0')
-                                ui.label(_ten_bai(u)).classes('text-[13px] text-slate-100 truncate basis-0 grow min-w-0')
-                    lbl_xem_tom_tat.text = f'Chuẩn {len(chuan)} bài  •  Ưu Tiên {len(hay)} bài  •  Trùng khớp {len(khop)} cặp'
-                    lbl_xem_ghi_chu.text = ('Danh sách xếp A→Z cho dễ đối chiếu. Khi render, các bài Chuẩn được xáo ngẫu nhiên, '
-                                            'bài Ưu Tiên đi theo đúng thứ tự của bài trùng tên bên Chuẩn. Dòng vàng = bài chưa có cặp.')
-                    dlg_xem.open()
+                    def mo_xem_truoc_nhac():
+                        chuan = sorted(app_state['ds_nhac_chuan'], key=lambda x: _ten_bai(x).lower())
+                        hay = list(app_state['ds_nhac_hay'])
+                        if not chuan and not hay:
+                            ui.notify('Chưa có Nhạc Chuẩn / Ưu Tiên để xem. Hãy chọn thư mục nhạc trước.', type='warning', position='top')
+                            return
+                        ordered, khop = ghep_thu_tu_chuan(chuan, hay)
+                        khop_nguoc = {c: u for u, c in khop.items()}
+                        xem_body.clear()
+                        with xem_body:
+                            with ui.row().classes('w-full items-center gap-3 px-3 py-1 flex-nowrap'):
+                                ui.label('#').classes('text-[10px] font-bold text-slate-500 w-8 shrink-0')
+                                ui.label('NHẠC CHUẨN').classes('text-[10px] font-bold text-cyan-300 tracking-wider basis-0 grow min-w-0')
+                                ui.label('NHẠC ƯU TIÊN (trùng)').classes('text-[10px] font-bold text-amber-300 tracking-wider basis-0 grow min-w-0')
+                            stt = 0
+                            for c in chuan:
+                                stt += 1
+                                u = khop_nguoc.get(c)
+                                with ui.row().classes('w-full items-center gap-3 px-3 py-1.5 rounded-lg bg-[#0f172a] flex-nowrap'):
+                                    ui.label(f'{stt:02d}').classes('font-mono text-[12px] text-slate-500 w-8 shrink-0')
+                                    ui.label(_ten_bai(c)).classes('text-[13px] text-slate-100 truncate basis-0 grow min-w-0')
+                                    if u: ui.label(_ten_bai(u)).classes('text-[13px] text-slate-100 truncate basis-0 grow min-w-0')
+                                    elif hay: ui.label('— không có bài trùng bên Ưu Tiên —').classes('text-[12px] text-amber-400 truncate basis-0 grow min-w-0')
+                                    else: ui.label('').classes('basis-0 grow min-w-0')
+                            thua = [u for u in ordered if u not in khop]
+                            for u in thua:
+                                stt += 1
+                                with ui.row().classes('w-full items-center gap-3 px-3 py-1.5 rounded-lg bg-[#0f172a] flex-nowrap'):
+                                    ui.label(f'{stt:02d}').classes('font-mono text-[12px] text-slate-500 w-8 shrink-0')
+                                    ui.label('— không có bài trùng bên Chuẩn —' if chuan else '').classes('text-[12px] text-amber-400 truncate basis-0 grow min-w-0')
+                                    ui.label(_ten_bai(u)).classes('text-[13px] text-slate-100 truncate basis-0 grow min-w-0')
+                        lbl_xem_tom_tat.text = f'Chuẩn {len(chuan)} bài  •  Ưu Tiên {len(hay)} bài  •  Trùng khớp {len(khop)} cặp'
+                        lbl_xem_ghi_chu.text = ('Danh sách xếp A→Z cho dễ đối chiếu. Khi render, các bài Chuẩn được xáo ngẫu nhiên, '
+                                                'bài Ưu Tiên đi theo đúng thứ tự của bài trùng tên bên Chuẩn. Dòng vàng = bài chưa có cặp.')
+                        dlg_xem.open()
 
-                with ui.row().classes('w-full gap-3 items-stretch flex-nowrap'):
-                    with nhom('Video nền', 'movie_creation'):
-                        class _CheDoVideo:
-                            value = 'gop'
-                        tg_video = _CheDoVideo()
-                        mode_cards = {}
-                        MODE_INFO = {
-                            'gop': ('Chọn nhiều video, hệ thống ghép nối thành 1 clip nền (có chuyển cảnh).', 'Chọn nhiều video (giữ Ctrl/Shift)'),
-                            'don': ('Chọn 1 hoặc nhiều video. Mỗi video chạy lặp liền mạch (không chuyển cảnh) và thành 1 video riêng trong hàng đợi, đặt tên theo thứ tự.', 'Chọn 1 hoặc nhiều video'),
-                        }
-                        def _ve_lai_che_do():
-                            for k, (card, ic, chk) in mode_cards.items():
-                                active = (tg_video.value == k)
-                                card.classes(replace='grow basis-[120px] min-w-0 gap-1 p-3 rounded-xl cursor-pointer transition-all relative border ' + ('border-blue-400 bg-blue-500/10' if active else 'border-[#334155] bg-[#0f172a] hover:border-slate-500'))
+                    with ui.row().classes('w-full gap-3 items-stretch flex-nowrap'):
+                        with nhom('Video nền', 'movie_creation'):
+                            class _CheDoVideo:
+                                value = 'gop'
+                            tg_video = _CheDoVideo()
+                            mode_cards = {}
+                            MODE_INFO = {
+                                'gop': ('Chọn nhiều video, hệ thống ghép nối thành 1 clip nền (có chuyển cảnh).', 'Chọn nhiều video (giữ Ctrl/Shift)'),
+                                'don': ('Chọn 1 hoặc nhiều video. Mỗi video chạy lặp liền mạch (không chuyển cảnh) và thành 1 video riêng trong hàng đợi, đặt tên theo thứ tự.', 'Chọn 1 hoặc nhiều video'),
+                            }
+                            def _ve_lai_che_do():
+                                for k, (card, ic, chk) in mode_cards.items():
+                                    active = (tg_video.value == k)
+                                    card.classes(replace='grow basis-[120px] min-w-0 gap-1 p-3 rounded-xl cursor-pointer transition-all relative border ' + ('border-blue-400 bg-blue-500/10' if active else 'border-[#334155] bg-[#0f172a] hover:border-slate-500'))
+                                    ic.classes(replace='text-blue-400' if active else 'text-slate-500')
+                                    chk.set_visibility(active)
+                                lbl_mode_hint.text = MODE_INFO[tg_video.value][0]
+                            def chon_che_do_video(k):
+                                if tg_video.value == k: return
+                                tg_video.value = k
+                                app_state['video_don'] = []; app_state['ds_video'] = []; _reset_row('video_auto')
+                                _ve_lai_che_do()
+                            ui.label('CÁCH DÙNG VIDEO NỀN').classes('text-[10px] font-bold text-slate-400 tracking-wider')
+                            with ui.row().classes('w-full gap-2'):
+                                for _k, _icon, _title, _sub in [('gop', 'view_carousel', 'Gộp nhiều video', 'Ghép thành 1 clip'),
+                                                                ('don', 'repeat_one', 'Video xuyên suốt', 'Mỗi video = 1 dự án')]:
+                                    with ui.column().classes('grow basis-[120px] min-w-0 gap-1 p-3 rounded-xl cursor-pointer border border-[#334155] bg-[#0f172a]') as _card:
+                                        _ic = ui.icon(_icon, size='sm').classes('text-slate-500')
+                                        ui.label(_title).classes('text-[12px] font-bold text-slate-100 leading-tight')
+                                        ui.label(_sub).classes('text-[10px] text-slate-400 leading-tight')
+                                        _chk = ui.icon('check_circle', size='xs').classes('absolute top-2 right-2 text-blue-400')
+                                    _card.on('click', lambda k=_k: chon_che_do_video(k))
+                                    mode_cards[_k] = (_card, _ic, _chk)
+                            lbl_mode_hint = ui.label('').classes('text-[11px] text-slate-500 mb-1 leading-snug')
+                            _ve_lai_che_do()
+                            media_row('Video Nền', 'video_auto', 'movie')
+                            media_row('Video Intro', 'intro', 'play_circle')
+                            media_row('Video Outro', 'outro', 'stop_circle')
+                            media_row('Khung PNG (nhiều khung, chỉ video nền)', 'khung', 'filter_frames')
+                            ui.label('Chọn được nhiều khung cùng lúc (Ctrl/Shift) và bấm + thêm nữa để bổ sung. Mỗi video trong hàng đợi dùng 1 khung, xoay vòng không lặp liền nhau.').classes('text-[11px] text-slate-500 leading-snug -mt-1')
+                            media_row('Logo kênh (chỉ video nền)', 'logo', 'verified')
+                            with ui.row().classes('w-full items-center gap-2 px-1 flex-nowrap'):
+                                ui.select({'tr': 'Trên phải', 'tl': 'Trên trái', 'br': 'Dưới phải', 'bl': 'Dưới trái'}, value=app_state.get('logo_pos', 'tr'), label='Vị trí logo',
+                                          on_change=lambda e: app_state.__setitem__('logo_pos', e.value or 'tr')).props('dark outlined dense').classes('grow basis-0 min-w-0')
+                                num_logo_size = ui.number('Cỡ logo (% bề ngang)', value=app_state.get('logo_size', 12), min=3, max=50, step=1, format='%.0f',
+                                          on_change=lambda e: app_state.__setitem__('logo_size', e.value or 12)).props('dark outlined dense').classes('w-[150px] shrink-0')
+                        with nhom('Âm nhạc', 'library_music'):
+                            media_row('Nhạc Chuẩn (phát trước)', 'nhac_chuan', 'music_note', True)
+                            media_row('Nhạc Ưu Tiên (theo thứ tự Chuẩn)', 'nhac_hay', 'library_music', True)
+                            media_row('Nhạc Phụ', 'nhac_thuong', 'queue_music', True)
+                            media_row('Nhạc Suno (Đắp bù)', 'nhac_suno', 'smart_toy', True)
+                            ui.label('Chọn thư mục nhạc (quét cả thư mục con). Phát hết Chuẩn → Ưu Tiên (cùng thứ tự với bài trùng tên bên Chuẩn) → Phụ → Suno đắp bù.').classes('text-[11px] text-slate-500 leading-snug')
+                            ui.button('Xem trước Chuẩn ↔ Ưu Tiên', icon='format_list_numbered', on_click=mo_xem_truoc_nhac).props('outline no-caps size="sm" color="primary"').classes('w-full border-[#334155]')
+
+            with ui.element('div').classes('rsp-col custom-scrollbar'):
+                with ui.card().classes('w-full p-5 pro-card'):
+                    tieu_de_buoc(2, 'Lời chạy theo nhạc', 'Karaoke tô màu từng chữ theo bài hát, giống CapCut')
+
+                    sw_loi = ui.switch('Hiện lời bài hát chạy theo nhạc', value=False).props('color="primary"').classes('text-[13px] font-semibold text-slate-100')
+                    panel_loi = ui.column().classes('w-full gap-3 mt-2')
+                    panel_loi.bind_visibility_from(sw_loi, 'value')
+                    with panel_loi:
+                        sel_nguon_loi = ui.select({'auto': 'Tự nhận diện lời bằng AI (Whisper)', 'file': 'Chỉ dùng file lời có sẵn (.lrc / .srt)'},
+                                                  value='auto', label='Nguồn lời').classes('w-full').props('dark outlined dense')
+                        ui.label('Nếu cạnh bài nhạc có file lời cùng tên (vd: bai1.mp3 + bai1.lrc hoặc bai1.srt) thì LUÔN dùng file đó trước. '
+                                 'File .lrc nên có mốc thời gian để lời chạy khớp bài.').classes('text-[11px] text-slate-500 leading-snug -mt-1')
+
+                        row_ai = ui.row().classes('w-full gap-3')
+                        row_ai.bind_visibility_from(sel_nguon_loi, 'value', backward=lambda v: v == 'auto')
+                        with row_ai:
+                            sel_ngon_ngu_loi = ui.select({'vi': 'Tiếng Việt', 'en': 'English', 'ko': '한국어', 'ja': '日本語', 'zh': '中文', 'auto': 'Tự nhận diện'},
+                                                         value='vi', label='Ngôn ngữ bài hát').classes('grow basis-[150px] min-w-0').props('dark outlined dense')
+                            sel_model_loi = ui.select({'base': 'Nhanh (base)', 'small': 'Cân bằng (small)', 'medium': 'Chính xác (medium, chậm)'},
+                                                      value='small', label='Độ chính xác AI').classes('grow basis-[150px] min-w-0').props('dark outlined dense')
+                            ui.label('Lần đầu app tự cài thư viện (~200MB) và tải model AI nên cần Internet. Lời nhận diện xong được lưu thành file .lrc cạnh bài nhạc: '
+                                     'bạn có thể mở ra sửa chữ sai, lần sau app dùng luôn bản đã sửa (xoá file .lrc nếu muốn nhận diện lại).').classes('text-[11px] text-slate-500 leading-snug w-full')
+
+                        ui.label('KIỂU CHỮ & HIỆU ỨNG').classes('text-[11px] font-bold text-slate-300 tracking-widest uppercase mt-2')
+                        lbl_chon_mau = ui.label('Bấm vào một kiểu bên dưới (mỗi kiểu gồm cả hiệu ứng chạy chữ, viền, màu và font). Muốn chỉnh riêng từng thứ thì mở mục "Tùy chỉnh chi tiết".').classes('text-[11px] text-slate-500 leading-snug')
+                        chon_ten = {'v': None}
+                        thumbs_state = {'d': {}}
+                        grid_mau = ui.element('div').classes('w-full grid grid-cols-3 sm:grid-cols-4 gap-2 max-h-[360px] overflow-y-auto pr-1 custom-scrollbar')
+
+                        def ve_luoi():
+                            grid_mau.clear()
+                            with grid_mau:
+                                for ten in MAU_CO_SAN:
+                                    act = (chon_ten['v'] == ten)
+                                    card = ui.element('div').classes('cursor-pointer rounded-lg p-1 border transition-all ' + ('border-blue-400 bg-blue-500/10' if act else 'border-[#334155] bg-[#0f172a] hover:border-slate-500'))
+                                    with card:
+                                        url = thumbs_state['d'].get(ten)
+                                        if url:
+                                            ui.image(url).classes('w-full rounded')
+                                        else:
+                                            ui.element('div').classes('w-full rounded bg-[#1e293b]').style('aspect-ratio: 16/9')
+                                        ui.label(ten).classes('text-[10px] text-slate-300 leading-tight mt-1 text-center w-full')
+                                    card.on('click', lambda t=ten: chon_mau(t))
+
+                        MAU_OPT = {'#FFD400': 'Vàng', '#FF4D8D': 'Hồng', '#22D3EE': 'Xanh ngọc', '#4ADE80': 'Xanh lá', '#FFFFFF': 'Trắng',
+                                   '#FF8A00': 'Cam', '#FF3B3B': 'Đỏ', '#A78BFA': 'Tím', '#3B82F6': 'Xanh dương', '#FFB000': 'Vàng cam', '#111111': 'Đen'}
+                        MAU_PHU = dict(MAU_OPT)
+                        MAU_PHU.update({'#000000': 'Đen tuyền', '#B8B8B8': 'Xám nhạt', '#FF6A00': 'Cam đậm', '#B45309': 'Nâu cam', '#7C2D12': 'Nâu đỏ',
+                                        '#9D174D': 'Hồng đậm', '#0E7490': 'Xanh biển đậm', '#FF2D95': 'Hồng sốc', '#00E5FF': 'Xanh điện', '#C2410C': 'Cam cháy'})
+                        font_opts = lay_ds_font()
+                        font_state = {'ds': font_opts}
+
+                        with ui.expansion('Tùy chỉnh chi tiết (kiểu chạy chữ, font, màu, viền...)', icon='tune').classes('w-full rounded-lg border border-[#334155] text-slate-200').props('dense dark'):
+                            with ui.column().classes('w-full gap-3 p-3'):
+                                with ui.row().classes('w-full gap-3'):
+                                    sel_hieu_ung_loi = ui.select(HIEU_UNG_CHU, value='kf', label='Kiểu chạy chữ').classes('grow basis-[240px] min-w-0').props('dark outlined dense')
+                                    sel_vao_loi = ui.select(HIEU_UNG_VAO, value='fade', label='Hiệu ứng xuất hiện của câu').classes('grow basis-[220px] min-w-0').props('dark outlined dense')
+                                with ui.row().classes('w-full gap-3'):
+                                    sel_kieu_vien_loi = ui.select(KIEU_VIEN, value='vien', label='Kiểu viền / nền chữ').classes('grow basis-[220px] min-w-0').props('dark outlined dense')
+                                    sel_vi_tri_loi = ui.select({'duoi': 'Phía dưới', 'giua': 'Giữa màn hình', 'tren': 'Phía trên'},
+                                                               value='duoi', label='Vị trí').classes('grow basis-[150px] min-w-0').props('dark outlined dense')
+                                with ui.row().classes('w-full gap-3'):
+                                    sel_co_chu_loi = ui.select({4.0: 'Rất nhỏ', 4.5: 'Nhỏ', 6.0: 'Vừa', 7.0: 'Khá lớn', 8.0: 'Lớn', 10.0: 'Rất lớn'},
+                                                               value=6.0, label='Cỡ chữ').classes('grow basis-[100px] min-w-0').props('dark outlined dense')
+                                    sel_mau_loi = ui.select(MAU_PHU, value='#FFD400', label='Màu chữ đã hát').classes('grow basis-[120px] min-w-0').props('dark outlined dense')
+                                    sel_mau_chua_loi = ui.select(MAU_PHU, value='#FFFFFF', label='Màu chữ chưa hát').classes('grow basis-[120px] min-w-0').props('dark outlined dense')
+                                with ui.row().classes('w-full gap-3'):
+                                    sel_mau_vien_loi = ui.select(MAU_PHU, value='#000000', label='Màu viền / hộp / neon').classes('grow basis-[150px] min-w-0').props('dark outlined dense')
+                                    sel_mau_bong_loi = ui.select(MAU_PHU, value='#000000', label='Màu bóng / khối 3D').classes('grow basis-[150px] min-w-0').props('dark outlined dense')
+                                with ui.row().classes('w-full gap-2 items-center flex-nowrap'):
+                                    sel_font_loi = ui.select(font_opts, value='Arial', label='Font chữ (gõ để tìm)', with_input=True).classes('grow min-w-0').props('dark outlined dense')
+                                    def lam_moi_font():
+                                        ds = lay_ds_font()
+                                        font_state['ds'] = ds
+                                        sel_font_loi.set_options(ds, value=sel_font_loi.value if sel_font_loi.value in ds else 'Arial')
+                                        ui.notify(f'Đã nạp {len(ds)} font.', type='info', position='top')
+                                    def mo_thu_muc_font():
+                                        try:
+                                            os.makedirs(FONTS_DIR, exist_ok=True)
+                                            if os.name == 'nt':
+                                                os.startfile(os.path.abspath(FONTS_DIR))
+                                            else:
+                                                ui.notify(f'Thư mục font riêng: {os.path.abspath(FONTS_DIR)}', type='info', position='top', timeout=8000)
+                                        except Exception as e:
+                                            ui.notify(f'Không mở được thư mục font: {e}', type='negative', position='top')
+                                    ui.button(icon='refresh', on_click=lam_moi_font).props('outline color="primary"').classes('h-[40px] w-[40px] border-[#334155]').tooltip('Nạp lại danh sách font')
+                                    ui.button(icon='folder_open', on_click=mo_thu_muc_font).props('outline color="primary"').classes('h-[40px] w-[40px] border-[#334155]').tooltip('Mở thư mục font riêng')
+                                with ui.row().classes('w-full gap-6'):
+                                    sw_dam = ui.switch('Chữ đậm', value=True).props('color="primary"').classes('text-[13px] text-slate-100')
+                                    sw_nghieng = ui.switch('Chữ nghiêng', value=False).props('color="primary"').classes('text-[13px] text-slate-100')
+                                    sw_hoa = ui.switch('IN HOA toàn bộ', value=False).props('color="primary"').classes('text-[13px] text-slate-100')
+                                ui.label('Muốn thêm font mới: bấm nút thư mục, chép file .ttf / .otf vào rồi bấm nút làm mới. Nên chọn font có hỗ trợ tiếng Việt có dấu.').classes('text-[11px] text-slate-500 leading-snug')
+
+                        with ui.column().classes('w-full gap-1 p-3 list-row'):
+                            with ui.row().classes('w-full items-center justify-between'):
+                                ui.label('Lệch nhịp lời so với giọng hát').classes('text-[12px] font-bold text-slate-100')
+                                lbl_lech = ui.label('+0.25 giây').classes('text-[12px] font-mono text-blue-300')
+                            sl_lech = ui.slider(min=-2.0, max=2.0, step=0.05, value=0.25).props('label color="primary"')
+                            sl_lech.on_value_change(lambda e: setattr(lbl_lech, 'text', f'{e.value:+.2f} giây'))
+                            ui.label('Thấy chữ chạy NHANH hơn giọng hát: kéo sang phải (+). Thấy chữ chạy CHẬM hơn: kéo sang trái (−). '
+                                     'Nên thử với 1 video ngắn vài phút rồi mới render hàng loạt.').classes('text-[11px] text-slate-500 leading-snug')
+
+                        def lay_cfg_loi():
+                            return {'bat': True, 'nguon': sel_nguon_loi.value, 'ngon_ngu': sel_ngon_ngu_loi.value, 'model': sel_model_loi.value,
+                                    'hieu_ung': sel_hieu_ung_loi.value, 'vao': sel_vao_loi.value, 'vi_tri': sel_vi_tri_loi.value,
+                                    'kieu_vien': sel_kieu_vien_loi.value, 'co_chu': float(bc_state.get('loi_size') or sel_co_chu_loi.value), 'mau': sel_mau_loi.value,
+                                    'mau_chua': sel_mau_chua_loi.value, 'mau_vien': sel_mau_vien_loi.value, 'mau_bong': sel_mau_bong_loi.value,
+                                    'font': sel_font_loi.value or 'Arial', 'dam': bool(sw_dam.value), 'nghieng': bool(sw_nghieng.value),
+                                    'in_hoa': bool(sw_hoa.value), 'lech': float(sl_lech.value or 0),
+                                    **({'lyric_x': float(bc_state['loi'][0]), 'lyric_y': float(bc_state['loi'][1])} if bc_state.get('loi') else {})}
+
+                        def chon_mau(ten):
+                            p = MAU_CO_SAN.get(ten)
+                            if not p:
+                                return
+                            chon_ten['v'] = ten
+                            for sel, k in ((sel_hieu_ung_loi, 'hieu_ung'), (sel_vao_loi, 'vao'), (sel_vi_tri_loi, 'vi_tri'), (sel_kieu_vien_loi, 'kieu_vien'),
+                                           (sel_co_chu_loi, 'co_chu'), (sel_mau_loi, 'mau'), (sel_mau_chua_loi, 'mau_chua'),
+                                           (sel_mau_vien_loi, 'mau_vien'), (sel_mau_bong_loi, 'mau_bong')):
+                                try: sel.value = p[k]
+                                except Exception: pass
+                            sw_dam.value, sw_hoa.value, sw_nghieng.value = p['dam'], p['in_hoa'], p['nghieng']
+                            sel_font_loi.value = p['font'] if p['font'] in font_state['ds'] else 'Arial'
+                            lbl_chon_mau.text = f'Đang dùng kiểu: {ten}. Xem ngay ở khung XEM TRƯỚC TRỰC TIẾP (tự cập nhật).'
+                            ve_luoi()
+
+                        ve_luoi()
+                        async def nap_thumb():
+                            try:
+                                thumbs_state['d'] = await run.io_bound(tao_tat_ca_thumb, MAU_CO_SAN, list(font_state['ds'].keys()))
+                            except Exception as e:
+                                print(f"⚠️ Không dựng được ảnh minh hoạ kiểu chữ: {e}")
+                                return
+                            ve_luoi()
+                        ui.timer(1.0, nap_thumb, once=True)
+
+                        ui.label('CÂU MẪU XEM TRƯỚC').classes('text-[11px] font-bold text-slate-300 tracking-widest uppercase mt-2')
+                        inp_pv = ui.textarea('Câu mẫu để xem thử (mỗi dòng 1 câu, tối đa 3 dòng)',
+                                             value='Em ơi đừng đi xa anh nhé\nMình cùng nhau hát khúc ca này').classes('w-full').props('dark outlined dense autogrow')
+                        ui.label('Bản xem trước nằm ở khung XEM TRƯỚC TRỰC TIẾP (cột bên phải) và tự cập nhật mỗi khi bạn đổi kiểu lời, khung, logo hay video nền - không cần bấm gì.').classes('text-[11px] text-slate-500 leading-snug')
+
+                        ui.label('Lưu ý: khi bật lời, bước cuối phải dựng lại toàn bộ video (ưu tiên GPU) nên sẽ lâu hơn so với không có lời.').classes('text-[11px] text-amber-400/80 leading-snug')
+
+                with ui.card().classes('w-full p-5 pro-card'):
+                    tieu_de_buoc(3, 'Thông số render', 'Chuyển cảnh, tốc độ, chất lượng và độ dài video')
+                
+                    with ui.row().classes('w-full gap-3 mb-5'):
+                        sel_hieu_ung = ui.select(['Mờ êm ái', 'Tối thui', 'Chớp sáng', 'Cắt cái rụp'], value='Mờ êm ái', label='Chuyển cảnh').classes('grow basis-[130px] min-w-0').props('dark outlined dense')
+                        sel_tg_hieu_ung = ui.select({0.5: '0.5s', 1.0: '1.0s', 1.5: '1.5s', 2.0: '2.0s'}, value=1.0, label='Thời gian').classes('grow basis-[130px] min-w-0').props('dark outlined dense')
+                        sel_toc_do = ui.select({0.8: '0.8x (Chậm)', 1.0: '1.0x (Gốc)', 1.2: '1.2x (Nhanh)'}, value=1.0, label='Tốc độ').classes('grow basis-[130px] min-w-0').props('dark outlined dense')
+                        sel_chat_luong = ui.select({'5000k': 'Nhẹ (CapCut)', '10000k': 'Nét cao', '20000k': 'Siêu nét'}, value='5000k', label='Chất lượng').classes('grow basis-[130px] min-w-0').props('dark outlined dense')
+
+                    with ui.column().classes('w-full mb-5 pt-5 border-t border-[#334155] gap-3'):
+                        with ui.column().classes('gap-0'):
+                            ui.label('ĐỘ DÀI VIDEO').classes('text-[12px] font-bold text-slate-200 tracking-wider')
+                            ui.label('Chọn cách quyết định độ dài của mỗi video').classes('text-[11px] text-slate-500')
+
+                        dur_mode = {'value': 'khoang'}
+                        nhac_cache = {'key': None, 'giay': 0, 'dang_tinh': False}
+                        dur_cards = {}
+
+                        def _tong_giay(p_el, g_el):
+                            try: p = max(0, int(p_el.value or 0))
+                            except Exception: p = 0
+                            try: g = max(0, int(g_el.value or 0))
+                            except Exception: g = 0
+                            return p * 60 + g
+
+                        def _fmt_mmss(total):
+                            h, rest = divmod(int(total), 3600)
+                            m, s = divmod(rest, 60)
+                            return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+                        def _ds_nhac_tat_ca():
+                            return app_state['ds_nhac_chuan'] + app_state['ds_nhac_hay'] + app_state['ds_nhac_thuong'] + app_state.get('ds_nhac_suno', [])
+
+                        def lay_do_dai():
+                            all_songs = _ds_nhac_tat_ca()
+                            tong = 0
+                            loi = []
+                            for f in all_songs:
+                                dur = get_video_duration(f) if os.path.exists(f) else 0.0
+                                if dur > 0:
+                                    tong += dur
+                                else:
+                                    loi.append(os.path.basename(f))
+
+                            if loi:
+                                msg = f"{loi[0]}" if len(loi) == 1 else f"{loi[0]} và {len(loi)-1} bài khác"
+                                print(f"⚠️ Phát hiện {len(loi)} bài nhạc hỏng (Đã tự động bỏ qua): {msg}")
+
+                            if tong == 0 and all_songs:
+                                raise Exception("Tất cả nhạc đều hỏng!")
+
+                            return tong
+
+                        def cap_nhat_tom_tat(*_):
+                            # tự đổi giây >= 60 thành phút (vd 90 giây -> 1 phút 30 giây)
+                            for p_el, g_el in ((min_phut, min_giay), (max_phut, max_giay)):
+                                try: g = int(g_el.value or 0)
+                                except Exception: g = 0
+                                if g >= 60 or g < 0:
+                                    try: p = int(p_el.value or 0)
+                                    except Exception: p = 0
+                                    extra, g_new = divmod(g, 60)
+                                    p_el.value = max(0, p + extra)
+                                    g_el.value = g_new
+                            lo, hi = _tong_giay(min_phut, min_giay), _tong_giay(max_phut, max_giay)
+                            if lo > hi: lo, hi = hi, lo
+                            if hi == 0:
+                                lbl_tom_tat.text = 'Không giới hạn: video chạy hết toàn bộ nhạc đã nạp'
+                            elif lo == hi:
+                                lbl_tom_tat.text = f'Mỗi video dài đúng {_fmt_mmss(lo)} (phút:giây)'
+                            else:
+                                lbl_tom_tat.text = f'Mỗi video dài ngẫu nhiên từ {_fmt_mmss(lo)} đến {_fmt_mmss(hi)} (phút:giây)'
+
+                        NUM_PROPS = 'dark outlined dense input-class="text-center font-bold text-[16px] text-white"'
+
+                        def o_thoi_gian(tieu_de, mo_ta, icon_name, icon_color, phut, giay):
+                            with ui.column().classes('grow basis-[240px] min-w-0 gap-2 p-3 list-row'):
+                                with ui.row().classes('items-center gap-2'):
+                                    ui.icon(icon_name, size='xs').classes(icon_color)
+                                    with ui.column().classes('gap-0'):
+                                        ui.label(tieu_de).classes('text-[12px] font-bold text-slate-100')
+                                        ui.label(mo_ta).classes('text-[10px] text-slate-500')
+                                with ui.row().classes('items-center gap-2 flex-nowrap'):
+                                    p_el = ui.number(value=phut, min=0, max=999, step=1, format='%d', on_change=cap_nhat_tom_tat).classes('grow basis-[90px] min-w-[80px]').props(NUM_PROPS + ' suffix="phút"')
+                                    ui.label(':').classes('text-slate-400 font-bold')
+                                    g_el = ui.number(value=giay, min=0, max=59, step=1, format='%d', on_change=cap_nhat_tom_tat).classes('grow basis-[90px] min-w-[80px]').props(NUM_PROPS + ' suffix="giây"')
+                            return p_el, g_el
+
+                        def _ve_lai_dur_mode():
+                            for k, (card, ic, chk) in dur_cards.items():
+                                active = (dur_mode['value'] == k)
+                                card.classes(replace='flex-1 basis-0 min-w-0 gap-1 p-3 rounded-xl cursor-pointer transition-all relative border ' + ('border-blue-400 bg-blue-500/10' if active else 'border-[#334155] bg-[#0f172a] hover:border-slate-500'))
                                 ic.classes(replace='text-blue-400' if active else 'text-slate-500')
                                 chk.set_visibility(active)
-                            lbl_mode_hint.text = MODE_INFO[tg_video.value][0]
-                        def chon_che_do_video(k):
-                            if tg_video.value == k: return
-                            tg_video.value = k
-                            app_state['video_don'] = []; app_state['ds_video'] = []; _reset_row('video_auto')
-                            _ve_lai_che_do()
-                        ui.label('CÁCH DÙNG VIDEO NỀN').classes('text-[10px] font-bold text-slate-400 tracking-wider')
-                        with ui.row().classes('w-full gap-2'):
-                            for _k, _icon, _title, _sub in [('gop', 'view_carousel', 'Gộp nhiều video', 'Ghép thành 1 clip'),
-                                                            ('don', 'repeat_one', 'Video xuyên suốt', 'Mỗi video = 1 dự án')]:
-                                with ui.column().classes('grow basis-[120px] min-w-0 gap-1 p-3 rounded-xl cursor-pointer border border-[#334155] bg-[#0f172a]') as _card:
+                            panel_khoang.set_visibility(dur_mode['value'] == 'khoang')
+                            panel_nhac.set_visibility(dur_mode['value'] == 'nhac')
+
+                        async def tinh_nhac(force=True):
+                            """Tính tổng thời lượng toàn bộ nhạc đã nạp (chạy nền, có lưu tạm để không tính lại khi nhạc không đổi)."""
+                            ds = _ds_nhac_tat_ca()
+                            key = tuple(ds)
+                            if not ds:
+                                nhac_cache.update(key=key, giay=0)
+                                lbl_nhac_tong.text = '--:--'
+                                lbl_nhac_chi_tiet.text = 'Chưa nạp nhạc. Hãy chọn thư mục nhạc ở khung ÂM NHẠC.'
+                                return 0
+                            if not force and nhac_cache['key'] == key and nhac_cache['giay'] > 0:
+                                return nhac_cache['giay']
+                            if nhac_cache['dang_tinh']:
+                                return 0
+                            nhac_cache['dang_tinh'] = True
+                            btn_tinh_nhac.disable()
+                            lbl_nhac_chi_tiet.text = 'Đang tính thời lượng nhạc...'
+                            try:
+                                giay = await run.io_bound(lay_do_dai)
+                            except Exception as e:
+                                lbl_nhac_tong.text = '--:--'
+                                lbl_nhac_chi_tiet.text = f'❌ {e}'
+                                print(f"🚨 [LỖI TÍNH NHẠC]: {e}")
+                                return 0
+                            finally:
+                                nhac_cache['dang_tinh'] = False
+                                btn_tinh_nhac.enable()
+                            nhac_cache.update(key=key, giay=giay)
+                            lbl_nhac_tong.text = _fmt_mmss(giay)
+                            lbl_nhac_chi_tiet.text = (f"{len(ds)} bài  •  Chuẩn {len(app_state['ds_nhac_chuan'])}  •  Ưu Tiên {len(app_state['ds_nhac_hay'])}  •  Phụ {len(app_state['ds_nhac_thuong'])}"
+                                                      f"  •  Suno {len(app_state.get('ds_nhac_suno', []))}")
+                            return giay
+
+                        async def chon_dur_mode(k):
+                            if dur_mode['value'] != k:
+                                dur_mode['value'] = k
+                                _ve_lai_dur_mode()
+                            if k == 'nhac':
+                                await tinh_nhac(force=False)
+
+                        async def _theo_doi_nhac():
+                            # đang ở chế độ "Khớp theo nhạc" mà người dùng đổi nhạc -> tự tính lại
+                            if dur_mode['value'] == 'nhac' and not nhac_cache['dang_tinh'] and tuple(_ds_nhac_tat_ca()) != nhac_cache['key']:
+                                await tinh_nhac(force=True)
+
+                        with ui.row().classes('w-full gap-2 flex-nowrap'):
+                            for _k, _icon, _title, _sub in [('khoang', 'tune', 'Tự chọn khoảng', 'Ngẫu nhiên từ … đến …'),
+                                                            ('nhac', 'music_note', 'Khớp theo nhạc', 'Dài bằng toàn bộ nhạc đã nạp')]:
+                                with ui.column().classes('flex-1 basis-0 min-w-0 gap-1 p-3 rounded-xl cursor-pointer border border-[#334155] bg-[#0f172a]') as _card:
                                     _ic = ui.icon(_icon, size='sm').classes('text-slate-500')
                                     ui.label(_title).classes('text-[12px] font-bold text-slate-100 leading-tight')
                                     ui.label(_sub).classes('text-[10px] text-slate-400 leading-tight')
                                     _chk = ui.icon('check_circle', size='xs').classes('absolute top-2 right-2 text-blue-400')
-                                _card.on('click', lambda k=_k: chon_che_do_video(k))
-                                mode_cards[_k] = (_card, _ic, _chk)
-                        lbl_mode_hint = ui.label('').classes('text-[11px] text-slate-500 mb-1 leading-snug')
-                        _ve_lai_che_do()
-                        media_row('Video Nền', 'video_auto', 'movie')
-                        media_row('Video Intro', 'intro', 'play_circle')
-                        media_row('Video Outro', 'outro', 'stop_circle')
-                        media_row('Khung PNG (chỉ video nền)', 'khung', 'filter_frames')
-                    with nhom('Âm nhạc', 'library_music'):
-                        media_row('Nhạc Chuẩn (phát trước)', 'nhac_chuan', 'music_note', True)
-                        media_row('Nhạc Ưu Tiên (theo thứ tự Chuẩn)', 'nhac_hay', 'library_music', True)
-                        media_row('Nhạc Phụ', 'nhac_thuong', 'queue_music', True)
-                        media_row('Nhạc Suno (Đắp bù)', 'nhac_suno', 'smart_toy', True)
-                        ui.label('Chọn thư mục nhạc (quét cả thư mục con). Phát hết Chuẩn → Ưu Tiên (cùng thứ tự với bài trùng tên bên Chuẩn) → Phụ → Suno đắp bù.').classes('text-[11px] text-slate-500 leading-snug')
-                        ui.button('Xem trước Chuẩn ↔ Ưu Tiên', icon='format_list_numbered', on_click=mo_xem_truoc_nhac).props('outline no-caps size="sm" color="primary"').classes('w-full border-[#334155]')
+                                _card.on('click', lambda k=_k: chon_dur_mode(k))
+                                dur_cards[_k] = (_card, _ic, _chk)
 
-            with ui.card().classes('w-full p-5 pro-card'):
-                tieu_de_buoc(2, 'Lời chạy theo nhạc', 'Karaoke tô màu từng chữ theo bài hát, giống CapCut')
+                        # ---------- Chế độ 1: tự chọn khoảng ----------
+                        panel_khoang = ui.column().classes('w-full gap-3')
+                        with panel_khoang:
+                            ui.label('Mỗi video được chọn ngẫu nhiên một độ dài nằm trong khoảng bên dưới').classes('text-[11px] text-slate-500')
+                            with ui.row().classes('w-full gap-3 items-stretch'):
+                                min_phut, min_giay = o_thoi_gian('Ngắn nhất', 'Độ dài tối thiểu', 'south', 'text-emerald-400', 20, 0)
+                                max_phut, max_giay = o_thoi_gian('Dài nhất', 'Độ dài tối đa', 'north', 'text-amber-400', 30, 0)
 
-                sw_loi = ui.switch('Hiện lời bài hát chạy theo nhạc', value=False).props('color="primary"').classes('text-[13px] font-semibold text-slate-100')
-                panel_loi = ui.column().classes('w-full gap-3 mt-2')
-                panel_loi.bind_visibility_from(sw_loi, 'value')
-                with panel_loi:
-                    sel_nguon_loi = ui.select({'auto': 'Tự nhận diện lời bằng AI (Whisper)', 'file': 'Chỉ dùng file lời có sẵn (.lrc / .srt)'},
-                                              value='auto', label='Nguồn lời').classes('w-full').props('dark outlined dense')
-                    ui.label('Nếu cạnh bài nhạc có file lời cùng tên (vd: bai1.mp3 + bai1.lrc hoặc bai1.srt) thì LUÔN dùng file đó trước. '
-                             'File .lrc nên có mốc thời gian để lời chạy khớp bài.').classes('text-[11px] text-slate-500 leading-snug -mt-1')
+                            with ui.row().classes('w-full items-center gap-2 px-3 py-2 rounded-lg bg-blue-500/10 border border-blue-500/20 flex-nowrap'):
+                                ui.icon('schedule', size='xs').classes('text-blue-400')
+                                lbl_tom_tat = ui.label('').classes('text-[12px] font-semibold text-blue-300')
+                            cap_nhat_tom_tat()
 
-                    row_ai = ui.row().classes('w-full gap-3')
-                    row_ai.bind_visibility_from(sel_nguon_loi, 'value', backward=lambda v: v == 'auto')
-                    with row_ai:
-                        sel_ngon_ngu_loi = ui.select({'vi': 'Tiếng Việt', 'en': 'English', 'ko': '한국어', 'ja': '日本語', 'zh': '中文', 'auto': 'Tự nhận diện'},
-                                                     value='vi', label='Ngôn ngữ bài hát').classes('grow basis-[150px] min-w-0').props('dark outlined dense')
-                        sel_model_loi = ui.select({'base': 'Nhanh (base)', 'small': 'Cân bằng (small)', 'medium': 'Chính xác (medium, chậm)'},
-                                                  value='small', label='Độ chính xác AI').classes('grow basis-[150px] min-w-0').props('dark outlined dense')
-                        ui.label('Lần đầu app tự cài thư viện (~200MB) và tải model AI nên cần Internet. Lời nhận diện xong được lưu thành file .lrc cạnh bài nhạc: '
-                                 'bạn có thể mở ra sửa chữ sai, lần sau app dùng luôn bản đã sửa (xoá file .lrc nếu muốn nhận diện lại).').classes('text-[11px] text-slate-500 leading-snug w-full')
+                            sel_che_do_nhac = ui.select(['Lặp vô tận', 'Không lặp (Báo lỗi)'], value='Lặp vô tận', label='Khi nhạc ngắn hơn độ dài video').classes('w-full').props('dark outlined dense')
+                            ui.label('Lặp vô tận: nhạc tự phát lại cho đủ độ dài  •  Không lặp: chỉ dùng nhạc đã có (thiếu sẽ đắp bằng Nhạc Suno hoặc báo lỗi)').classes('text-[11px] text-slate-500 -mt-2')
 
-                    ui.label('KIỂU CHỮ & HIỆU ỨNG').classes('text-[11px] font-bold text-slate-300 tracking-widest uppercase mt-2')
-                    lbl_chon_mau = ui.label('Bấm vào một kiểu bên dưới (mỗi kiểu gồm cả hiệu ứng chạy chữ, viền, màu và font). Muốn chỉnh riêng từng thứ thì mở mục "Tùy chỉnh chi tiết".').classes('text-[11px] text-slate-500 leading-snug')
-                    chon_ten = {'v': None}
-                    thumbs_state = {'d': {}}
-                    grid_mau = ui.element('div').classes('w-full grid grid-cols-3 sm:grid-cols-4 gap-2 max-h-[360px] overflow-y-auto pr-1 custom-scrollbar')
+                        # ---------- Chế độ 2: khớp theo nhạc ----------
+                        panel_nhac = ui.column().classes('w-full gap-3')
+                        with panel_nhac:
+                            with ui.row().classes('w-full items-center gap-4 p-4 list-row flex-nowrap'):
+                                ui.icon('music_note', size='md').classes('text-pink-400 shrink-0')
+                                with ui.column().classes('gap-0 grow min-w-0'):
+                                    ui.label('Tổng thời lượng nhạc').classes('text-[11px] text-slate-400')
+                                    lbl_nhac_tong = ui.label('--:--').classes('text-2xl font-bold text-white font-mono')
+                                    lbl_nhac_chi_tiet = ui.label('Chưa tính').classes('text-[11px] text-slate-400 truncate w-full')
+                                btn_tinh_nhac = ui.button('Tính lại', icon='refresh', on_click=lambda: tinh_nhac(force=True)).props('outline no-caps size="sm" color="primary"').classes('shrink-0 border-[#334155]')
+                            ui.label('Mỗi video dài đúng bằng tổng nhạc: phát hết Ưu Tiên → Phụ → Suno, không lặp và không bị cắt giữa bài. Đổi nhạc thì thời lượng tự cập nhật.').classes('text-[11px] text-slate-500 leading-snug')
 
-                    def ve_luoi():
-                        grid_mau.clear()
-                        with grid_mau:
-                            for ten in MAU_CO_SAN:
-                                act = (chon_ten['v'] == ten)
-                                card = ui.element('div').classes('cursor-pointer rounded-lg p-1 border transition-all ' + ('border-blue-400 bg-blue-500/10' if act else 'border-[#334155] bg-[#0f172a] hover:border-slate-500'))
-                                with card:
-                                    url = thumbs_state['d'].get(ten)
-                                    if url:
-                                        ui.image(url).classes('w-full rounded')
-                                    else:
-                                        ui.element('div').classes('w-full rounded bg-[#1e293b]').style('aspect-ratio: 16/9')
-                                    ui.label(ten).classes('text-[10px] text-slate-300 leading-tight mt-1 text-center w-full')
-                                card.on('click', lambda t=ten: chon_mau(t))
+                        _ve_lai_dur_mode()
+                        ui.timer(1.5, _theo_doi_nhac)
 
-                    MAU_OPT = {'#FFD400': 'Vàng', '#FF4D8D': 'Hồng', '#22D3EE': 'Xanh ngọc', '#4ADE80': 'Xanh lá', '#FFFFFF': 'Trắng',
-                               '#FF8A00': 'Cam', '#FF3B3B': 'Đỏ', '#A78BFA': 'Tím', '#3B82F6': 'Xanh dương', '#FFB000': 'Vàng cam', '#111111': 'Đen'}
-                    MAU_PHU = dict(MAU_OPT)
-                    MAU_PHU.update({'#000000': 'Đen tuyền', '#B8B8B8': 'Xám nhạt', '#FF6A00': 'Cam đậm', '#B45309': 'Nâu cam', '#7C2D12': 'Nâu đỏ',
-                                    '#9D174D': 'Hồng đậm', '#0E7490': 'Xanh biển đậm', '#FF2D95': 'Hồng sốc', '#00E5FF': 'Xanh điện', '#C2410C': 'Cam cháy'})
-                    font_opts = lay_ds_font()
-                    font_state = {'ds': font_opts}
+                    def chon_khung_tiep_theo():
+                        """Mỗi dự án lấy 1 khung: xáo trộn rồi lần lượt hết vòng mới sang vòng khác (không trùng khung liền trước)."""
+                        ds = [f for f in app_state.get('ds_khung', []) if os.path.exists(f)]
+                        if not ds: return ""
+                        hq = [f for f in app_state.get('khung_hang_doi', []) if f in ds]
+                        if not hq:
+                            hq = ds.copy(); random.shuffle(hq)
+                            if len(hq) > 1 and hq[0] == app_state.get('khung_cuoi'): hq.append(hq.pop(0))
+                        f = hq.pop(0)
+                        app_state['khung_hang_doi'] = hq; app_state['khung_cuoi'] = f
+                        return f
 
-                    with ui.expansion('Tùy chỉnh chi tiết (kiểu chạy chữ, font, màu, viền...)', icon='tune').classes('w-full rounded-lg border border-[#334155] text-slate-200').props('dense dark'):
-                        with ui.column().classes('w-full gap-3 p-3'):
-                            with ui.row().classes('w-full gap-3'):
-                                sel_hieu_ung_loi = ui.select(HIEU_UNG_CHU, value='kf', label='Kiểu chạy chữ').classes('grow basis-[240px] min-w-0').props('dark outlined dense')
-                                sel_vao_loi = ui.select(HIEU_UNG_VAO, value='fade', label='Hiệu ứng xuất hiện của câu').classes('grow basis-[220px] min-w-0').props('dark outlined dense')
-                            with ui.row().classes('w-full gap-3'):
-                                sel_kieu_vien_loi = ui.select(KIEU_VIEN, value='vien', label='Kiểu viền / nền chữ').classes('grow basis-[220px] min-w-0').props('dark outlined dense')
-                                sel_vi_tri_loi = ui.select({'duoi': 'Phía dưới', 'giua': 'Giữa màn hình', 'tren': 'Phía trên'},
-                                                           value='duoi', label='Vị trí').classes('grow basis-[150px] min-w-0').props('dark outlined dense')
-                            with ui.row().classes('w-full gap-3'):
-                                sel_co_chu_loi = ui.select({4.0: 'Rất nhỏ', 4.5: 'Nhỏ', 6.0: 'Vừa', 7.0: 'Khá lớn', 8.0: 'Lớn', 10.0: 'Rất lớn'},
-                                                           value=6.0, label='Cỡ chữ').classes('grow basis-[100px] min-w-0').props('dark outlined dense')
-                                sel_mau_loi = ui.select(MAU_PHU, value='#FFD400', label='Màu chữ đã hát').classes('grow basis-[120px] min-w-0').props('dark outlined dense')
-                                sel_mau_chua_loi = ui.select(MAU_PHU, value='#FFFFFF', label='Màu chữ chưa hát').classes('grow basis-[120px] min-w-0').props('dark outlined dense')
-                            with ui.row().classes('w-full gap-3'):
-                                sel_mau_vien_loi = ui.select(MAU_PHU, value='#000000', label='Màu viền / hộp / neon').classes('grow basis-[150px] min-w-0').props('dark outlined dense')
-                                sel_mau_bong_loi = ui.select(MAU_PHU, value='#000000', label='Màu bóng / khối 3D').classes('grow basis-[150px] min-w-0').props('dark outlined dense')
-                            with ui.row().classes('w-full gap-2 items-center flex-nowrap'):
-                                sel_font_loi = ui.select(font_opts, value='Arial', label='Font chữ (gõ để tìm)', with_input=True).classes('grow min-w-0').props('dark outlined dense')
-                                def lam_moi_font():
-                                    ds = lay_ds_font()
-                                    font_state['ds'] = ds
-                                    sel_font_loi.set_options(ds, value=sel_font_loi.value if sel_font_loi.value in ds else 'Arial')
-                                    ui.notify(f'Đã nạp {len(ds)} font.', type='info', position='top')
-                                def mo_thu_muc_font():
-                                    try:
-                                        os.makedirs(FONTS_DIR, exist_ok=True)
-                                        if os.name == 'nt':
-                                            os.startfile(os.path.abspath(FONTS_DIR))
-                                        else:
-                                            ui.notify(f'Thư mục font riêng: {os.path.abspath(FONTS_DIR)}', type='info', position='top', timeout=8000)
-                                    except Exception as e:
-                                        ui.notify(f'Không mở được thư mục font: {e}', type='negative', position='top')
-                                ui.button(icon='refresh', on_click=lam_moi_font).props('outline color="primary"').classes('h-[40px] w-[40px] border-[#334155]').tooltip('Nạp lại danh sách font')
-                                ui.button(icon='folder_open', on_click=mo_thu_muc_font).props('outline color="primary"').classes('h-[40px] w-[40px] border-[#334155]').tooltip('Mở thư mục font riêng')
-                            with ui.row().classes('w-full gap-6'):
-                                sw_dam = ui.switch('Chữ đậm', value=True).props('color="primary"').classes('text-[13px] text-slate-100')
-                                sw_nghieng = ui.switch('Chữ nghiêng', value=False).props('color="primary"').classes('text-[13px] text-slate-100')
-                                sw_hoa = ui.switch('IN HOA toàn bộ', value=False).props('color="primary"').classes('text-[13px] text-slate-100')
-                            ui.label('Muốn thêm font mới: bấm nút thư mục, chép file .ttf / .otf vào rồi bấm nút làm mới. Nên chọn font có hỗ trợ tiếng Việt có dấu.').classes('text-[11px] text-slate-500 leading-snug')
-
-                    with ui.column().classes('w-full gap-1 p-3 list-row'):
-                        with ui.row().classes('w-full items-center justify-between'):
-                            ui.label('Lệch nhịp lời so với giọng hát').classes('text-[12px] font-bold text-slate-100')
-                            lbl_lech = ui.label('+0.25 giây').classes('text-[12px] font-mono text-blue-300')
-                        sl_lech = ui.slider(min=-2.0, max=2.0, step=0.05, value=0.25).props('label color="primary"')
-                        sl_lech.on_value_change(lambda e: setattr(lbl_lech, 'text', f'{e.value:+.2f} giây'))
-                        ui.label('Thấy chữ chạy NHANH hơn giọng hát: kéo sang phải (+). Thấy chữ chạy CHẬM hơn: kéo sang trái (−). '
-                                 'Nên thử với 1 video ngắn vài phút rồi mới render hàng loạt.').classes('text-[11px] text-slate-500 leading-snug')
-
-                    def lay_cfg_loi():
-                        return {'bat': True, 'nguon': sel_nguon_loi.value, 'ngon_ngu': sel_ngon_ngu_loi.value, 'model': sel_model_loi.value,
-                                'hieu_ung': sel_hieu_ung_loi.value, 'vao': sel_vao_loi.value, 'vi_tri': sel_vi_tri_loi.value,
-                                'kieu_vien': sel_kieu_vien_loi.value, 'co_chu': float(sel_co_chu_loi.value), 'mau': sel_mau_loi.value,
-                                'mau_chua': sel_mau_chua_loi.value, 'mau_vien': sel_mau_vien_loi.value, 'mau_bong': sel_mau_bong_loi.value,
-                                'font': sel_font_loi.value or 'Arial', 'dam': bool(sw_dam.value), 'nghieng': bool(sw_nghieng.value),
-                                'in_hoa': bool(sw_hoa.value), 'lech': float(sl_lech.value or 0)}
-
-                    def chon_mau(ten):
-                        p = MAU_CO_SAN.get(ten)
-                        if not p:
+                    async def add_to_queue():
+                        if not (app_state['ds_video'] or app_state.get('video_don')) or (not app_state['ds_nhac_hay'] and not app_state['ds_nhac_chuan'] and not app_state['ds_nhac_thuong'] and not app_state.get('ds_nhac_suno', [])):
+                            ui.notify('Lỗi: Thiếu Video nền hoặc Nhạc!', type='negative')
                             return
-                        chon_ten['v'] = ten
-                        for sel, k in ((sel_hieu_ung_loi, 'hieu_ung'), (sel_vao_loi, 'vao'), (sel_vi_tri_loi, 'vi_tri'), (sel_kieu_vien_loi, 'kieu_vien'),
-                                       (sel_co_chu_loi, 'co_chu'), (sel_mau_loi, 'mau'), (sel_mau_chua_loi, 'mau_chua'),
-                                       (sel_mau_vien_loi, 'mau_vien'), (sel_mau_bong_loi, 'mau_bong')):
-                            try: sel.value = p[k]
-                            except Exception: pass
-                        sw_dam.value, sw_hoa.value, sw_nghieng.value = p['dam'], p['in_hoa'], p['nghieng']
-                        sel_font_loi.value = p['font'] if p['font'] in font_state['ds'] else 'Arial'
-                        lbl_chon_mau.text = f'Đang dùng kiểu: {ten}. Bấm XEM TRƯỚC bên dưới để xem trên video của bạn.'
-                        ve_luoi()
-
-                    ve_luoi()
-                    async def nap_thumb():
-                        try:
-                            thumbs_state['d'] = await run.io_bound(tao_tat_ca_thumb, MAU_CO_SAN, list(font_state['ds'].keys()))
-                        except Exception as e:
-                            print(f"⚠️ Không dựng được ảnh minh hoạ kiểu chữ: {e}")
-                            return
-                        ve_luoi()
-                    ui.timer(1.0, nap_thumb, once=True)
-
-                    ui.label('XEM TRƯỚC').classes('text-[11px] font-bold text-slate-300 tracking-widest uppercase mt-2')
-                    inp_pv = ui.textarea('Câu mẫu để xem thử (mỗi dòng 1 câu, tối đa 3 dòng)',
-                                         value='Em ơi đừng đi xa anh nhé\nMình cùng nhau hát khúc ca này').classes('w-full').props('dark outlined dense autogrow')
-                    lbl_pv = ui.label('Nền xem thử là video nền bạn đã chọn (chưa chọn thì dùng nền xanh tối). Sửa gì bên trên cũng bấm lại để xem.').classes('text-[11px] text-slate-500 leading-snug')
-
-                    async def xem_truoc():
-                        cfg = lay_cfg_loi()
-                        vids = app_state['ds_video'] or app_state.get('video_don') or []
-                        vpath = vids[0] if vids else ''
-                        btn_pv.disable()
-                        lbl_pv.text = 'Đang dựng bản xem thử (vài giây)...'
-                        try:
-                            ok, kq = await run.io_bound(tao_preview_loi, cfg, inp_pv.value or '', vpath)
-                        except Exception as e:
-                            ok, kq = False, str(e)[:200]
-                        finally:
-                            btn_pv.enable()
-                        if not ok:
-                            lbl_pv.text = f'❌ {kq}'
-                            ui.notify(kq, type='negative', position='top', timeout=8000)
-                            return
-                        lbl_pv.text = 'Bản xem thử đang tự phát lặp lại. Ưng ý thì bấm THÊM VÀO HÀNG ĐỢI RENDER ở dưới.'
-                        pv_video.set_source(f'/rsp_preview/{os.path.basename(kq)}?v={int(time.time() * 1000)}')
-                        pv_video.set_visibility(True)
-
-                    btn_pv = ui.button('XEM TRƯỚC KIỂU LỜI', icon='visibility', on_click=xem_truoc).props('unelevated no-caps').classes('w-full h-[40px] rounded-lg btn-main')
-                    pv_video = ui.video('', controls=True, autoplay=True, muted=True, loop=True).classes('w-full rounded-lg border border-[#334155]')
-                    pv_video.set_visibility(False)
-
-                    ui.label('Lưu ý: khi bật lời, bước cuối phải dựng lại toàn bộ video (ưu tiên GPU) nên sẽ lâu hơn so với không có lời.').classes('text-[11px] text-amber-400/80 leading-snug')
-
-            with ui.card().classes('w-full p-5 pro-card'):
-                tieu_de_buoc(3, 'Thông số render', 'Chuyển cảnh, tốc độ, chất lượng và độ dài video')
-                
-                with ui.row().classes('w-full gap-3 mb-5'):
-                    sel_hieu_ung = ui.select(['Mờ êm ái', 'Tối thui', 'Chớp sáng', 'Cắt cái rụp'], value='Mờ êm ái', label='Chuyển cảnh').classes('grow basis-[130px] min-w-0').props('dark outlined dense')
-                    sel_tg_hieu_ung = ui.select({0.5: '0.5s', 1.0: '1.0s', 1.5: '1.5s', 2.0: '2.0s'}, value=1.0, label='Thời gian').classes('grow basis-[130px] min-w-0').props('dark outlined dense')
-                    sel_toc_do = ui.select({0.8: '0.8x (Chậm)', 1.0: '1.0x (Gốc)', 1.2: '1.2x (Nhanh)'}, value=1.0, label='Tốc độ').classes('grow basis-[130px] min-w-0').props('dark outlined dense')
-                    sel_chat_luong = ui.select({'5000k': 'Nhẹ (CapCut)', '10000k': 'Nét cao', '20000k': 'Siêu nét'}, value='5000k', label='Chất lượng').classes('grow basis-[130px] min-w-0').props('dark outlined dense')
-
-                with ui.column().classes('w-full mb-5 pt-5 border-t border-[#334155] gap-3'):
-                    with ui.column().classes('gap-0'):
-                        ui.label('ĐỘ DÀI VIDEO').classes('text-[12px] font-bold text-slate-200 tracking-wider')
-                        ui.label('Chọn cách quyết định độ dài của mỗi video').classes('text-[11px] text-slate-500')
-
-                    dur_mode = {'value': 'khoang'}
-                    nhac_cache = {'key': None, 'giay': 0, 'dang_tinh': False}
-                    dur_cards = {}
-
-                    def _tong_giay(p_el, g_el):
-                        try: p = max(0, int(p_el.value or 0))
-                        except Exception: p = 0
-                        try: g = max(0, int(g_el.value or 0))
-                        except Exception: g = 0
-                        return p * 60 + g
-
-                    def _fmt_mmss(total):
-                        h, rest = divmod(int(total), 3600)
-                        m, s = divmod(rest, 60)
-                        return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
-
-                    def _ds_nhac_tat_ca():
-                        return app_state['ds_nhac_chuan'] + app_state['ds_nhac_hay'] + app_state['ds_nhac_thuong'] + app_state.get('ds_nhac_suno', [])
-
-                    def lay_do_dai():
-                        all_songs = _ds_nhac_tat_ca()
-                        tong = 0
-                        loi = []
-                        for f in all_songs:
-                            dur = get_video_duration(f) if os.path.exists(f) else 0.0
-                            if dur > 0:
-                                tong += dur
-                            else:
-                                loi.append(os.path.basename(f))
-
-                        if loi:
-                            msg = f"{loi[0]}" if len(loi) == 1 else f"{loi[0]} và {len(loi)-1} bài khác"
-                            print(f"⚠️ Phát hiện {len(loi)} bài nhạc hỏng (Đã tự động bỏ qua): {msg}")
-
-                        if tong == 0 and all_songs:
-                            raise Exception("Tất cả nhạc đều hỏng!")
-
-                        return tong
-
-                    def cap_nhat_tom_tat(*_):
-                        # tự đổi giây >= 60 thành phút (vd 90 giây -> 1 phút 30 giây)
-                        for p_el, g_el in ((min_phut, min_giay), (max_phut, max_giay)):
-                            try: g = int(g_el.value or 0)
-                            except Exception: g = 0
-                            if g >= 60 or g < 0:
-                                try: p = int(p_el.value or 0)
-                                except Exception: p = 0
-                                extra, g_new = divmod(g, 60)
-                                p_el.value = max(0, p + extra)
-                                g_el.value = g_new
-                        lo, hi = _tong_giay(min_phut, min_giay), _tong_giay(max_phut, max_giay)
-                        if lo > hi: lo, hi = hi, lo
-                        if hi == 0:
-                            lbl_tom_tat.text = 'Không giới hạn: video chạy hết toàn bộ nhạc đã nạp'
-                        elif lo == hi:
-                            lbl_tom_tat.text = f'Mỗi video dài đúng {_fmt_mmss(lo)} (phút:giây)'
-                        else:
-                            lbl_tom_tat.text = f'Mỗi video dài ngẫu nhiên từ {_fmt_mmss(lo)} đến {_fmt_mmss(hi)} (phút:giây)'
-
-                    NUM_PROPS = 'dark outlined dense input-class="text-center font-bold text-[16px] text-white"'
-
-                    def o_thoi_gian(tieu_de, mo_ta, icon_name, icon_color, phut, giay):
-                        with ui.column().classes('grow basis-[240px] min-w-0 gap-2 p-3 list-row'):
-                            with ui.row().classes('items-center gap-2'):
-                                ui.icon(icon_name, size='xs').classes(icon_color)
-                                with ui.column().classes('gap-0'):
-                                    ui.label(tieu_de).classes('text-[12px] font-bold text-slate-100')
-                                    ui.label(mo_ta).classes('text-[10px] text-slate-500')
-                            with ui.row().classes('items-center gap-2 flex-nowrap'):
-                                p_el = ui.number(value=phut, min=0, max=999, step=1, format='%d', on_change=cap_nhat_tom_tat).classes('grow basis-[90px] min-w-[80px]').props(NUM_PROPS + ' suffix="phút"')
-                                ui.label(':').classes('text-slate-400 font-bold')
-                                g_el = ui.number(value=giay, min=0, max=59, step=1, format='%d', on_change=cap_nhat_tom_tat).classes('grow basis-[90px] min-w-[80px]').props(NUM_PROPS + ' suffix="giây"')
-                        return p_el, g_el
-
-                    def _ve_lai_dur_mode():
-                        for k, (card, ic, chk) in dur_cards.items():
-                            active = (dur_mode['value'] == k)
-                            card.classes(replace='flex-1 basis-0 min-w-0 gap-1 p-3 rounded-xl cursor-pointer transition-all relative border ' + ('border-blue-400 bg-blue-500/10' if active else 'border-[#334155] bg-[#0f172a] hover:border-slate-500'))
-                            ic.classes(replace='text-blue-400' if active else 'text-slate-500')
-                            chk.set_visibility(active)
-                        panel_khoang.set_visibility(dur_mode['value'] == 'khoang')
-                        panel_nhac.set_visibility(dur_mode['value'] == 'nhac')
-
-                    async def tinh_nhac(force=True):
-                        """Tính tổng thời lượng toàn bộ nhạc đã nạp (chạy nền, có lưu tạm để không tính lại khi nhạc không đổi)."""
-                        ds = _ds_nhac_tat_ca()
-                        key = tuple(ds)
-                        if not ds:
-                            nhac_cache.update(key=key, giay=0)
-                            lbl_nhac_tong.text = '--:--'
-                            lbl_nhac_chi_tiet.text = 'Chưa nạp nhạc. Hãy chọn thư mục nhạc ở khung ÂM NHẠC.'
-                            return 0
-                        if not force and nhac_cache['key'] == key and nhac_cache['giay'] > 0:
-                            return nhac_cache['giay']
-                        if nhac_cache['dang_tinh']:
-                            return 0
-                        nhac_cache['dang_tinh'] = True
-                        btn_tinh_nhac.disable()
-                        lbl_nhac_chi_tiet.text = 'Đang tính thời lượng nhạc...'
-                        try:
-                            giay = await run.io_bound(lay_do_dai)
-                        except Exception as e:
-                            lbl_nhac_tong.text = '--:--'
-                            lbl_nhac_chi_tiet.text = f'❌ {e}'
-                            print(f"🚨 [LỖI TÍNH NHẠC]: {e}")
-                            return 0
-                        finally:
-                            nhac_cache['dang_tinh'] = False
-                            btn_tinh_nhac.enable()
-                        nhac_cache.update(key=key, giay=giay)
-                        lbl_nhac_tong.text = _fmt_mmss(giay)
-                        lbl_nhac_chi_tiet.text = (f"{len(ds)} bài  •  Chuẩn {len(app_state['ds_nhac_chuan'])}  •  Ưu Tiên {len(app_state['ds_nhac_hay'])}  •  Phụ {len(app_state['ds_nhac_thuong'])}"
-                                                  f"  •  Suno {len(app_state.get('ds_nhac_suno', []))}")
-                        return giay
-
-                    async def chon_dur_mode(k):
-                        if dur_mode['value'] != k:
-                            dur_mode['value'] = k
-                            _ve_lai_dur_mode()
-                        if k == 'nhac':
-                            await tinh_nhac(force=False)
-
-                    async def _theo_doi_nhac():
-                        # đang ở chế độ "Khớp theo nhạc" mà người dùng đổi nhạc -> tự tính lại
-                        if dur_mode['value'] == 'nhac' and not nhac_cache['dang_tinh'] and tuple(_ds_nhac_tat_ca()) != nhac_cache['key']:
-                            await tinh_nhac(force=True)
-
-                    with ui.row().classes('w-full gap-2 flex-nowrap'):
-                        for _k, _icon, _title, _sub in [('khoang', 'tune', 'Tự chọn khoảng', 'Ngẫu nhiên từ … đến …'),
-                                                        ('nhac', 'music_note', 'Khớp theo nhạc', 'Dài bằng toàn bộ nhạc đã nạp')]:
-                            with ui.column().classes('flex-1 basis-0 min-w-0 gap-1 p-3 rounded-xl cursor-pointer border border-[#334155] bg-[#0f172a]') as _card:
-                                _ic = ui.icon(_icon, size='sm').classes('text-slate-500')
-                                ui.label(_title).classes('text-[12px] font-bold text-slate-100 leading-tight')
-                                ui.label(_sub).classes('text-[10px] text-slate-400 leading-tight')
-                                _chk = ui.icon('check_circle', size='xs').classes('absolute top-2 right-2 text-blue-400')
-                            _card.on('click', lambda k=_k: chon_dur_mode(k))
-                            dur_cards[_k] = (_card, _ic, _chk)
-
-                    # ---------- Chế độ 1: tự chọn khoảng ----------
-                    panel_khoang = ui.column().classes('w-full gap-3')
-                    with panel_khoang:
-                        ui.label('Mỗi video được chọn ngẫu nhiên một độ dài nằm trong khoảng bên dưới').classes('text-[11px] text-slate-500')
-                        with ui.row().classes('w-full gap-3 items-stretch'):
-                            min_phut, min_giay = o_thoi_gian('Ngắn nhất', 'Độ dài tối thiểu', 'south', 'text-emerald-400', 20, 0)
-                            max_phut, max_giay = o_thoi_gian('Dài nhất', 'Độ dài tối đa', 'north', 'text-amber-400', 30, 0)
-
-                        with ui.row().classes('w-full items-center gap-2 px-3 py-2 rounded-lg bg-blue-500/10 border border-blue-500/20 flex-nowrap'):
-                            ui.icon('schedule', size='xs').classes('text-blue-400')
-                            lbl_tom_tat = ui.label('').classes('text-[12px] font-semibold text-blue-300')
-                        cap_nhat_tom_tat()
-
-                        sel_che_do_nhac = ui.select(['Lặp vô tận', 'Không lặp (Báo lỗi)'], value='Lặp vô tận', label='Khi nhạc ngắn hơn độ dài video').classes('w-full').props('dark outlined dense')
-                        ui.label('Lặp vô tận: nhạc tự phát lại cho đủ độ dài  •  Không lặp: chỉ dùng nhạc đã có (thiếu sẽ đắp bằng Nhạc Suno hoặc báo lỗi)').classes('text-[11px] text-slate-500 -mt-2')
-
-                    # ---------- Chế độ 2: khớp theo nhạc ----------
-                    panel_nhac = ui.column().classes('w-full gap-3')
-                    with panel_nhac:
-                        with ui.row().classes('w-full items-center gap-4 p-4 list-row flex-nowrap'):
-                            ui.icon('music_note', size='md').classes('text-pink-400 shrink-0')
-                            with ui.column().classes('gap-0 grow min-w-0'):
-                                ui.label('Tổng thời lượng nhạc').classes('text-[11px] text-slate-400')
-                                lbl_nhac_tong = ui.label('--:--').classes('text-2xl font-bold text-white font-mono')
-                                lbl_nhac_chi_tiet = ui.label('Chưa tính').classes('text-[11px] text-slate-400 truncate w-full')
-                            btn_tinh_nhac = ui.button('Tính lại', icon='refresh', on_click=lambda: tinh_nhac(force=True)).props('outline no-caps size="sm" color="primary"').classes('shrink-0 border-[#334155]')
-                        ui.label('Mỗi video dài đúng bằng tổng nhạc: phát hết Ưu Tiên → Phụ → Suno, không lặp và không bị cắt giữa bài. Đổi nhạc thì thời lượng tự cập nhật.').classes('text-[11px] text-slate-500 leading-snug')
-
-                    _ve_lai_dur_mode()
-                    ui.timer(1.5, _theo_doi_nhac)
-
-                async def add_to_queue():
-                    if not (app_state['ds_video'] or app_state.get('video_don')) or (not app_state['ds_nhac_hay'] and not app_state['ds_nhac_chuan'] and not app_state['ds_nhac_thuong'] and not app_state.get('ds_nhac_suno', [])):
-                        ui.notify('Lỗi: Thiếu Video nền hoặc Nhạc!', type='negative')
-                        return
                     
-                    # --- Danh sách dự án cần tạo: chế độ xuyên suốt => MỖI video 1 dự án; chế độ gộp => 1 dự án chung ---
-                    ds_don = list(app_state.get('video_don') or [])
-                    ds_cac_du_an = [[v] for v in ds_don] if ds_don else [app_state['ds_video'].copy()]
-                    so_du_an = len(ds_cac_du_an)
-                    che_do_video_dung = 'xuyen_suot' if ds_don else 'gop'
+                        # --- Danh sách dự án cần tạo: chế độ xuyên suốt => MỖI video 1 dự án; chế độ gộp => 1 dự án chung ---
+                        ds_don = list(app_state.get('video_don') or [])
+                        ds_cac_du_an = [[v] for v in ds_don] if ds_don else [app_state['ds_video'].copy()]
+                        so_du_an = len(ds_cac_du_an)
+                        che_do_video_dung = 'xuyen_suot' if ds_don else 'gop'
 
-                    che_do_nhac_dung = sel_che_do_nhac.value
-                    tong_giay_nhac = None
-                    lo = hi = 0
-                    if dur_mode['value'] == 'nhac':
-                        # KHỚP THEO NHẠC: video dài đúng bằng tổng toàn bộ nhạc, phát hết không lặp
-                        tong_giay_nhac = await tinh_nhac(force=False)
-                        if not tong_giay_nhac:
-                            ui.notify('Không tính được thời lượng nhạc. Hãy kiểm tra lại thư mục nhạc.', type='negative', position='top', timeout=6000)
-                            return
-                        che_do_nhac_dung = 'Không lặp (Báo lỗi)'
-                    else:
-                        lo, hi = _tong_giay(min_phut, min_giay), _tong_giay(max_phut, max_giay)
-                        if lo > hi: lo, hi = hi, lo
-                        if 'Không lặp' in sel_che_do_nhac.value and hi > 0:
-                            ui.notify('Đang đối chiếu thời gian nhạc...', type='info')
-                            try:
-                                tong_giay_nhac = await run.io_bound(lay_do_dai)
-                            except Exception as e:
-                                ui.notify(f"❌ KHÔNG THỂ THÊM: {str(e)}", type='negative', position='top', timeout=8000)
-                                return
-                            if lo > tong_giay_nhac:
-                                ui.notify(f'Cảnh báo: Thời gian tối thiểu ({lo}s) vượt quá tổng thời lượng Nhạc ({int(tong_giay_nhac)}s).', type='negative', position='top', timeout=5000)
-                                return
-
-                    def chon_t_secs():
+                        che_do_nhac_dung = sel_che_do_nhac.value
+                        tong_giay_nhac = None
+                        lo = hi = 0
                         if dur_mode['value'] == 'nhac':
-                            return int(math.ceil(tong_giay_nhac))
-                        if hi <= 0:
-                            return 0
-                        top = hi if tong_giay_nhac is None else max(lo, min(hi, int(tong_giay_nhac)))
-                        return random.randint(lo, top)
-
-                    # --- Cấu hình lời chạy theo nhạc ---
-                    cfg_loi = None
-                    if sw_loi.value:
-                        cfg_loi = lay_cfg_loi()
-                        if cfg_loi['nguon'] == 'file':
-                            tat_ca_bai = app_state['ds_nhac_hay'] + app_state['ds_nhac_chuan'] + app_state['ds_nhac_thuong'] + app_state.get('ds_nhac_suno', [])
-                            if not any(tim_file_loi(b) for b in tat_ca_bai):
-                                ui.notify('Bạn chọn "Chỉ dùng file lời có sẵn" nhưng chưa thấy file .lrc/.srt nào cạnh bài nhạc (phải trùng tên với bài nhạc). '
-                                          'Hãy đặt file lời vào hoặc đổi sang "Tự nhận diện lời bằng AI".', type='warning', position='top', timeout=9000)
+                            # KHỚP THEO NHẠC: video dài đúng bằng tổng toàn bộ nhạc, phát hết không lặp
+                            tong_giay_nhac = await tinh_nhac(force=False)
+                            if not tong_giay_nhac:
+                                ui.notify('Không tính được thời lượng nhạc. Hãy kiểm tra lại thư mục nhạc.', type='negative', position='top', timeout=6000)
                                 return
+                            che_do_nhac_dung = 'Không lặp (Báo lỗi)'
+                        else:
+                            lo, hi = _tong_giay(min_phut, min_giay), _tong_giay(max_phut, max_giay)
+                            if lo > hi: lo, hi = hi, lo
+                            if 'Không lặp' in sel_che_do_nhac.value and hi > 0:
+                                ui.notify('Đang đối chiếu thời gian nhạc...', type='info')
+                                try:
+                                    tong_giay_nhac = await run.io_bound(lay_do_dai)
+                                except Exception as e:
+                                    ui.notify(f"❌ KHÔNG THỂ THÊM: {str(e)}", type='negative', position='top', timeout=8000)
+                                    return
+                                if lo > tong_giay_nhac:
+                                    ui.notify(f'Cảnh báo: Thời gian tối thiểu ({lo}s) vượt quá tổng thời lượng Nhạc ({int(tong_giay_nhac)}s).', type='negative', position='top', timeout=5000)
+                                    return
 
-                    # --- Đặt tên theo thứ tự: video1, video2, video3... (tăng số cuối của tên bạn đặt) ---
-                    ten_goc = (input_ten.value or "video1").strip() or "video1"
-                    prefix_name = ten_goc.rstrip('0123456789')
-                    co_so = prefix_name != ten_goc
-                    so_bat_dau = 1
-                    if co_so:
-                        try: so_bat_dau = int(ten_goc[len(prefix_name):])
-                        except Exception: co_so = False
+                        def chon_t_secs():
+                            if dur_mode['value'] == 'nhac':
+                                return int(math.ceil(tong_giay_nhac))
+                            if hi <= 0:
+                                return 0
+                            top = hi if tong_giay_nhac is None else max(lo, min(hi, int(tong_giay_nhac)))
+                            return random.randint(lo, top)
 
-                    ten_da_them = []
-                    for idx, ds_v in enumerate(ds_cac_du_an):
-                        if co_so: ten = f"{prefix_name}{so_bat_dau + idx}"
-                        elif so_du_an > 1: ten = f"{ten_goc}{idx + 1}"
-                        else: ten = ten_goc
-                        du_an = {
-                            "ten_file": ten,
-                            "ds_video": ds_v,
-                            "che_do_video": che_do_video_dung,
+                        # --- Cấu hình lời chạy theo nhạc ---
+                        cfg_loi = None
+                        if sw_loi.value:
+                            cfg_loi = lay_cfg_loi()
+                            if cfg_loi['nguon'] == 'file':
+                                tat_ca_bai = app_state['ds_nhac_hay'] + app_state['ds_nhac_chuan'] + app_state['ds_nhac_thuong'] + app_state.get('ds_nhac_suno', [])
+                                if not any(tim_file_loi(b) for b in tat_ca_bai):
+                                    ui.notify('Bạn chọn "Chỉ dùng file lời có sẵn" nhưng chưa thấy file .lrc/.srt nào cạnh bài nhạc (phải trùng tên với bài nhạc). '
+                                              'Hãy đặt file lời vào hoặc đổi sang "Tự nhận diện lời bằng AI".', type='warning', position='top', timeout=9000)
+                                    return
 
-                            "ds_nhac_hay": app_state['ds_nhac_hay'].copy(),
-                            "ds_nhac_chuan": app_state['ds_nhac_chuan'].copy(),
-                            "ds_nhac_thuong": app_state['ds_nhac_thuong'].copy(),
-                            "ds_nhac_suno": app_state.get('ds_nhac_suno', []).copy(),
-                            "file_intro": app_state.get('file_intro', ""), "file_outro": app_state.get('file_outro', ""),
-                            "file_khung": app_state.get('file_khung', ""),
-                            "target_seconds": chon_t_secs(), "output_dir": app_state['output_dir'],
-                            "hieu_ung": sel_hieu_ung.value, "tg_hieu_ung": sel_tg_hieu_ung.value,
-                            "v_speed": sel_toc_do.value,
-                            "che_do_nhac": che_do_nhac_dung,
-                            "chat_luong": sel_chat_luong.value,
-                            "cfg_loi": dict(cfg_loi) if cfg_loi else None,
-                            "trang_thai": "Chờ xử lý", "color": "slate-400", "progress": 0
-                        }
-                        app_state['hang_doi'].append(du_an)
-                        ten_da_them.append(ten)
-                    ve_lai_hang_doi()
+                        # --- Đặt tên theo thứ tự: video1, video2, video3... (tăng số cuối của tên bạn đặt) ---
+                        ten_goc = (input_ten.value or "video1").strip() or "video1"
+                        prefix_name = ten_goc.rstrip('0123456789')
+                        co_so = prefix_name != ten_goc
+                        so_bat_dau = 1
+                        if co_so:
+                            try: so_bat_dau = int(ten_goc[len(prefix_name):])
+                            except Exception: co_so = False
 
-                    # tên cho lần thêm tiếp theo
-                    if co_so: input_ten.value = f"{prefix_name}{so_bat_dau + so_du_an}"
-                    elif so_du_an > 1: input_ten.value = f"{ten_goc}{so_du_an + 1}"
-                    if so_du_an > 1:
-                        ui.notify(f'Đã thêm {so_du_an} video vào hàng đợi: {ten_da_them[0]} → {ten_da_them[-1]}', type='positive', position='top')
+                        ten_da_them = []
+                        for idx, ds_v in enumerate(ds_cac_du_an):
+                            if co_so: ten = f"{prefix_name}{so_bat_dau + idx}"
+                            elif so_du_an > 1: ten = f"{ten_goc}{idx + 1}"
+                            else: ten = ten_goc
+                            du_an = {
+                                "ten_file": ten,
+                                "ds_video": ds_v,
+                                "che_do_video": che_do_video_dung,
 
-                ui.button('THÊM VÀO HÀNG ĐỢI RENDER', icon='playlist_add', on_click=add_to_queue).classes('w-full h-[45px] rounded-lg btn-main')
+                                "ds_nhac_hay": app_state['ds_nhac_hay'].copy(),
+                                "ds_nhac_chuan": app_state['ds_nhac_chuan'].copy(),
+                                "ds_nhac_thuong": app_state['ds_nhac_thuong'].copy(),
+                                "ds_nhac_suno": app_state.get('ds_nhac_suno', []).copy(),
+                                "file_intro": app_state.get('file_intro', ""), "file_outro": app_state.get('file_outro', ""),
+                                "file_khung": chon_khung_tiep_theo(),
+                                "file_logo": app_state.get('file_logo', ""), "logo_pos": app_state.get('logo_pos', 'tr'), "logo_size": app_state.get('logo_size', 12), "bo_cuc": lay_bo_cuc(), "bc_state": copy.deepcopy(bc_state),
+                                "target_seconds": chon_t_secs(), "output_dir": app_state['output_dir'],
+                                "hieu_ung": sel_hieu_ung.value, "tg_hieu_ung": sel_tg_hieu_ung.value,
+                                "v_speed": sel_toc_do.value,
+                                "che_do_nhac": che_do_nhac_dung,
+                                "chat_luong": sel_chat_luong.value,
+                                "cfg_loi": dict(cfg_loi) if cfg_loi else None,
+                                "trang_thai": "Chờ xử lý", "color": "slate-400", "progress": 0
+                            }
+                            ap_bc_vao_du_an(du_an)
+                            app_state['hang_doi'].append(du_an)
+                            ten_da_them.append(ten)
+                        ve_lai_hang_doi()
+
+                        # tên cho lần thêm tiếp theo
+                        if co_so: input_ten.value = f"{prefix_name}{so_bat_dau + so_du_an}"
+                        elif so_du_an > 1: input_ten.value = f"{ten_goc}{so_du_an + 1}"
+                        if so_du_an > 1:
+                            ui.notify(f'Đã thêm {so_du_an} video vào hàng đợi: {ten_da_them[0]} → {ten_da_them[-1]}', type='positive', position='top')
+
+                    ui.button('THÊM VÀO HÀNG ĐỢI RENDER', icon='playlist_add', on_click=add_to_queue).classes('w-full h-[45px] rounded-lg btn-main')
 
         with ui.element('div').classes('rsp-col custom-scrollbar'):
+
+            with col_a:   # thẻ xem trước nằm dưới Kho tài nguyên (cột 1), hàng đợi render riêng ở cột 3
+                # ---------- XEM TRƯỚC TRỰC TIẾP: video nền + khung + logo (+ lời), tự cập nhật khi có thay đổi ----------
+                with ui.card().classes('w-full pro-card p-4 gap-2'):
+                    with ui.row().classes('w-full items-center justify-between flex-nowrap'):
+                        with ui.row().classes('items-center gap-2 flex-nowrap'):
+                            ui.icon('visibility', size='sm').classes('text-blue-400')
+                            ui.label('XEM TRƯỚC TRỰC TIẾP').classes('text-xs font-bold text-blue-400 tracking-widest uppercase')
+                        with ui.row().classes('items-center gap-2 flex-nowrap'):
+                            btn_pv_reset = ui.button('Đặt lại vị trí', icon='restart_alt').props('outline no-caps dense size="sm" color="primary"').classes('border-[#334155] px-2')
+                            lbl_pv_tt = ui.label('Tự cập nhật khi bạn thay đổi').classes('text-[11px] text-slate-500 text-right')
+                    sel_pv_video = ui.select({'__first__': 'Video đầu tiên'}, value='__first__', label='Xem thử với video').props('dark outlined dense').classes('w-full')
+                    sel_pv_khung = ui.select({'__none__': 'Không dùng khung'}, value='__none__', label='Xem thử với khung').props('dark outlined dense').classes('w-full')
+                    with ui.element('div').classes('w-full rounded-lg border border-[#334155] bg-[#0f172a] overflow-hidden flex items-center justify-center').style('height:var(--pv-h)').props('id=rsp-pv-wrap'):
+                        pv_img = ui.element('img').style('height:var(--pv-h);width:100%;object-fit:contain')
+                        pv_video = ui.video('', controls=False, autoplay=True, muted=True, loop=True).style('height:var(--pv-h);width:100%;object-fit:contain')
+                    pv_img.set_visibility(False); pv_video.set_visibility(False)
+                    with ui.row().classes('w-full gap-2 flex-nowrap'):
+                        def _doi_chu(e):
+                            try: bc_state['loi_size'] = float(e.value) if e.value else None
+                            except Exception: pass
+                        def _doi_logo(e):
+                            try:
+                                if e.value: num_logo_size.value = int(e.value)
+                            except Exception: pass
+                        def _doi_khung_so(e):
+                            try:
+                                if e.value: bc_state['khung'] = [bc_state['khung'][0], bc_state['khung'][1], float(e.value)]
+                            except Exception: pass
+                        n_chu = ui.number('Cỡ chữ lời', value=float(sel_co_chu_loi.value), min=2, max=16, step=0.5, format='%.1f', on_change=_doi_chu).props('dark outlined dense').classes('grow basis-0 min-w-0')
+                        n_logo = ui.number('Cỡ logo %', value=int(app_state.get('logo_size', 12)), min=3, max=50, step=1, format='%.0f', on_change=_doi_logo).props('dark outlined dense').classes('grow basis-0 min-w-0')
+                        n_khung = ui.number('Cỡ khung %', value=100, min=30, max=200, step=5, format='%.0f', on_change=_doi_khung_so).props('dark outlined dense').classes('grow basis-0 min-w-0')
+                        sel_co_chu_loi.on_value_change(lambda e: setattr(n_chu, 'value', float(e.value)))
+                        num_logo_size.on_value_change(lambda e: setattr(n_logo, 'value', int(e.value or 12)))
+                    ui.label('KÉO THẢ chấm "Lời", "Logo", "Khung" trên video xem trước để đổi vị trí; gõ số vào ô Cỡ chữ / Cỡ logo / Cỡ khung để chỉnh kích thước chính xác. Intro/Outro không bị đè khung và logo.').classes('text-[11px] text-slate-500 leading-snug')
+
+                    pv_state = {'done': None, 'pending': None, 'busy': False, 'ds_khung': None}
+
+                    # ---------- KÉO THẢ NGAY TRÊN BẢN XEM TRƯỚC: lời / logo / khung (vị trí áp dụng cho cả lúc render) ----------
+                    def lay_bo_cuc():
+                        return bo_cuc_tu_bc(bc_state)
+
+                    def _on_rsp_drag(e):
+                        a = e.args
+                        if isinstance(a, list) and a: a = a[0]
+                        if isinstance(a, dict) and 'detail' in a: a = a['detail']
+                        if not isinstance(a, dict): return
+                        pid, k = str(a.get('id') or 'main'), a.get('k')
+                        d = None
+                        if pid == 'main':
+                            tgt = bc_state
+                        else:
+                            try:
+                                d = app_state['hang_doi'][int(pid[1:])]
+                            except Exception:
+                                return
+                            tgt = d.setdefault('bc_state', bc_mac_dinh())
+                        try:
+                            if k in ('loi', 'logo') and 'x' in a:
+                                tgt[k] = [round(float(a['x']), 1), round(float(a['y']), 1)]
+                            elif k == 'khung':
+                                cu = tgt.get('khung') or [50.0, 50.0, 100.0]
+                                tgt['khung'] = [round(float(a['x']), 1) if 'x' in a else cu[0], round(float(a['y']), 1) if 'y' in a else cu[1],
+                                                round(float(a['s']), 0) if 's' in a else cu[2]]
+                            if 'size' in a:
+                                v = float(a['size'])
+                                if k == 'loi':
+                                    tgt['loi_size'] = round(v, 1)
+                                elif k == 'logo':
+                                    if pid == 'main': num_logo_size.value = int(round(v))
+                                    else: tgt['logo_size'] = int(round(v))
+                        except Exception:
+                            return
+                        if d is not None:
+                            ap_bc_vao_du_an(d)
+                    ui.element('div').props('id=rsp-bridge').style('display:none').on('rsp_drag', _on_rsp_drag, args=['detail'])
+
+                    def dat_lai_bo_cuc():
+                        bc_state.update(bc_mac_dinh())
+                        n_chu.value = float(sel_co_chu_loi.value); n_khung.value = 100
+                        ui.notify('Đã đặt lại vị trí lời / logo / khung về mặc định.', type='info', position='top')
+                    btn_pv_reset.on_click(dat_lai_bo_cuc)
+
+                    def _pv_handles():
+                        return tinh_handles(bc_state, sel_vi_tri_loi.value, float(sel_co_chu_loi.value), bool(sw_loi.value),
+                                            app_state.get('file_logo', ''), app_state.get('logo_pos', 'tr'), app_state.get('logo_size', 12),
+                                            sel_pv_khung.value not in (None, '__none__'))
+
+                    def _pv_cap_nhat_ds_khung():
+                        ds = list(app_state.get('ds_khung', []))
+                        if ds != pv_state['ds_khung']:
+                            pv_state['ds_khung'] = ds
+                            opts = {'__none__': 'Không dùng khung'}
+                            for f_ in ds: opts[f_] = os.path.basename(f_)
+                            sel_pv_khung.set_options(opts, value=(ds[0] if ds else '__none__'))
+
+                    def _pv_cap_nhat_ds_video():
+                        ds = list(app_state['ds_video'] or app_state.get('video_don') or [])
+                        if ds != pv_state.get('ds_video'):
+                            pv_state['ds_video'] = ds
+                            opts = {'__first__': 'Video đầu tiên'}
+                            for f_ in ds: opts[f_] = os.path.basename(f_)
+                            sel_pv_video.set_options(opts, value='__first__')
+
+                    def _pv_lay_tham_so():
+                        cfg = lay_cfg_loi() if sw_loi.value else None
+                        vids = app_state['ds_video'] or app_state.get('video_don') or []
+                        vpath = vids[0] if vids else ''
+                        if sel_pv_video.value not in (None, '__first__') and sel_pv_video.value in vids: vpath = sel_pv_video.value
+                        khung = '' if sel_pv_khung.value in (None, '__none__') else sel_pv_khung.value
+                        text = inp_pv.value if cfg else ''
+                        bc = lay_bo_cuc()
+                        sig = (repr(sorted(cfg.items(), key=lambda kv: str(kv[0]))) if cfg else '', text, vpath, khung,
+                               app_state.get('file_logo', ''), app_state.get('logo_pos', 'tr'), app_state.get('logo_size', 12), repr(sorted(bc.items())))
+                        return sig, (cfg, text, vpath, khung, app_state.get('file_logo', ''), app_state.get('logo_pos', 'tr'), app_state.get('logo_size', 12), bc)
+
+                    async def _pv_tick():
+                        if pv_state['busy']: return
+                        try:
+                            _pv_cap_nhat_ds_khung()
+                            _pv_cap_nhat_ds_video()
+                            ui.run_javascript('window.rspSet && rspSet(' + json.dumps(_pv_handles()) + ', "main")')
+                            sig, tham_so = _pv_lay_tham_so()
+                        except Exception:
+                            return
+                        if sig == pv_state['done']:
+                            pv_state['pending'] = None; return
+                        if sig != pv_state['pending']:      # còn đang thay đổi -> đợi nhịp sau cho ổn định rồi mới dựng
+                            pv_state['pending'] = sig; return
+                        pv_state['busy'] = True
+                        lbl_pv_tt.text = 'Đang cập nhật xem trước...'
+                        try:
+                            ok, kq, loai = await run.io_bound(tao_preview_tong, *tham_so)
+                        except Exception as e:
+                            ok, kq, loai = False, str(e)[:200], ''
+                        finally:
+                            pv_state['busy'] = False
+                        pv_state['done'] = sig
+                        if not ok:
+                            lbl_pv_tt.text = '❌ ' + str(kq)[:120]
+                            return
+                        url = f'/rsp_preview/{os.path.basename(kq)}?v={int(time.time() * 1000)}'
+                        if loai == 'video':
+                            pv_img.set_visibility(False); pv_video.set_source(url); pv_video.set_visibility(True)
+                        else:
+                            pv_video.set_visibility(False); pv_img._props.__setitem__('src', url) or pv_img.update(); pv_img.set_visibility(True)
+                        lbl_pv_tt.text = 'Đã cập nhật • tự cập nhật khi bạn thay đổi'
+
+                    ui.timer(0.8, _pv_tick)
 
             with ui.card().classes('w-full pro-card p-0 flex flex-col overflow-hidden rsp-queue'):
                 with ui.row().classes('w-full px-4 sm:px-6 py-3 gap-2 border-b border-[#334155] items-center justify-between bg-[#1e293b] shrink-0'):
@@ -2762,9 +3244,102 @@ def main_page():
 
                 ui_elements = {}
 
+                def _phu_de(d):
+                    return (f"Thời lượng: {d['target_seconds']//60} phút {d['target_seconds']%60:02d}s • Cân bằng phần cứng{' • Có lời karaoke' if d.get('cfg_loi') else ''}{(' • Khung: ' + os.path.basename(d['file_khung'])) if d.get('file_khung') else ''}{' • Có logo' if d.get('file_logo') else ''}")
+
+                def dung_pane_hang_doi(i, d):
+                    """Ô xem trước riêng của 1 video trong hàng đợi: kéo thả lời / logo / khung, kéo chấm vuông để đổi cỡ."""
+                    pid = f'q{i}'
+                    ps = {'done': None, 'pending': None, 'busy': False}
+                    d.setdefault('bc_state', bc_mac_dinh())
+                    with ui.expansion('Xem trước & chỉnh vị trí video này', icon='visibility').classes('w-full rounded-lg border border-[#334155] text-slate-200').props('dense dark') as exp:
+                        with ui.column().classes('w-full gap-2 p-2'):
+                            lbl_q = ui.label('Đang dựng xem trước...').classes('text-[11px] text-slate-500')
+                            with ui.element('div').classes('w-full rounded-lg border border-[#334155] bg-[#0f172a] overflow-hidden flex items-center justify-center').style('height:220px').props(f'id=rsp-pv-wrap-{pid}'):
+                                q_img = ui.element('img').style('height:220px;width:100%;object-fit:contain')
+                                q_vid = ui.video('', controls=False, autoplay=True, muted=True, loop=True).style('height:220px;width:100%;object-fit:contain')
+                            q_img.set_visibility(False); q_vid.set_visibility(False)
+                            cfg0 = d.get('cfg_loi') or {}
+                            with ui.row().classes('w-full gap-2 flex-nowrap'):
+                                def _q_chu(e, dd=d):
+                                    try: dd['bc_state']['loi_size'] = float(e.value) if e.value else None; ap_bc_vao_du_an(dd)
+                                    except Exception: pass
+                                def _q_logo(e, dd=d):
+                                    try: dd['bc_state']['logo_size'] = int(e.value) if e.value else None; ap_bc_vao_du_an(dd)
+                                    except Exception: pass
+                                def _q_khung(e, dd=d):
+                                    try:
+                                        kh = dd['bc_state'].get('khung') or [50.0, 50.0, 100.0]
+                                        if e.value: dd['bc_state']['khung'] = [kh[0], kh[1], float(e.value)]
+                                        ap_bc_vao_du_an(dd)
+                                    except Exception: pass
+                                q_chu = ui.number('Cỡ chữ lời', value=float(d['bc_state'].get('loi_size') or cfg0.get('co_chu', 6.0)), min=2, max=16, step=0.5, format='%.1f', on_change=_q_chu).props('dark outlined dense').classes('grow basis-0 min-w-0')
+                                q_logo = ui.number('Cỡ logo %', value=int(d['bc_state'].get('logo_size') or d.get('logo_size', 12)), min=3, max=50, step=1, format='%.0f', on_change=_q_logo).props('dark outlined dense').classes('grow basis-0 min-w-0')
+                                q_khung = ui.number('Cỡ khung %', value=float((d['bc_state'].get('khung') or [50, 50, 100])[2]), min=30, max=200, step=5, format='%.0f', on_change=_q_khung).props('dark outlined dense').classes('grow basis-0 min-w-0')
+                                if not cfg0: q_chu.disable()
+                                if not d.get('file_logo'): q_logo.disable()
+                                if not d.get('file_khung'): q_khung.disable()
+                            ui.label('Kéo chấm Lời / Logo / Khung để dời; gõ số vào các ô Cỡ để chỉnh kích thước. Chỉ áp dụng cho video này.').classes('text-[11px] text-slate-500 leading-snug')
+                            def _reset_q(dd=d):
+                                dd['bc_state'] = bc_mac_dinh()
+                                ap_bc_vao_du_an(dd)
+                                q_chu.value = float(cfg0.get('co_chu', 6.0)); q_logo.value = int(dd.get('logo_size', 12)); q_khung.value = 100
+                            ui.button('Đặt lại vị trí video này', icon='restart_alt', on_click=_reset_q).props('outline no-caps dense size="sm" color="primary"').classes('border-[#334155]')
+
+                    def _handles_q():
+                        cfg = d.get('cfg_loi') or {}
+                        return tinh_handles(d['bc_state'], cfg.get('vi_tri', 'duoi'), cfg.get('co_chu', 6.0), bool(cfg),
+                                            d.get('file_logo', ''), d.get('logo_pos', 'tr'), d.get('logo_size', 12), bool(d.get('file_khung')))
+
+                    async def tick_q():
+                        if ps['busy']: return
+                        try:
+                            ui.run_javascript('window.rspSet && rspSet(' + json.dumps(_handles_q()) + ', ' + json.dumps(pid) + ')')
+                            cfg = d.get('cfg_loi')
+                            vids = d.get('ds_video') or []
+                            vpath = vids[0] if vids else ''
+                            text = inp_pv.value if cfg else ''
+                            khung = d.get('file_khung', '') or ''
+                            bc = dict(d.get('bo_cuc') or {})
+                            sig = (repr(sorted(cfg.items(), key=lambda kv: str(kv[0]))) if cfg else '', text, vpath, khung, d.get('file_logo', ''),
+                                   d.get('logo_pos', 'tr'), d.get('logo_size', 12), repr(sorted(bc.items())))
+                        except Exception:
+                            return
+                        if sig == ps['done']:
+                            ps['pending'] = None; return
+                        if sig != ps['pending']:
+                            ps['pending'] = sig; return
+                        ps['busy'] = True
+                        lbl_q.text = 'Đang cập nhật xem trước...'
+                        try:
+                            ok, kq, loai = await run.io_bound(tao_preview_tong, cfg, text, vpath, khung, d.get('file_logo', ''), d.get('logo_pos', 'tr'), d.get('logo_size', 12), bc, pid)
+                        except Exception as e:
+                            ok, kq, loai = False, str(e)[:200], ''
+                        finally:
+                            ps['busy'] = False
+                        ps['done'] = sig
+                        if not ok:
+                            lbl_q.text = '❌ ' + str(kq)[:120]
+                            return
+                        url = f'/rsp_preview/{os.path.basename(kq)}?v={int(time.time() * 1000)}'
+                        if loai == 'video':
+                            q_img.set_visibility(False); q_vid.set_source(url); q_vid.set_visibility(True)
+                        else:
+                            q_vid.set_visibility(False); q_img._props.__setitem__('src', url) or q_img.update(); q_img.set_visibility(True)
+                        lbl_q.text = 'Đã cập nhật • tự cập nhật khi bạn kéo thả'
+
+                    timer_q = ui.timer(0.8, tick_q, active=False)
+                    def _toggle_q(e):
+                        timer_q.active = bool(e.value)
+                        if not e.value:
+                            ui.run_javascript('window.rspSet && rspSet(null, ' + json.dumps(pid) + ')')
+                    exp.on_value_change(_toggle_q)
+
                 def ve_lai_hang_doi():
                     queue_container.clear()
                     ui_elements.clear()
+                    try: ui.run_javascript('window.rspClearQ && rspClearQ()')
+                    except Exception: pass
                     if not app_state['hang_doi']:
                         with queue_container:
                             with ui.column().classes('w-full h-full items-center justify-center opacity-40 mt-12'):
@@ -2781,7 +3356,7 @@ def main_page():
                                         ui.label(f"{i+1:02d}").classes('font-bold text-slate-400 text-lg font-mono')
                                         with ui.column().classes('gap-0'):
                                             ui.label(d['ten_file']).classes('font-semibold text-[14px] text-slate-100 truncate')
-                                            ui.label(f"Thời lượng: {d['target_seconds']//60} phút {d['target_seconds']%60:02d}s • Cân bằng phần cứng{' • Có lời karaoke' if d.get('cfg_loi') else ''}").classes('text-[11px] text-slate-400')
+                                            sub_lbl = ui.label(_phu_de(d)).classes('text-[11px] text-slate-400')
                                     
                                     with ui.row().classes('items-center gap-3'):
                                         lbl = ui.label(d['trang_thai']).classes(f'text-[11px] font-bold text-{d["color"]} bg-{d["color"]}/10 px-2 py-1 rounded uppercase')
@@ -2792,6 +3367,19 @@ def main_page():
                                 with ui.row().classes('w-full items-center gap-2'):
                                     prog = ui.linear_progress(value=d.get('progress', 0) / 100, show_value=False).props(f'rounded size="6px" color="{d["color"]}" track-color="#0f172a"').classes('flex-grow')
                                     pct_lbl = ui.label(f"{int(d.get('progress', 0))}%").classes('text-[10px] font-mono text-slate-400 w-10 text-right')
+
+                                # Cho phép đổi khung riêng từng video (hoặc bỏ khung) trước khi bấm render
+                                if (not app_state.get('is_rendering', False)) and d.get('trang_thai') == 'Chờ xử lý' and (app_state.get('ds_khung') or d.get('file_khung')):
+                                    opts_khung = {'__none__': 'Không dùng khung'}
+                                    for f_ in app_state.get('ds_khung', []): opts_khung[f_] = os.path.basename(f_)
+                                    cur_khung = d.get('file_khung') or '__none__'
+                                    if cur_khung not in opts_khung: opts_khung[cur_khung] = os.path.basename(cur_khung)
+                                    def _doi_khung(e, dd=d, sl=sub_lbl):
+                                        dd['file_khung'] = '' if e.value == '__none__' else e.value
+                                        sl.text = _phu_de(dd)
+                                    ui.select(opts_khung, value=cur_khung, label='Khung của video này', on_change=_doi_khung).props('dark outlined dense').classes('w-full')
+                                if (not app_state.get('is_rendering', False)) and d.get('trang_thai') == 'Chờ xử lý':
+                                    dung_pane_hang_doi(i, d)
                             
                             ui_elements[i] = {'row': card_col, 'lbl': lbl, 'btn': btn, 'prog': prog, 'pct_lbl': pct_lbl}
                 ve_lai_hang_doi()
@@ -2845,7 +3433,8 @@ def main_page():
                                     du_an["target_seconds"], du_an["output_dir"], du_an["hieu_ung"], du_an["tg_hieu_ung"], 
                                     du_an.get("v_speed", 1.0), du_an.get("che_do_nhac", "Lặp vô tận"), du_an.get("chat_luong", "5000k"), update_status, i,
                                     file_khung=du_an.get("file_khung", ""), che_do_video=du_an.get("che_do_video", "gop"),
-                                    cfg_loi=du_an.get("cfg_loi"), ds_nhac_chuan=du_an.get("ds_nhac_chuan", [])
+                                    cfg_loi=du_an.get("cfg_loi"), ds_nhac_chuan=du_an.get("ds_nhac_chuan", []),
+                                    file_logo=du_an.get("file_logo", ""), logo_pos=du_an.get("logo_pos", "tr"), logo_size=du_an.get("logo_size", 12), bo_cuc=du_an.get("bo_cuc")
                                 )
                                 futures.append(future)
                             
@@ -2872,7 +3461,7 @@ def main_page():
                     ui.label('SYSTEM LOG').classes('text-[11px] font-bold text-slate-400 tracking-wider')
                 
                 log_console = ui.log(max_lines=200).classes('w-full flex-grow bg-[#0f172a] text-[#f8fafc] font-mono text-[12px] p-4 leading-relaxed focus:outline-none custom-scrollbar')
-                log_console.push("[SYSTEM] Khởi động V8.0 thành công.\n[SMART FILLER] Đã thêm kho 'Nhạc Suno'. Nếu chế độ Không lặp thiếu thời gian, Nhạc Suno sẽ được gọi ra để đắp bù hoàn hảo vào cuối Video.\n[READY] Đã sẵn sàng làm việc...")
+                log_console.push(f"[SYSTEM] Render Studio Pro V{APP_VERSION} đã khởi động.\n[READY] Đã sẵn sàng làm việc...")
 
 def resource_path(name):
     base = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
