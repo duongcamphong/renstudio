@@ -13,6 +13,7 @@ import concurrent.futures
 import gc
 import re
 import queue
+import hashlib
 import multiprocessing
 multiprocessing.freeze_support()
 
@@ -186,7 +187,7 @@ try:
 except:
     FFMPEG_EXE = "ffmpeg"
 
-from nicegui import ui, run
+from nicegui import ui, run, app
 
 WORKSPACE_DIR = "Render_Workspace"
 TEMP_DIR = os.path.join(WORKSPACE_DIR, "Temp")
@@ -202,14 +203,14 @@ def xoa_am_thanh(clip):
 def _run_ffmpeg(cmd, flags):
     return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags)
 
-def _run_ffmpeg_with_progress(cmd, flags, total_duration=0, on_percent=None):
+def _run_ffmpeg_with_progress(cmd, flags, total_duration=0, on_percent=None, cwd=None):
     """Chạy ffmpeg với '-progress pipe:1' để đọc tiến độ % theo thời gian thực.
     Trả về (returncode, stderr_bytes) tương thích với _run_ffmpeg."""
     full_cmd = cmd + ["-progress", "pipe:1", "-nostats"]
     try:
         proc = subprocess.Popen(full_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                  creationflags=flags, universal_newlines=True, bufsize=1,
-                                 encoding='utf-8', errors='ignore')
+                                 encoding='utf-8', errors='ignore', cwd=cwd)
     except Exception:
         # Fallback nếu Popen lỗi vì lý do nào đó -> chạy kiểu cũ không có %
         result = _run_ffmpeg(cmd, flags)
@@ -353,7 +354,27 @@ def build_normalized_clip(input_path, target_size, fps, v_speed, output_path, ch
     total_dur = (goc_dur / v_speed) if v_speed else goc_dur
     run_ffmpeg_gpu_first(inputs, filter_complex, "[outv]", output_path, fps, chat_luong, update_status_func, index, total_dur, ten_hien_thi)
 
-def build_phoi_video(segments, target_size, fps, v_speed, hieu_ung, T, output_path, chat_luong, update_status_func=None, index=0, ten_hien_thi="", file_khung=""):
+def build_bridge(path_a, path_b, hieu_ung, T, fps, output_path, chat_luong, update_status_func=None, index=0, ten_hien_thi=""):
+    """Nối 2 clip đã chuẩn hoá (A rồi B) kèm chuyển cảnh tại điểm nối. Dùng cho intro->video nền và video nền->outro.
+    Trả về thời lượng thực của file bridge."""
+    da, db = get_video_duration(path_a), get_video_duration(path_b)
+    T = max(0.1, min(T, da / 2.5, db / 2.5))
+    pre_a = f"setpts=PTS-STARTPTS,format=yuv420p,fps={fps}"
+    if hieu_ung == 'Mờ êm ái':
+        offset = max(0.0, da - T)
+        fc = (f"[0:v]{pre_a}[a];[1:v]{pre_a}[b];"
+              f"[a][b]xfade=transition=fade:duration={T:.3f}:offset={offset:.3f}[outv]")
+        total = da + db - T
+    else:
+        color = "black" if hieu_ung == 'Tối thui' else "white"
+        fc = (f"[0:v]{pre_a},fade=t=out:st={max(0.0, da - T):.3f}:d={T:.3f}:color={color}[a];"
+              f"[1:v]{pre_a},fade=t=in:st=0:d={T:.3f}:color={color}[b];"
+              f"[a][b]concat=n=2:v=1:a=0[outv]")
+        total = da + db
+    run_ffmpeg_gpu_first([path_a, path_b], fc, "[outv]", output_path, fps, chat_luong, update_status_func, index, total, ten_hien_thi)
+    return get_video_duration(output_path)
+
+def build_phoi_video(segments, target_size, fps, v_speed, hieu_ung, T, output_path, chat_luong, update_status_func=None, index=0, ten_hien_thi="", file_khung="", loop_mode=False):
     """
     Nối nhiều clip lại (segments) kèm hiệu ứng chuyển cảnh, toàn bộ bằng filter native của ffmpeg
     (scale/xfade/fade/concat) thay vì MoviePy -> ram nhẹ hơn hẳn. Bước encode cuối ưu tiên GPU (NVENC).
@@ -379,7 +400,19 @@ def build_phoi_video(segments, target_size, fps, v_speed, hieu_ung, T, output_pa
         durations.append(base_dur / v_speed)
         filter_lines.append(f"[{i}:v]{','.join(parts)}[v{i}]")
 
-    if hieu_ung == 'Mờ êm ái':
+    if loop_mode and n == 1 and hieu_ung == 'Mờ êm ái' and durations[0] - 2 * T > 0.1:
+        # Clip lặp liền mạch: đoạn cuối hoà vào đoạn đầu -> điểm lặp có chuyển cảnh mượt, không giật
+        D = durations[0]
+        filter_lines.append("[v0]split=3[s1][s2][s3]")
+        filter_lines.append(f"[s1]trim=start={T:.3f}:end={D - T:.3f},setpts=PTS-STARTPTS,fps={fps}[mid]")
+        filter_lines.append(f"[s2]trim=start={D - T:.3f}:end={D:.3f},setpts=PTS-STARTPTS,fps={fps}[tl]")
+        filter_lines.append(f"[s3]trim=start=0:end={T:.3f},setpts=PTS-STARTPTS,fps={fps}[hd]")
+        filter_lines.append(f"[tl][hd]xfade=transition=fade:duration={T:.3f}:offset=0[bl]")
+        filter_lines.append("[mid][bl]concat=n=2:v=1:a=0[outv]")
+        final_label = "outv"
+        total_dur_est = D - T
+
+    elif hieu_ung == 'Mờ êm ái' and not (loop_mode and n == 1):
         cur_label, cur_dur = "v0", durations[0]
         for i in range(1, n):
             out_label = f"x{i}"
@@ -396,7 +429,10 @@ def build_phoi_video(segments, target_size, fps, v_speed, hieu_ung, T, output_pa
         for i in range(n):
             dur_i = durations[i]
             fade_parts = []
-            if i == 0:
+            if loop_mode and n == 1:
+                fade_parts.append(f"fade=t=in:st=0:d={T:.3f}:color={color}")
+                fade_parts.append(f"fade=t=out:st={max(0.0, dur_i - T):.3f}:d={T:.3f}:color={color}")
+            elif i == 0:
                 fade_parts.append(f"fade=t=out:st={max(0.0, dur_i - T):.3f}:d={T:.3f}:color={color}")
             elif i == n - 1:
                 fade_parts.append(f"fade=t=in:st=0:d={T:.3f}:color={color}")
@@ -436,7 +472,919 @@ def _stage_status(base_func, start_pct, end_pct):
         if base_func: base_func(i, text, color, real_pct)
     return _inner
 
-def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, ds_nhac_suno, file_intro, file_outro, target_seconds, output_dir, hieu_ung, tg_hieu_ung, v_speed, che_do_nhac, chat_luong, update_status_func=None, index=0, file_khung="", che_do_video="gop"):
+# =========================================================================
+# LỜI BÀI HÁT CHẠY THEO NHẠC (KARAOKE KIỂU CAPCUT)
+# Quy trình: tìm / nhận diện lời có mốc thời gian từng chữ -> tạo phụ đề ASS
+# (hiệu ứng tô màu dần \kf) -> ffmpeg đốt thẳng vào video ở bước đóng gói cuối.
+# Mỗi "dòng lời" là list các từ: [[bắt_đầu, kết_thúc, "chữ"], ...] (giây, tính từ đầu bài).
+# =========================================================================
+LYRICS_CACHE_DIR = os.path.join(WORKSPACE_DIR, "LyricsCache")
+os.makedirs(LYRICS_CACHE_DIR, exist_ok=True)
+FONTS_DIR = os.path.join(WORKSPACE_DIR, "Fonts")        # thả file .ttf/.otf vào đây là có thêm font trong danh sách
+PREVIEW_DIR = os.path.join(WORKSPACE_DIR, "Preview")    # video xem thử kiểu lời
+os.makedirs(FONTS_DIR, exist_ok=True)
+os.makedirs(PREVIEW_DIR, exist_ok=True)
+_WHISPER_LOCK = threading.Lock()      # chỉ cho 1 luồng nhận diện tại 1 thời điểm (tránh nạp model nhiều lần, tràn RAM)
+_WHISPER_MODELS = {}
+_DUR_CACHE = {}
+_ASS_OK = None
+_LOI_LY_DO = {'v': ''}
+
+def ffmpeg_co_loc_ass():
+    """Kiểm tra bản ffmpeg đang dùng có bộ lọc 'ass' (libass) hay không."""
+    global _ASS_OK
+    if _ASS_OK is None:
+        try:
+            flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+            r = subprocess.run([FFMPEG_EXE, "-hide_banner", "-filters"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags)
+            out = (r.stdout + r.stderr).decode(errors='ignore')
+            _ASS_OK = bool(re.search(r'\sass\s+V->V', out))
+        except Exception:
+            _ASS_OK = False
+    return _ASS_OK
+
+def do_dai_chinh_xac(path):
+    """Độ dài THỰC của bài nhạc (giải mã thật) để lời của các bài sau không bị lệch dần.
+    Metadata của mp3 VBR đôi khi sai vài trăm ms mỗi bài -> cộng dồn nhiều bài sẽ lệch lời."""
+    if path in _DUR_CACHE:
+        return _DUR_CACHE[path]
+    dur = 0.0
+    try:
+        flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+        r = subprocess.run([FFMPEG_EXE, "-nostdin", "-i", path, "-vn", "-f", "null", "-"],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags)
+        ts = re.findall(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)", r.stderr.decode(errors='ignore'))
+        if ts:
+            h, m, s = ts[-1]
+            dur = int(h) * 3600 + int(m) * 60 + float(s)
+    except Exception:
+        pass
+    if dur <= 0:
+        dur = get_video_duration(path)
+    _DUR_CACHE[path] = dur
+    return dur
+
+def _doc_text_file(path):
+    raw = open(path, 'rb').read()
+    for enc in ('utf-8-sig', 'utf-16', 'cp1258', 'cp1252'):
+        try:
+            return raw.decode(enc)
+        except Exception:
+            continue
+    return raw.decode('utf-8', errors='ignore')
+
+def _la_cjk(ch):
+    o = ord(ch)
+    return (0x3040 <= o <= 0x30FF) or (0x4E00 <= o <= 0x9FFF) or (0x3400 <= o <= 0x4DBF)
+
+def _chia_thoi_gian(tokens, s, e):
+    """Chia khoảng [s, e] cho các từ, từ dài được nhiều thời gian hơn."""
+    if not tokens:
+        return []
+    e = max(e, s + 0.1 * len(tokens))
+    trong_so = [max(1, len(t)) + 0.6 for t in tokens]
+    tong, cur, out = sum(trong_so), s, []
+    for t, w in zip(tokens, trong_so):
+        d = (e - s) * w / tong
+        out.append([cur, cur + d, t])
+        cur += d
+    return out
+
+# ---------------------------- LRC / SRT ----------------------------
+_RE_LRC_LINE = re.compile(r'^\s*((?:\[\d+:\d+(?:[.:]\d+)?\])+)(.*)$')
+_RE_LRC_T = re.compile(r'\[(\d+):(\d+(?:[.:]\d+)?)\]')
+_RE_LRC_W = re.compile(r'(<\d+:\d+(?:[.:]\d+)?>)')
+_RE_LRC_W1 = re.compile(r'<(\d+):(\d+(?:[.:]\d+)?)>')
+
+def _t_lrc(m, s):
+    return int(m) * 60 + float(s.replace(':', '.'))
+
+def _tu_lrc_nang_cao(st, body, nxt):
+    """Dòng LRC có mốc từng chữ: [00:12.00]<00:12.00>Xin <00:12.40>chào<00:12.90>"""
+    parts = _RE_LRC_W.split(body)
+    toks = []
+    if parts[0].strip():
+        toks.append((st, parts[0]))
+    for k in range(1, len(parts), 2):
+        m = _RE_LRC_W1.match(parts[k])
+        txt = parts[k + 1] if k + 1 < len(parts) else ''
+        toks.append((_t_lrc(*m.groups()), txt))
+    words = []
+    for i, (t, txt) in enumerate(toks):
+        w = txt.strip()
+        if not w:
+            continue
+        if i + 1 < len(toks):
+            e = toks[i + 1][0]
+        else:
+            e = min(nxt, t + 1.5) if nxt is not None else t + 1.0
+        e = max(e, t + 0.05)
+        words.extend(_chia_thoi_gian(w.split(), t, e))
+    return words
+
+def parse_lrc(text):
+    mo = re.search(r'^\s*\[offset:\s*([+-]?\d+)\s*\]', text, re.I | re.M)
+    offset = int(mo.group(1)) / 1000.0 if mo else 0.0
+    entries = []
+    for raw in text.splitlines():
+        m = _RE_LRC_LINE.match(raw)
+        if not m:
+            continue
+        body = m.group(2).strip()
+        for tm in _RE_LRC_T.finditer(m.group(1)):
+            entries.append((max(0.0, _t_lrc(*tm.groups()) - offset), body))
+    entries.sort(key=lambda x: x[0])
+    lines = []
+    for i, (st, body) in enumerate(entries):
+        if not body:
+            continue
+        nxt = entries[i + 1][0] if i + 1 < len(entries) else None
+        if _RE_LRC_W.search(body):
+            words = _tu_lrc_nang_cao(st, body, nxt)
+        else:
+            tokens = body.split()
+            if nxt is None:
+                dur = max(2.0, 0.6 * len(tokens))
+            else:
+                gap = nxt - st
+                # bài hát liền mạch -> hát gần hết khoảng đến câu sau; quãng nghỉ dài -> chỉ tô trong thời gian hát ước tính
+                dur = max(0.3, gap - 0.1) if gap <= 7 else min(gap - 0.1, max(2.0, 0.6 * len(tokens)))
+            words = _chia_thoi_gian(tokens, st, st + dur)
+        if words:
+            lines.append(words)
+    return lines
+
+_RE_SRT_T = re.compile(r'(\d+):(\d+):(\d+)[,.](\d+)\s*-->\s*(\d+):(\d+):(\d+)[,.](\d+)')
+
+def parse_srt(text):
+    def _sec(h, m, s, ms):
+        return int(h) * 3600 + int(m) * 60 + int(s) + int(ms.ljust(3, '0')[:3]) / 1000.0
+    lines = []
+    for block in re.split(r'\n\s*\n', text.replace('\r\n', '\n').replace('\r', '\n')):
+        rows = block.strip().split('\n')
+        for k, r in enumerate(rows):
+            m = _RE_SRT_T.search(r)
+            if not m:
+                continue
+            g = m.groups()
+            s, e = _sec(*g[0:4]), _sec(*g[4:8])
+            tokens = re.sub(r'<[^>]+>|\{[^}]*\}', '', ' '.join(rows[k + 1:])).split()
+            words = _chia_thoi_gian(tokens, s, max(e - 0.05, s + 0.2))
+            if words:
+                lines.append(words)
+            break
+    lines.sort(key=lambda L: L[0][0])
+    return lines
+
+def _tag_lrc(t):
+    t = max(0.0, t)
+    m = int(t // 60)
+    return f"{m:02d}:{t - m * 60:05.2f}"
+
+def viet_lrc(lines):
+    out = ["[by:Render Studio Pro - tu nhan dien, ban co the sua chu sai roi luu lai; xoa file nay de nhan dien lai]"]
+    for words in lines:
+        seg = [f"[{_tag_lrc(words[0][0])}]"]
+        for ws, we, tx in words:
+            seg.append(f"<{_tag_lrc(ws)}>{tx} ")
+        seg.append(f"<{_tag_lrc(words[-1][1])}>")
+        out.append("".join(seg))
+    return "\n".join(out) + "\n"
+
+def _khoa_cache(song_path):
+    try:
+        st = os.stat(song_path)
+        key = f"{os.path.abspath(song_path)}|{st.st_size}|{int(st.st_mtime)}"
+    except Exception:
+        key = os.path.abspath(song_path)
+    return hashlib.md5(key.encode('utf-8', errors='ignore')).hexdigest()
+
+def tim_file_loi(song_path):
+    base = os.path.splitext(song_path)[0]
+    for ext in ('.lrc', '.srt'):
+        if os.path.exists(base + ext):
+            return base + ext
+    p = os.path.join(LYRICS_CACHE_DIR, _khoa_cache(song_path) + ".lrc")
+    return p if os.path.exists(p) else ""
+
+def doc_file_loi(path):
+    text = _doc_text_file(path)
+    return parse_srt(text) if path.lower().endswith('.srt') else parse_lrc(text)
+
+def luu_file_loi(song_path, lines):
+    """Lưu lời nhận diện được cạnh file nhạc (để bạn sửa chữ sai, lần sau dùng lại luôn). Không ghi được thì lưu vào Render_Workspace."""
+    content = viet_lrc(lines)
+    p = os.path.splitext(song_path)[0] + ".lrc"
+    try:
+        with open(p, 'w', encoding='utf-8') as f:
+            f.write(content)
+        return p
+    except Exception:
+        p = os.path.join(LYRICS_CACHE_DIR, _khoa_cache(song_path) + ".lrc")
+        with open(p, 'w', encoding='utf-8') as f:
+            f.write(content)
+        return p
+
+# ---------------------------- WHISPER (nhận diện lời) ----------------------------
+def _dam_bao_faster_whisper():
+    try:
+        import faster_whisper  # noqa
+        return True
+    except ImportError:
+        pass
+    if getattr(sys, 'frozen', False):
+        return False  # bản .exe đóng gói không tự pip được
+    print("📥 Đang cài thư viện nhận diện lời (faster-whisper, ~200MB) - chỉ cài 1 lần, vui lòng chờ...")
+    try:
+        flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+        subprocess.run([sys.executable, "-m", "pip", "install", "faster-whisper"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags, check=True)
+        importlib.invalidate_caches()
+        import faster_whisper  # noqa
+        return True
+    except Exception:
+        return False
+
+def _lam_muot_thoi_gian(words):
+    prev_e = 0.0
+    for w in words:
+        w[0] = max(w[0], prev_e)
+        w[1] = max(w[1], w[0] + 0.08)
+        prev_e = w[1]
+    return words
+
+def _chia_dong_hat(words, max_words=8, max_gap=1.2):
+    """Cắt chuỗi từ thành từng dòng hiển thị: ngắt ở quãng lặng dài, dòng quá dài thì chia đều."""
+    nhom, cur = [], []
+    for w in words:
+        if cur and w[0] - cur[-1][1] > max_gap:
+            nhom.append(cur)
+            cur = []
+        cur.append(w)
+    if cur:
+        nhom.append(cur)
+    out = []
+    for g in nhom:
+        if len(g) <= max_words:
+            out.append(g)
+            continue
+        size = math.ceil(len(g) / math.ceil(len(g) / max_words))
+        for i in range(0, len(g), size):
+            out.append(g[i:i + size])
+    return out
+
+def _giai_ma_16k(path):
+    """Giải mã bài nhạc -> mảng float32 mono 16kHz bằng ffmpeg của app (không phụ thuộc thư viện 'av' của máy, hay bị lỗi phiên bản)."""
+    import numpy as np
+    flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+    r = subprocess.run([FFMPEG_EXE, "-nostdin", "-i", path, "-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "-"],
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags)
+    if r.returncode != 0 or not r.stdout:
+        raise RuntimeError("ffmpeg không giải mã được bài nhạc để nhận diện lời")
+    return np.frombuffer(r.stdout, dtype=np.float32).copy()
+
+def _nhan_dien_whisper(song_path, ngon_ngu, model_size, nhan, on_pct=None):
+    if not _dam_bao_faster_whisper():
+        raise RuntimeError("Chưa có thư viện nhận diện lời (faster-whisper). Hãy chạy: pip install faster-whisper (hoặc đặt file .lrc/.srt cạnh bài nhạc).")
+    from faster_whisper import WhisperModel
+    model = _WHISPER_MODELS.get(model_size)
+    if model is None:
+        print(f"🧠 [{nhan}] Đang nạp model Whisper '{model_size}' (lần đầu sẽ tải về vài trăm MB, cần Internet)...")
+        model = WhisperModel(model_size, device="cpu", compute_type="int8", cpu_threads=min(8, os.cpu_count() or 4))
+        _WHISPER_MODELS[model_size] = model
+    audio = _giai_ma_16k(song_path)
+    segs, info = model.transcribe(audio, language=None if ngon_ngu == 'auto' else ngon_ngu,
+                                  word_timestamps=True, vad_filter=False, condition_on_previous_text=False, beam_size=5)
+    total = float(getattr(info, 'duration', 0) or 0)
+    max_words = 14 if (ngon_ngu in ('zh', 'ja') or getattr(info, 'language', '') in ('zh', 'ja')) else 8
+    lines = []
+    for seg in segs:
+        if on_pct and total > 0:
+            on_pct(min(99.0, seg.end / total * 100.0))
+        # bỏ đoạn nhạc không lời bị Whisper "ảo giác" ra chữ
+        if (getattr(seg, 'no_speech_prob', 0) or 0) > 0.8 and (getattr(seg, 'avg_logprob', 0) or 0) < -1.0:
+            continue
+        if (getattr(seg, 'compression_ratio', 0) or 0) > 2.4:
+            continue
+        words = []
+        for w in (getattr(seg, 'words', None) or []):
+            tx = (w.word or '').strip()
+            if tx and w.start is not None and w.end is not None:
+                words.append([float(w.start), float(w.end), tx])
+        if not words:
+            words = _chia_thoi_gian((seg.text or '').split(), float(seg.start), float(seg.end))
+        if words:
+            lines.extend(_chia_dong_hat(_lam_muot_thoi_gian(words), max_words=max_words))
+    return lines
+
+def lay_loi_cho_bai(song_path, cfg, nhan, on_pct=None):
+    """Ưu tiên file .lrc/.srt cạnh bài nhạc; không có thì (nếu bật) nhận diện bằng Whisper rồi lưu lại."""
+    p = tim_file_loi(song_path)
+    if p:
+        print(f"🎤 [{nhan}] Dùng file lời: {os.path.basename(p)}")
+        return doc_file_loi(p)
+    if cfg.get('nguon') != 'auto':
+        return None
+    with _WHISPER_LOCK:
+        p = tim_file_loi(song_path)   # luồng khác có thể vừa nhận diện xong bài này
+        if p:
+            return doc_file_loi(p)
+        print(f"🎤 [{nhan}] Đang nhận diện lời: {os.path.basename(song_path)} (có thể mất vài phút)...")
+        lines = _nhan_dien_whisper(song_path, cfg.get('ngon_ngu', 'vi'), cfg.get('model', 'small'), nhan, on_pct)
+        if lines:
+            saved = luu_file_loi(song_path, lines)
+            print(f"💾 [{nhan}] Đã lưu lời -> {saved} (mở sửa chữ sai rồi lưu, lần sau app dùng luôn bản đã sửa)")
+        return lines
+
+# ---------------------------- TẠO PHỤ ĐỀ ASS ----------------------------
+HIEU_UNG_CHU = {
+    'kf': 'Tô màu mượt, quét từ trái sang phải (kiểu CapCut)',
+    'kfpop': 'Tô màu mượt + chữ nảy nhẹ',
+    'k': 'Đổi màu nhảy từng chữ',
+    'rainbow': 'Tô mượt, mỗi chữ một màu cầu vồng',
+    'pop': 'Từng chữ nảy to lên khi hát',
+    'glow': 'Từng chữ phát sáng khi hát',
+    'flash': 'Từng chữ nháy sáng khi hát',
+    'type': 'Hiện dần từng chữ (đánh máy)',
+    'fadeword': 'Từng chữ mờ hiện dần',
+    'blur': 'Từng chữ từ nhòe thành nét',
+    'line': 'Hiện cả câu (không tô)',
+}
+HIEU_UNG_VAO = {
+    'fade': 'Mờ dần vào / ra',
+    'none': 'Hiện / ẩn ngay',
+    'up': 'Trượt từ dưới lên',
+    'down': 'Trượt từ trên xuống',
+    'left': 'Trượt từ trái sang',
+    'right': 'Trượt từ phải sang',
+    'zoom': 'Phóng to dần (không dùng được với kiểu "nảy")',
+    'zoomout': 'Thu nhỏ vào (không dùng được với kiểu "nảy")',
+    'nhoe': 'Từ nhòe thành nét',
+}
+KIEU_VIEN = {
+    'vien': 'Viền (chọn màu viền)',
+    'vien_day': 'Viền dày (chọn màu viền)',
+    'bong': 'Bóng đổ, không viền (chọn màu bóng)',
+    '3d': 'Khối 3D: viền + bóng đặc (chọn màu viền & màu bóng)',
+    'hop': 'Nền hộp phía sau chữ (màu hộp = màu viền)',
+    'neon': 'Neon phát sáng (màu viền = màu sáng)',
+    'khong': 'Không viền',
+}
+_RAINBOW = ['#FF4D8D', '#FFD400', '#4ADE80', '#22D3EE', '#A78BFA', '#FF8A00']
+
+def _p(hu, vao, vien, mau, chua='#FFFFFF', mv='#000000', mb='#000000', font='Arial', co=6.0, dam=True, hoa=False, ng=False, vt='duoi'):
+    return dict(hieu_ung=hu, vao=vao, kieu_vien=vien, mau=mau, mau_chua=chua, mau_vien=mv, mau_bong=mb,
+                font=font, co_chu=co, dam=dam, in_hoa=hoa, nghieng=ng, vi_tri=vt)
+
+# Thư viện kiểu chữ: mỗi kiểu = 1 tổ hợp (hiệu ứng chạy + hiệu ứng xuất hiện + viền + màu + font)
+MAU_CO_SAN = {
+    'CapCut vàng': _p('kf', 'fade', 'vien', '#FFD400'),
+    'Trắng tinh gọn': _p('line', 'fade', 'bong', '#FFFFFF', co=5.0 if False else 4.5, dam=False, font='Segoe UI'),
+    'Karaoke xanh lá': _p('k', 'none', 'vien', '#4ADE80', font='Tahoma'),
+    'Karaoke cam': _p('kf', 'fade', 'vien_day', '#FF8A00', mv='#FFFFFF', font='Verdana'),
+    'Vàng viền cam': _p('kf', 'fade', 'vien_day', '#FFD400', mv='#FF6A00'),
+    'Trắng viền hồng': _p('kf', 'up', 'vien_day', '#FFFFFF', chua='#B8B8B8', mv='#FF4D8D'),
+    'Hồng viền trắng (nảy)': _p('pop', 'up', 'vien_day', '#FF4D8D', mv='#FFFFFF', font='Comic Sans MS', co=7.0),
+    'Xanh dương viền trắng': _p('kf', 'fade', 'vien_day', '#3B82F6', mv='#FFFFFF'),
+    'Neon hồng': _p('glow', 'fade', 'neon', '#FF4D8D', mv='#FF4D8D', font='Segoe UI', co=7.0),
+    'Neon xanh ngọc': _p('kf', 'nhoe', 'neon', '#22D3EE', mv='#22D3EE', font='Segoe UI', co=7.0),
+    'Neon tím': _p('pop', 'fade', 'neon', '#A78BFA', mv='#A78BFA', font='Segoe UI', co=7.0),
+    'Neon xanh lá': _p('k', 'fade', 'neon', '#4ADE80', mv='#4ADE80', font='Segoe UI', co=7.0),
+    'Neon vàng': _p('flash', 'fade', 'neon', '#FFD400', mv='#FFB000', font='Segoe UI', co=7.0),
+    '3D vàng': _p('kf', 'zoomout', '3d', '#FFD400', mv='#B45309', mb='#7C2D12', co=7.0, font='Arial Black', dam=False),
+    '3D hồng': _p('pop', 'up', '3d', '#FF4D8D', mv='#FFFFFF', mb='#9D174D', co=7.0, font='Arial Black', dam=False),
+    '3D xanh ngọc': _p('kfpop', 'fade', '3d', '#22D3EE', mv='#FFFFFF', mb='#0E7490', co=7.0, font='Arial Black', dam=False),
+    'Retro cam': _p('kf', 'left', '3d', '#FFB000', mv='#FFFFFF', mb='#C2410C', co=7.0, font='Arial Black', dam=False),
+    'Glitch hồng-xanh': _p('k', 'none', '3d', '#FFFFFF', chua='#B8B8B8', mv='#FF2D95', mb='#00E5FF', co=7.0),
+    'Cầu vồng': _p('rainbow', 'fade', 'vien_day', '#FFFFFF', font='Trebuchet MS', co=7.0),
+    'Nháy sáng': _p('flash', 'none', 'vien', '#FFD400', mv='#000000', font='Arial Black', dam=False, co=7.0),
+    'Vui nhộn: chữ nảy': _p('pop', 'up', 'vien', '#4ADE80', font='Comic Sans MS', co=7.0),
+    'Nảy mượt': _p('kfpop', 'fade', 'vien', '#FFD400'),
+    'Đánh máy điện ảnh': _p('type', 'none', 'bong', '#FFFFFF', font='Georgia', dam=False),
+    'Đánh máy nền hộp': _p('type', 'none', 'hop', '#FFFFFF', mv='#000000', font='Consolas', dam=False),
+    'Mơ màng nhòe': _p('blur', 'nhoe', 'bong', '#FFFFFF', font='Georgia', dam=False, co=8.0, vt='giua'),
+    'Mờ hiện giữa màn hình': _p('fadeword', 'zoom', 'vien', '#FF4D8D', font='Trebuchet MS', co=8.0, vt='giua'),
+    'Nền hộp vàng': _p('kfpop', 'up', 'hop', '#FFD400', mv='#000000', font='Segoe UI'),
+    'Hộp trắng chữ đỏ': _p('kf', 'fade', 'hop', '#FF3B3B', chua='#111111', mv='#FFFFFF', font='Segoe UI'),
+    'In hoa mạnh mẽ': _p('kf', 'left', 'vien_day', '#FF3B3B', mv='#FFFFFF', font='Arial Black', dam=False, hoa=True, co=7.0),
+    'Đỏ kinh dị': _p('glow', 'nhoe', 'vien_day', '#FF3B3B', mv='#000000', font='Impact', dam=False, hoa=True, co=8.0),
+    'Viết tay mềm': _p('kf', 'fade', 'bong', '#FFFFFF', chua='#B8B8B8', font='Segoe Script', dam=False, ng=False),
+    'Nghiêng thanh lịch': _p('kf', 'fade', 'bong', '#FFD400', font='Georgia', dam=False, ng=True),
+    'Chữ lớn trượt phải': _p('pop', 'right', 'vien', '#A78BFA', mv='#FFFFFF', font='Trebuchet MS', co=8.0, vt='giua'),
+    'Tím mộng mơ': _p('fadeword', 'fade', 'neon', '#FFFFFF', chua='#A78BFA', mv='#A78BFA', font='Georgia', dam=False, co=7.0, vt='giua'),
+}
+
+FONT_GOI_Y = ['Arial', 'Segoe UI', 'Tahoma', 'Verdana', 'Trebuchet MS', 'Times New Roman', 'Georgia', 'Calibri', 'Cambria',
+              'Candara', 'Corbel', 'Constantia', 'Comic Sans MS', 'Palatino Linotype', 'Century Gothic', 'Franklin Gothic Medium',
+              'Lucida Sans Unicode', 'Arial Black', 'Bahnschrift', 'Segoe Print', 'Segoe Script', 'Ink Free', 'Gabriola',
+              'Sitka Text', 'Nirmala UI', 'Microsoft Sans Serif', 'Courier New', 'Consolas']
+_FONT_CUSTOM = set()
+_RE_STYLE_END = re.compile(r'\s+(Bold Italic|Bold Oblique|Bold|Italic|Oblique|Regular)$', re.I)
+_FONT_LOAI = ('symbol', 'wingdings', 'webdings', 'emoji', 'marlett', 'holo', 'mt extra', 'icons', 'mdl2', 'dingbats', 'bookshelf', 'segoe fluent')
+
+def _ds_font_he_thong():
+    # Đọc danh sách font đã cài trên Windows từ registry
+    ten = set()
+    if os.name != 'nt':
+        return ten
+    try:
+        import winreg
+    except Exception:
+        return ten
+    for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        try:
+            key = winreg.OpenKey(root, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts")
+        except OSError:
+            continue
+        i = 0
+        while True:
+            try:
+                name = winreg.EnumValue(key, i)[0]
+            except OSError:
+                break
+            i += 1
+            name = re.sub(r'\s*\([^)]*\)\s*$', '', name).strip()
+            for part in name.split(' & '):
+                part = part.strip()
+                for _ in range(2):
+                    part = _RE_STYLE_END.sub('', part)
+                if part and not any(x in part.lower() for x in _FONT_LOAI):
+                    ten.add(part)
+    return ten
+
+def _ten_font_file(path):
+    # Đọc tên họ font (nameID 1) trong file .ttf/.otf/.ttc
+    import struct
+    try:
+        with open(path, 'rb') as f:
+            d = f.read()
+        off = 0
+        if d[:4] == b'ttcf':
+            off = struct.unpack('>I', d[12:16])[0]
+        num = struct.unpack('>H', d[off + 4:off + 6])[0]
+        for i in range(num):
+            rec = off + 12 + i * 16
+            if d[rec:rec + 4] == b'name':
+                o, _l = struct.unpack('>II', d[rec + 8:rec + 16])
+                cnt, so = struct.unpack('>HH', d[o + 2:o + 6])
+                best = ''
+                for j in range(cnt):
+                    r = o + 6 + j * 12
+                    pid, eid, lid, nid, ln, st = struct.unpack('>HHHHHH', d[r:r + 12])
+                    if nid != 1:
+                        continue
+                    raw = d[o + so + st:o + so + st + ln]
+                    txt = raw.decode('utf-16-be', errors='ignore') if pid in (0, 3) else raw.decode('latin-1', errors='ignore')
+                    if txt.strip():
+                        if pid == 3:
+                            return txt.strip()
+                        best = best or txt.strip()
+                return best
+    except Exception:
+        pass
+    return ''
+
+def lay_ds_font():
+    # Trả về {tên font: nhãn hiển thị}: font riêng (thả vào Render_Workspace/Fonts) -> font gợi ý đã cài -> các font còn lại
+    custom = {}
+    try:
+        os.makedirs(FONTS_DIR, exist_ok=True)
+        for n in sorted(os.listdir(FONTS_DIR)):
+            if n.lower().endswith(('.ttf', '.otf', '.ttc')):
+                ten = _ten_font_file(os.path.join(FONTS_DIR, n))
+                if ten:
+                    custom[ten] = os.path.join(FONTS_DIR, n)
+    except Exception:
+        pass
+    _FONT_CUSTOM.clear()
+    _FONT_CUSTOM.update(custom.keys())
+    he_thong = _ds_font_he_thong()
+    goi_y = [f for f in FONT_GOI_Y if f in he_thong] if he_thong else list(FONT_GOI_Y)
+    con_lai = sorted(he_thong - set(goi_y) - set(custom), key=lambda s: s.lower())
+    ds = list(dict.fromkeys(list(custom) + goi_y + con_lai))
+    if 'Arial' not in ds:
+        ds.insert(0, 'Arial')
+    return {n: (n + '  (font riêng)' if n in custom else n) for n in ds}
+
+def chon_fontsdir(font):
+    if font and font in _FONT_CUSTOM:
+        return os.path.abspath(FONTS_DIR)
+    if os.name == 'nt':
+        return os.path.join(os.environ.get('WINDIR', r'C:\Windows'), 'Fonts')
+    return ''
+
+def _vf_ass(ass_name, fontsdir=''):
+    vf = f"ass=filename={ass_name}"
+    if fontsdir:
+        fd = fontsdir.replace('\\', '/').replace(':', '\\:')
+        vf += f":fontsdir='{fd}'"
+    return vf
+
+def _ass_mau(hex_, a='00'):
+    h = hex_.lstrip('#')
+    return f"&H{a}{h[4:6]}{h[2:4]}{h[0:2]}".upper()
+
+def _ass_c(hex_):
+    h = hex_.lstrip('#')
+    return f"&H{h[4:6]}{h[2:4]}{h[0:2]}&".upper()
+
+def _ass_time(t):
+    cs = int(round(max(0.0, t) * 100))
+    h, rem = divmod(cs, 360000)
+    m, rem = divmod(rem, 6000)
+    s, c = divmod(rem, 100)
+    return f"{h}:{m:02d}:{s:02d}.{c:02d}"
+
+def tao_ass(all_lines, cfg, w, h, ass_path):
+    # --- lệch nhịp: dương (+) = lời chạy chậm lại, âm (-) = lời chạy sớm lên ---
+    tre = float(cfg.get('lech', 0.0) or 0.0)
+    if tre:
+        moi = []
+        for L in all_lines:
+            nl = []
+            for ws, we, tx in L:
+                s2 = max(0.0, ws + tre)
+                nl.append([s2, max(s2 + 0.05, we + tre), tx])
+            moi.append(nl)
+        all_lines = moi
+
+    size = max(16, int(h * float(cfg.get('co_chu', 6.0)) / 100.0))
+    hl = (cfg.get('mau') or '#FFD400').upper()
+    chua = (cfg.get('mau_chua') or '#FFFFFF').upper()
+    if chua == hl:
+        chua = '#FFFFFF' if hl != '#FFFFFF' else '#B8B8B8'
+    hu = cfg.get('hieu_ung', 'kf')
+    if hu not in HIEU_UNG_CHU:
+        hu = 'kf'
+    vao = cfg.get('vao', 'fade')
+    if vao not in HIEU_UNG_VAO:
+        vao = 'fade'
+    if vao in ('zoom', 'zoomout') and hu in ('pop', 'kfpop'):
+        vao = 'fade'
+    if vao == 'nhoe' and hu in ('glow', 'blur'):
+        vao = 'fade'            # hai hiệu ứng cùng chỉnh kích thước chữ nên không chạy chung được
+    vien = cfg.get('kieu_vien', 'vien')
+    hoa = bool(cfg.get('in_hoa'))
+    bold = -1 if cfg.get('dam', True) else 0
+
+    # --- kiểu viền / nền ---
+    mv_raw = (cfg.get('mau_vien') or '#000000').upper()
+    mb_hex = (cfg.get('mau_bong') or '#000000').upper()
+    ital = -1 if cfg.get('nghieng') else 0
+    bstyle, outline, shadow, out_hex, out_a, back = 1, round(size * 0.07, 1), round(size * 0.03, 1), mv_raw, '00', '&H80000000'
+    blur0 = 0
+    fill_hl, fill_chua = hl, chua
+    if vien == 'vien_day':
+        outline = round(size * 0.12, 1)
+    elif vien == 'bong':
+        outline, shadow, back = 0, round(size * 0.07, 1), _ass_mau(mb_hex, '50')
+    elif vien == 'khong':
+        outline, shadow = 0, 0
+    elif vien == '3d':
+        outline, shadow, back = round(size * 0.05, 1), round(size * 0.09, 1), _ass_mau(mb_hex, '00')
+    elif vien == 'hop':
+        bstyle, outline, shadow, out_a = 3, round(size * 0.22, 1), 0, '80'
+    elif vien == 'neon':
+        outline, shadow, blur0 = round(size * 0.08, 1), 0, max(2, round(size * 0.05))
+        out_hex = hl if mv_raw in ('#000000', '#111111') else mv_raw
+        fill_hl = '#FFFFFF' if hl != '#FFFFFF' else '#FFFFFF'
+        fill_chua = chua if chua not in ('#FFFFFF', hl) else '#9AA0AA'
+
+    if outline and vien not in ('hop',) and fill_chua == out_hex:
+        fill_chua = '#B8B8B8' if out_hex == '#FFFFFF' else '#FFFFFF'    # chữ chưa hát trùng màu viền sẽ bị chìm mất
+    if outline and vien not in ('hop', 'neon') and fill_hl == out_hex:
+        out_hex = '#000000' if fill_hl != '#000000' else '#FFFFFF'
+    align, mv = {'duoi': (2, int(h * 0.07)), 'giua': (5, 0), 'tren': (8, int(h * 0.07))}.get(cfg.get('vi_tri', 'duoi'), (2, int(h * 0.07)))
+    mx = int(w * 0.06)
+    ax, ay = w // 2, {2: h - mv, 5: h // 2, 8: mv}[align]
+    font = cfg.get('font') or 'Arial'
+    primary = _ass_mau(fill_hl)
+    secondary = _ass_mau(fill_chua if hu != 'line' else fill_hl)
+    outc = _ass_mau(out_hex, out_a)
+
+    head = (
+        "[Script Info]\nScriptType: v4.00+\n"
+        f"PlayResX: {w}\nPlayResY: {h}\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, "
+        "StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        f"Style: Lyric,{font},{size},{primary},{secondary},{outc},{back},{bold},{ital},0,0,100,100,0,0,{bstyle},{outline},{shadow},{align},{mx},{mx},{mv},1\n\n"
+        "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    )
+
+    c_hl, c_ch, c_out, c_peak = _ass_c(fill_hl), _ass_c(fill_chua), _ass_c(out_hex), _ass_c(hl)
+    bl_peak = max(3, round(size * 0.06))
+    o_peak = round(max(outline * 2.2, size * 0.1), 1)
+    tag_k = 'kf' if hu in ('kf', 'kfpop', 'rainbow') else 'k'
+
+    LEAD, TAIL = 0.35, 0.5          # hiện chữ sớm 0.35s trước khi hát, giữ lại 0.5s sau khi hát xong
+    lines = sorted(all_lines, key=lambda L: L[0][0])
+    out, prev_end, n = [], 0.0, len(lines)
+    for i, words in enumerate(lines):
+        fs, le = words[0][0], words[-1][1]
+        nxt_fs = lines[i + 1][0][0] if i + 1 < n else None
+        end = le + TAIL if nxt_fs is None else min(le + TAIL, nxt_fs)
+        end = max(end, fs + 0.3)
+        start = max(prev_end, fs - LEAD)
+        if end - start < 0.2:
+            continue
+        prev_end = end
+
+        # --- hiệu ứng xuất hiện của cả câu ---
+        hd = ''
+        if blur0:
+            hd += '\\blur' + str(blur0)
+        if vao == 'fade':
+            hd += '\\fad(200,200)'
+        elif vao in ('up', 'down', 'left', 'right'):
+            dy, dx = int(h * 0.05), int(w * 0.06)
+            x1, y1 = ax, ay
+            if vao == 'up':
+                y1 = ay + dy
+            elif vao == 'down':
+                y1 = ay - dy
+            elif vao == 'left':
+                x1 = ax - dx
+            else:
+                x1 = ax + dx
+            hd += f'\\fad(120,200)\\move({x1},{y1},{ax},{ay},0,320)'
+        elif vao == 'zoom':
+            hd += '\\fad(120,200)\\fscx70\\fscy70\\t(0,300,\\fscx100\\fscy100)'
+        elif vao == 'zoomout':
+            hd += '\\fad(120,200)\\fscx140\\fscy140\\t(0,300,\\fscx100\\fscy100)'
+        elif vao == 'nhoe':
+            hd += '\\fad(100,200)\\blur14\\t(0,350,\\blur' + str(blur0) + ')'
+
+        txt, cur_cs = [], 0
+        for k, (ws, we, tx) in enumerate(words):
+            tx = tx.replace('{', '(').replace('}', ')').replace('\\', '')
+            if hoa:
+                tx = tx.upper()
+            if not tx:
+                continue
+            nxt_tx = words[k + 1][2] if k + 1 < len(words) else ''
+            sep = '' if (nxt_tx == '' or (_la_cjk(tx[-1]) and _la_cjk(nxt_tx[0]))) else ' '
+            if hu == 'line':
+                txt.append(tx + sep)
+                continue
+            a = max(0, int(round((ws - start) * 1000)))      # mốc thời gian (ms) tính từ đầu câu
+            b = max(a + 1, int(round((we - start) * 1000)))
+            if hu in ('kf', 'k', 'kfpop', 'rainbow'):
+                ws_cs, we_cs = int(round((ws - start) * 100)), int(round((we - start) * 100))
+                if ws_cs > cur_cs:
+                    txt.append('{\\k' + str(ws_cs - cur_cs) + '}')       # quãng chờ trước chữ (không tô)
+                    cur_cs = ws_cs
+                dur = max(1, we_cs - cur_cs)
+                tg = '\\' + tag_k + str(dur)
+                if hu == 'rainbow':
+                    tg += '\\1c' + _ass_c(_RAINBOW[k % len(_RAINBOW)])
+                if hu == 'kfpop':
+                    tg += rf'\fscx100\fscy100\t({a},{a + 110},\fscx112\fscy112)\t({a + 110},{a + 320},\fscx100\fscy100)'
+                txt.append('{' + tg + '}' + tx + sep)
+                cur_cs += dur
+                continue
+            if hu == 'pop':
+                tg = rf'\1c{c_ch}\fscx100\fscy100\t({a},{a + 110},\1c{c_hl}\fscx118\fscy118)\t({a + 110},{a + 280},\fscx100\fscy100)'
+            elif hu == 'glow':
+                tg = (rf'\1c{c_ch}\bord{outline}\3c{c_out}\blur{blur0}'
+                      rf'\t({a},{a + 120},\1c{c_hl}\bord{o_peak}\3c{c_peak}\blur{bl_peak})'
+                      rf'\t({a + 120},{a + 450},\bord{outline}\3c{c_out}\blur{blur0})')
+            elif hu == 'type':
+                tg = rf'\alpha&HFF&\1c{c_hl}\t({a},{a + 1},\alpha&H00&)'
+            elif hu == 'fadeword':
+                tg = rf'\alpha&HFF&\1c{c_hl}\t({max(0, a - 120)},{a + 280},\alpha&H00&)'
+            elif hu == 'flash':
+                tg = rf'\1c{c_ch}\t({a},{a + 70},\1c&HFFFFFF&)\t({a + 70},{a + 320},\1c{c_hl})'
+            else:   # blur
+                tg = rf'\alpha&HFF&\1c{c_hl}\blur12\t({max(0, a - 120)},{a + 320},\alpha&H00&\blur{blur0})'
+            txt.append('{' + tg + '}' + tx + sep)
+
+        if not txt:
+            continue
+        out.append(f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},Lyric,,0,0,0,," + ('{' + hd + '}' if hd else '') + ''.join(txt))
+    with open(ass_path, 'w', encoding='utf-8-sig') as f:
+        f.write(head + "\n".join(out) + "\n")
+    return len(out)
+
+def tao_loi_cho_du_an(ds_bai, cfg, w, h, ass_path, nhan, on_status=None):
+    """Gom lời từng bài, dời đúng vị trí bài đó trong track nhạc đã ghép, rồi ghi ASS. Trả về số dòng lời."""
+    all_lines, offset, cache_loi, tong = [], 0.0, {}, max(1, len(ds_bai))
+    so_bai_co_loi = 0
+    for i, song in enumerate(ds_bai):
+        dur = do_dai_chinh_xac(song)
+        if song not in cache_loi:
+            def _pct(p, i=i):
+                if on_status: on_status((i + p / 100.0) / tong * 100.0)
+            try:
+                cache_loi[song] = lay_loi_cho_bai(song, cfg, nhan, _pct)
+            except Exception as e:
+                print(f"⚠️ [{nhan}] Không lấy được lời bài '{os.path.basename(song)}': {str(e)[:200]}")
+                _LOI_LY_DO['v'] = str(e)[:80]
+                cache_loi[song] = None
+        lines = cache_loi[song]
+        if lines:
+            so_bai_co_loi += 1
+            for words in lines:
+                nw = [[ws + offset, max(min(we, dur), ws + 0.05) + offset, tx] for ws, we, tx in words if ws < dur]
+                if nw:
+                    all_lines.append(nw)
+        else:
+            print(f"ℹ️ [{nhan}] Bài '{os.path.basename(song)}' không có lời -> để trống đoạn này.")
+        offset += dur
+        if on_status: on_status((i + 1) / tong * 100.0)
+    if not all_lines:
+        return 0
+    n = tao_ass(all_lines, cfg, w, h, ass_path)
+    print(f"🎤 [{nhan}] Đã tạo {n} dòng lời cho {so_bai_co_loi}/{len(ds_bai)} bài.")
+    return n
+
+def ghep_loi_vao_video(f_loop, f_nhac, f_ass, thu_muc_tam, output_path, chat_luong, flags, tong_dur, on_pct, nhan, font=''):
+    # Dựng lại video cuối + đốt lời (ưu tiên GPU NVENC, lỗi thì CPU). on_pct(nhãn, %). Trả về True nếu xong.
+    cwd = os.path.abspath(thu_muc_tam)
+    ass_name = os.path.basename(f_ass)      # ffmpeg chạy trong thư mục tạm -> tên file tương đối, không dính dấu ':' của ổ đĩa
+    fd = chon_fontsdir(font)
+    vf_font, vf_plain = _vf_ass(ass_name, fd), _vf_ass(ass_name, '')
+    out_abs = os.path.abspath(output_path)
+    base = [FFMPEG_EXE, "-y", "-nostdin", "-f", "concat", "-safe", "0", "-i", os.path.abspath(f_loop), "-i", os.path.abspath(f_nhac)]
+    tail = ["-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-shortest", out_abs]
+    x264 = ["-c:v", "libx264", "-preset", "superfast", "-b:v", chat_luong]
+    thu = [("GPU (NVENC)", vf_font, ["-c:v", "h264_nvenc", "-preset", "p4", "-rc:v", "vbr", "-b:v", chat_luong]),
+           ("CPU (libx264)", vf_font, x264)]
+    if fd:
+        thu.append(("CPU (không chỉ định thư mục font)", vf_plain, x264))
+    for ten, vf, venc in thu:
+        try:
+            if os.path.exists(out_abs): os.remove(out_abs)
+        except Exception:
+            pass
+        rc, err = _run_ffmpeg_with_progress(base + ["-vf", vf] + venc + tail, flags, tong_dur, lambda p, t=ten: on_pct(t, p), cwd=cwd)
+        if rc == 0 and os.path.exists(out_abs):
+            print(f"✅ [{nhan}] Đã ghép lời vào video bằng {ten}")
+            return True
+        print(f"⚠️ [{nhan}] Ghép lời bằng {ten} lỗi: {err.decode(errors='ignore')[-400:]}")
+    return False
+
+def lay_kich_thuoc_video(path):
+    flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+    try:
+        r = subprocess.run([FFMPEG_EXE, "-i", path], stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags)
+        m = re.search(r"Video:.*?,\s*(\d{2,5})x(\d{2,5})", r.stderr.decode(errors='ignore'))
+        if m:
+            return int(m.group(1)), int(m.group(2))
+    except Exception:
+        pass
+    return 0, 0
+
+def tao_preview_loi(cfg, text, video_path=''):
+    # Dựng clip xem thử ngắn: dùng ĐÚNG bộ tạo phụ đề + ffmpeg như khi render thật nên nhìn thế nào ra thế đó.
+    # Trả về (True, đường_dẫn_mp4) hoặc (False, thông_báo_lỗi).
+    import time as _t
+    if not ffmpeg_co_loc_ass():
+        return False, "Bản ffmpeg đang dùng không có bộ lọc 'ass' (libass) nên không dựng được lời."
+    flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+    pw, ph = 960, 540
+    co_video = bool(video_path) and os.path.exists(video_path)
+    if co_video:
+        w0, h0 = lay_kich_thuoc_video(video_path)
+        if w0 and h0:
+            sc = min(1.0, 960.0 / max(w0, h0))
+            pw, ph = max(2, int(w0 * sc) // 2 * 2), max(2, int(h0 * sc) // 2 * 2)
+        else:
+            co_video = False
+    dong = [l.strip() for l in (text or '').splitlines() if l.strip()][:3]
+    if not dong:
+        dong = ["Em ơi đừng đi xa anh nhé", "Mình cùng nhau hát khúc ca này"]
+    lines, t = [], 0.6
+    for l in dong:
+        toks = l.split()
+        d = max(2.0, 0.42 * len(toks))
+        lines.append(_chia_thoi_gian(toks, t, t + d))
+        t += d + 0.6
+    tong = min(14.0, t + 0.2)
+
+    cfg2 = dict(cfg)
+    cfg2['lech'] = 0
+    os.makedirs(PREVIEW_DIR, exist_ok=True)
+    for f in os.listdir(PREVIEW_DIR):
+        if f.startswith('pv_'):
+            try: os.remove(os.path.join(PREVIEW_DIR, f))
+            except Exception: pass
+    stamp = int(_t.time() * 1000)
+    ass_name, out_name = f"pv_{stamp}.ass", f"pv_{stamp}.mp4"
+    tao_ass(lines, cfg2, pw, ph, os.path.join(PREVIEW_DIR, ass_name))
+
+    if co_video:
+        src = ["-stream_loop", "-1", "-i", os.path.abspath(video_path)]
+    else:
+        src = ["-f", "lavfi", "-i", f"color=c=0x1e293b:s={pw}x{ph}:r=30"]
+    fd = chon_fontsdir(cfg.get('font'))
+    thu = [fd, ''] if fd else ['']
+    loi = ''
+    for dd in thu:
+        vf = f"scale={pw}:{ph},setsar=1," + _vf_ass(ass_name, dd)
+        cmd = ([FFMPEG_EXE, "-y", "-nostdin"] + src + ["-t", f"{tong:.2f}", "-vf", vf, "-an", "-pix_fmt", "yuv420p", "-r", "30",
+               "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", "-movflags", "+faststart", out_name])
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags, cwd=os.path.abspath(PREVIEW_DIR))
+        if r.returncode == 0 and os.path.exists(os.path.join(PREVIEW_DIR, out_name)):
+            return True, os.path.join(PREVIEW_DIR, out_name)
+        loi = r.stderr.decode(errors='ignore')[-300:]
+    return False, "ffmpeg không dựng được bản xem thử: " + loi
+
+
+def tao_thumb_mot(ten, p, ds_font):
+    # Ảnh minh hoạ 1 kiểu chữ (chữ "Hôm nay" đang hát dở), lưu cache theo nội dung kiểu nên chỉ dựng 1 lần.
+    import hashlib as _h, json as _j
+    cfg = dict(p)
+    if cfg.get('font') not in ds_font:
+        cfg['font'] = 'Arial'
+    cfg.update(co_chu=18.0, vi_tri='giua', lech=0)
+    key = _h.md5(_j.dumps(cfg, sort_keys=True).encode()).hexdigest()[:16]
+    tdir = os.path.abspath(os.path.join(PREVIEW_DIR, 'thumbs'))
+    os.makedirs(tdir, exist_ok=True)
+    png, ass = f"th_{key}.png", f"th_{key}.ass"
+    url = '/rsp_preview/thumbs/' + png
+    if os.path.exists(os.path.join(tdir, png)):
+        return ten, url
+    flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+    tao_ass([[[0.2, 1.0, 'Hôm'], [1.0, 2.2, 'nay']]], cfg, 240, 135, os.path.join(tdir, ass))
+    fd = chon_fontsdir(cfg.get('font'))
+    for dd in ([fd, ''] if fd else ['']):
+        cmd = [FFMPEG_EXE, "-y", "-nostdin", "-f", "lavfi", "-i", "color=c=0x0f172a:s=240x135:r=20",
+               "-vf", _vf_ass(ass, dd), "-ss", "1.55", "-frames:v", "1", png]
+        try:
+            r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags, cwd=tdir)
+        except Exception:
+            continue
+        if r.returncode == 0 and os.path.exists(os.path.join(tdir, png)):
+            try: os.remove(os.path.join(tdir, ass))
+            except Exception: pass
+            return ten, url
+    return ten, None
+
+def tao_tat_ca_thumb(presets, ds_font):
+    if not ffmpeg_co_loc_ass():
+        return {}
+    out = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        for ten, url in ex.map(lambda kv: tao_thumb_mot(kv[0], kv[1], ds_font), list(presets.items())):
+            if url:
+                out[ten] = url
+    return out
+
+
+def _chuan_hoa_ten_bai(path):
+    """Tên bài để so khớp: bỏ đuôi file, bỏ dấu, bỏ ký tự lạ, chữ thường."""
+    import unicodedata
+    stem = os.path.splitext(os.path.basename(path))[0]
+    stem = unicodedata.normalize('NFKD', stem.replace('đ', 'd').replace('Đ', 'D'))
+    stem = ''.join(c for c in stem if not unicodedata.combining(c))
+    return re.sub(r'[^a-z0-9]+', '', stem.lower())
+
+def ghep_thu_tu_chuan(ds_chuan, ds_uu_tien):
+    """Sắp Nhạc Ưu Tiên theo ĐÚNG thứ tự các bài trùng tên trong Nhạc Chuẩn.
+    Trả về (danh_sach_da_sap, {bai_uu_tien: bai_chuan_tuong_ung}).
+    Bài Ưu Tiên không trùng bài nào trong Chuẩn được đặt cuối (giữ thứ tự cũ)."""
+    import difflib
+    con_lai = list(ds_uu_tien)
+    ket_qua, khop = [], {}
+    for p_chuan in ds_chuan:
+        if not con_lai: break
+        ten_c = _chuan_hoa_ten_bai(p_chuan)
+        if not ten_c: continue
+        chon = None
+        for p in con_lai:                       # 1) trùng tên tuyệt đối
+            if _chuan_hoa_ten_bai(p) == ten_c: chon = p; break
+        if chon is None:                        # 2) tên gần giống (vd: thêm "(v2)", "- Suno")
+            tot_nhat, diem_max = None, 0.0
+            for p in con_lai:
+                ten_u = _chuan_hoa_ten_bai(p)
+                if not ten_u: continue
+                diem = difflib.SequenceMatcher(None, ten_c, ten_u).ratio()
+                if diem > diem_max: tot_nhat, diem_max = p, diem
+            if tot_nhat is not None and diem_max >= 0.8: chon = tot_nhat
+        if chon is not None:
+            ket_qua.append(chon); con_lai.remove(chon); khop[chon] = p_chuan
+    return ket_qua + con_lai, khop
+
+def sap_theo_thu_tu_chuan(ds_chuan, ds_uu_tien):
+    return ghep_thu_tu_chuan(ds_chuan, ds_uu_tien)[0]
+
+def tao_thu_tu_nhac(ds_chuan, ds_hay, ds_thuong):
+    """Tạo thứ tự phát: Chuẩn (xáo) -> Ưu Tiên (theo thứ tự Chuẩn) -> Phụ (xáo).
+    Dùng chung cho cả lúc render lẫn cửa sổ xem trước."""
+    chuan, hay, thuong = list(ds_chuan or []), list(ds_hay or []), list(ds_thuong or [])
+    random.shuffle(chuan); random.shuffle(thuong)
+    if hay:
+        if chuan: hay = sap_theo_thu_tu_chuan(chuan, hay)
+        else: random.shuffle(hay)
+    return chuan, hay, thuong
+
+def fmt_mmss(total):
+    h, rest = divmod(int(total), 3600)
+    m, sec = divmod(rest, 60)
+    return f"{h}:{m:02d}:{sec:02d}" if h else f"{m:02d}:{sec:02d}"
+
+def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, ds_nhac_suno, file_intro, file_outro, target_seconds, output_dir, hieu_ung, tg_hieu_ung, v_speed, che_do_nhac, chat_luong, update_status_func=None, index=0, file_khung="", che_do_video="gop", cfg_loi=None, ds_nhac_chuan=None):
     project_temp = None
     try:
         flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
@@ -453,23 +1401,38 @@ def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, d
         F_OUTRO_TAM = os.path.join(project_temp, "outro.mp4")
         F_NHAC_TAM  = os.path.join(project_temp, "audio.wav")
         F_LOOP      = os.path.join(project_temp, "loop.txt")
+        F_ASS       = os.path.join(project_temp, "lyrics.ass")
+
+        # Lời chạy theo nhạc (karaoke): cần bộ lọc 'ass' của ffmpeg
+        co_loi = bool(cfg_loi and cfg_loi.get('bat'))
+        co_loi_yeu_cau, ly_do_khong_loi = co_loi, ""
+        _LOI_LY_DO['v'] = ""
+        if co_loi and not ffmpeg_co_loc_ass():
+            ly_do_khong_loi = "ffmpeg thiếu bộ lọc ass"
+            print(f"⚠️ [DỰ ÁN {safe_name}] Bản ffmpeg đang dùng không có bộ lọc 'ass' (libass) -> bỏ qua lời chạy theo nhạc.")
+            co_loi = False
+        loi_ok = False
+        def _map(p):
+            # Có lời: chừa 2-12% cho bước tạo lời và 50-99% cho bước dựng lại video cuối (rất tốn thời gian)
+            return (12 + (p - 5) * 38.0 / 87.0) if co_loi else p
 
         if update_status_func: update_status_func(index, "Đang ghép Audio", "blue-400", 0)
 
-        if not ds_video or (not ds_nhac_hay and not ds_nhac_thuong and not ds_nhac_suno):
+        if not ds_video or (not ds_nhac_hay and not ds_nhac_chuan and not ds_nhac_thuong and not ds_nhac_suno):
             raise Exception("Thiếu Video Nền hoặc Nhạc!")
 
         # -------------- XỬ LÝ ÂM THANH --------------
         ds_audio_chon = []
         tong_thoi_gian_nhac = 0
         ds_nhac_hay_goc = ds_nhac_hay.copy() if ds_nhac_hay else []
+        ds_nhac_chuan_goc = ds_nhac_chuan.copy() if ds_nhac_chuan else []
         ds_nhac_thuong_goc = ds_nhac_thuong.copy() if ds_nhac_thuong else []
         ds_nhac_suno_goc = ds_nhac_suno.copy() if ds_nhac_suno else []
         loi_nhac = []
 
-        if ds_nhac_hay_goc: random.shuffle(ds_nhac_hay_goc)
-        if ds_nhac_thuong_goc: random.shuffle(ds_nhac_thuong_goc)
-        danh_sach_tong = ds_nhac_hay_goc + ds_nhac_thuong_goc
+        # Nhạc Chuẩn phát trước; Nhạc Ưu Tiên đi theo đúng thứ tự các bài trùng tên bên Chuẩn
+        ds_nhac_chuan_goc, ds_nhac_hay_goc, ds_nhac_thuong_goc = tao_thu_tu_nhac(ds_nhac_chuan_goc, ds_nhac_hay_goc, ds_nhac_thuong_goc)
+        danh_sach_tong = ds_nhac_chuan_goc + ds_nhac_hay_goc + ds_nhac_thuong_goc
 
         def try_add_audio(song_path):
             nonlocal tong_thoi_gian_nhac
@@ -484,7 +1447,7 @@ def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, d
 
         if target_seconds > 0:
             if 'Không lặp' in che_do_nhac:
-                # 1. Chạy hết nhạc Hay và nhạc Thường
+                # 1. Chạy hết nhạc Chuẩn, nhạc Ưu Tiên (theo thứ tự Chuẩn) và nhạc Phụ
                 for song_path in danh_sach_tong:
                     if not try_add_audio(song_path): loi_nhac.append(os.path.basename(song_path))
                     if tong_thoi_gian_nhac >= target_seconds: break
@@ -496,7 +1459,7 @@ def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, d
                         if not try_add_audio(song_path): loi_nhac.append(os.path.basename(song_path))
                         if tong_thoi_gian_nhac >= target_seconds: break
             else:
-                # Chế độ Lặp Vô Tận (Chỉ lặp Nhạc Hay + Nhạc Thường)
+                # Chế độ Lặp Vô Tận (Chỉ lặp Nhạc Chuẩn + Ưu Tiên + Phụ)
                 while tong_thoi_gian_nhac < target_seconds:
                     added_any = False
                     for song_path in danh_sach_tong:
@@ -521,10 +1484,11 @@ def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, d
         so_bai_nhac = len(ds_audio_chon)
         build_audio_track(ds_audio_chon, F_NHAC_TAM)
         print(f"🎵 [DỰ ÁN {safe_name}] Đã ghép xong {so_bai_nhac} bài nhạc, tổng {tong_thoi_gian_nhac:.1f}s")
+        ds_audio_thu_tu = list(ds_audio_chon)   # giữ thứ tự bài để canh lời theo từng bài
         ds_audio_chon.clear()
         gc.collect()
 
-        if update_status_func: update_status_func(index, "Đang đúc Video", "indigo-400", 5)
+        if update_status_func: update_status_func(index, "Đang đúc Video", "indigo-400", 2 if co_loi else 5)
 
         try:
             c_goc = VideoFileClip(ds_video[0], audio=False)
@@ -537,6 +1501,21 @@ def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, d
             c_goc.close()
         except Exception:
             raise Exception(f"Video nền đầu tiên bị hỏng: {os.path.basename(ds_video[0])}")
+
+        # -------------- TẠO LỜI BÀI HÁT (tìm file .lrc/.srt hoặc nhận diện bằng AI) -> file phụ đề ASS --------------
+        if co_loi:
+            try:
+                stage_loi = _stage_status(update_status_func, 2, 12)
+                def _on_loi(p): stage_loi(index, "Đang tạo lời bài hát", "pink-400", p)
+                so_dong_loi = tao_loi_cho_du_an(ds_audio_thu_tu, cfg_loi, w, h, F_ASS, safe_name, _on_loi)
+                loi_ok = so_dong_loi > 0 and os.path.exists(F_ASS)
+                if not loi_ok:
+                    ly_do_khong_loi = _LOI_LY_DO['v'] or "nhạc không có lời hát / chưa có file .lrc"
+                    print(f"⚠️ [DỰ ÁN {safe_name}] Không có dòng lời nào ({ly_do_khong_loi}) -> xuất video KHÔNG có lời.")
+            except Exception:
+                print(f"⚠️ [DỰ ÁN {safe_name}] Lỗi tạo lời, xuất video KHÔNG có lời:\n{traceback.format_exc()[-600:]}")
+                loi_ok = False
+                ly_do_khong_loi = "lỗi tạo lời, xem log.txt"
 
         # -------------- XỬ LÝ RAW CLIP (BẰNG FFMPEG NATIVE, ÍT RAM, ƯU TIÊN GPU KHI XUẤT) --------------
         ds_video_hop_le = []
@@ -581,6 +1560,8 @@ def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, d
                 seg_durs_est.append((seg["trim"][1] - seg["trim"][0]) / v_speed)
             else:
                 seg_durs_est.append(get_video_duration(seg["path"]) / v_speed)
+        if che_do_video == 'xuyen_suot':
+            seg_durs_est = [get_video_duration(ds_video_hop_le[0]) / v_speed]
         min_dur = min(seg_durs_est) if seg_durs_est else 1.0
         if T >= (min_dur / 2.0):
             T = max(0.1, min_dur / 2.5)
@@ -590,11 +1571,10 @@ def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, d
             print(f"🎬 [DỰ ÁN {safe_name}] Chế độ 1 video chạy xuyên suốt (lặp liền mạch, không chuyển cảnh)...")
         else:
             print(f"🎬 [DỰ ÁN {safe_name}] Gộp {len(segments)} đoạn thành 1 video nền (hiệu ứng: {hieu_ung})...")
-        stage_video = _stage_status(update_status_func, 5, 65)
+        stage_video = _stage_status(update_status_func, _map(5), _map(65))
         if che_do_video == 'xuyen_suot':
-            # Chỉ chuẩn hoá đúng 1 lần clip gốc (kèm khung/tốc độ), sau đó lặp bằng concat copy -> rất nhanh
-            build_normalized_clip(ds_video_hop_le[0], target_size, chung_fps, v_speed, F_PHOI, chat_luong, stage_video, index, safe_name, file_khung_ok)
-            phoi_dur = get_video_duration(F_PHOI)
+            # Dựng 1 "đơn vị lặp" có chuyển cảnh ngay điểm nối đầu-cuối, sau đó lặp bằng concat copy -> rất nhanh
+            phoi_dur = build_phoi_video([{"path": ds_video_hop_le[0], "trim": None}], target_size, chung_fps, v_speed, hieu_ung, T, F_PHOI, chat_luong, stage_video, index, safe_name, file_khung_ok, loop_mode=True)
         else:
             phoi_dur = build_phoi_video(segments, target_size, chung_fps, v_speed, hieu_ung, T, F_PHOI, chat_luong, stage_video, index, safe_name, file_khung_ok)
         print(f"✅ [DỰ ÁN {safe_name}] Dựng xong video nền, thời lượng {phoi_dur:.1f}s")
@@ -606,31 +1586,63 @@ def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, d
         if file_intro:
             try:
                 print(f"🎞️ [DỰ ÁN {safe_name}] Đang ghép Intro...")
-                stage_intro = _stage_status(update_status_func, 65, 75)
+                stage_intro = _stage_status(update_status_func, _map(65), _map(75))
                 build_normalized_clip(file_intro, target_size, chung_fps, 1.0, F_INTRO_TAM, chat_luong, stage_intro, index, safe_name)
                 thoi_gian_intro_seq = get_video_duration(F_INTRO_TAM)
             except Exception:
                 print(f"❌ [LỖI INTRO] Hỏng file: {os.path.basename(file_intro)}. Bỏ qua ghép Intro.")
-        if update_status_func: update_status_func(index, "Đóng gói Final", "orange-400", 75)
+        if update_status_func: update_status_func(index, "Đóng gói Final", "orange-400", _map(75))
 
         if file_outro:
             try:
                 print(f"🎞️ [DỰ ÁN {safe_name}] Đang ghép Outro...")
-                stage_outro = _stage_status(update_status_func, 75, 85)
+                stage_outro = _stage_status(update_status_func, _map(75), _map(85))
                 build_normalized_clip(file_outro, target_size, chung_fps, 1.0, F_OUTRO_TAM, chat_luong, stage_outro, index, safe_name)
                 thoi_gian_outro_seq = get_video_duration(F_OUTRO_TAM)
             except Exception:
                 print(f"❌ [LỖI OUTRO] Hỏng file: {os.path.basename(file_outro)}. Bỏ qua ghép Outro.")
-        if update_status_func: update_status_func(index, "Đóng gói Final", "orange-400", 85)
+        if update_status_func: update_status_func(index, "Đóng gói Final", "orange-400", _map(85))
 
-        target_loop_section = tong_thoi_gian_nhac - thoi_gian_intro_seq - thoi_gian_outro_seq
-        if target_loop_section < 0: target_loop_section = phoi_dur
-        mid_loops = math.ceil(target_loop_section / phoi_dur) if phoi_dur > 0 else 1
+        co_intro = bool(file_intro) and os.path.exists(F_INTRO_TAM) and thoi_gian_intro_seq > 0
+        co_outro = bool(file_outro) and os.path.exists(F_OUTRO_TAM) and thoi_gian_outro_seq > 0
+        F_BRIDGE_IN  = os.path.join(project_temp, "bridge_in.mp4")
+        F_BRIDGE_OUT = os.path.join(project_temp, "bridge_out.mp4")
+        bridge_in_ok = bridge_out_ok = False
+        bridge_in_dur = bridge_out_dur = 0.0
+        stage_bridge = _stage_status(update_status_func, _map(85), _map(92))
 
+        # Chuyển cảnh Intro -> Video nền và Video nền -> Outro (chỉ dựng lại đúng đoạn nối, phần còn lại vẫn copy nhanh)
+        if hieu_ung != 'Cắt cái rụp':
+            if co_intro:
+                try:
+                    print(f"✨ [DỰ ÁN {safe_name}] Tạo chuyển cảnh Intro → Video nền ({hieu_ung})...")
+                    bridge_in_dur = build_bridge(F_INTRO_TAM, F_PHOI, hieu_ung, T, chung_fps, F_BRIDGE_IN, chat_luong, stage_bridge, index, safe_name)
+                    bridge_in_ok = bridge_in_dur > 0 and os.path.exists(F_BRIDGE_IN)
+                except Exception:
+                    print(f"⚠️ [DỰ ÁN {safe_name}] Không tạo được chuyển cảnh Intro, dùng cắt thẳng.")
+            if co_outro:
+                try:
+                    print(f"✨ [DỰ ÁN {safe_name}] Tạo chuyển cảnh Video nền → Outro ({hieu_ung})...")
+                    bridge_out_dur = build_bridge(F_PHOI, F_OUTRO_TAM, hieu_ung, T, chung_fps, F_BRIDGE_OUT, chat_luong, stage_bridge, index, safe_name)
+                    bridge_out_ok = bridge_out_dur > 0 and os.path.exists(F_BRIDGE_OUT)
+                except Exception:
+                    print(f"⚠️ [DỰ ÁN {safe_name}] Không tạo được chuyển cảnh Outro, dùng cắt thẳng.")
+
+        # Bridge đã chứa sẵn 1 lượt video nền, nên tính thời lượng cố định theo file thực tế rồi mới tính số vòng lặp ở giữa
+        fixed = (bridge_in_dur if bridge_in_ok else (thoi_gian_intro_seq if co_intro else 0)) + \
+                (bridge_out_dur if bridge_out_ok else (thoi_gian_outro_seq if co_outro else 0))
+        remaining = tong_thoi_gian_nhac - fixed
+        mid_loops = math.ceil(remaining / phoi_dur) if (phoi_dur > 0 and remaining > 0) else 0
+        if mid_loops < 1 and not (bridge_in_ok or bridge_out_ok):
+            mid_loops = 1
+
+        def _p(path): return os.path.abspath(path).replace(chr(92), '/')
         with open(F_LOOP, "w", encoding="utf-8") as f:
-            if file_intro and os.path.exists(F_INTRO_TAM): f.write(f"file '{os.path.abspath(F_INTRO_TAM).replace(chr(92), '/')}'\n")
-            for _ in range(mid_loops): f.write(f"file '{os.path.abspath(F_PHOI).replace(chr(92), '/')}'\n")
-            if file_outro and os.path.exists(F_OUTRO_TAM): f.write(f"file '{os.path.abspath(F_OUTRO_TAM).replace(chr(92), '/')}'\n")
+            if bridge_in_ok: f.write(f"file '{_p(F_BRIDGE_IN)}'\n")
+            elif co_intro: f.write(f"file '{_p(F_INTRO_TAM)}'\n")
+            for _ in range(mid_loops): f.write(f"file '{_p(F_PHOI)}'\n")
+            if bridge_out_ok: f.write(f"file '{_p(F_BRIDGE_OUT)}'\n")
+            elif co_outro: f.write(f"file '{_p(F_OUTRO_TAM)}'\n")
 
         output_path = os.path.join(output_dir, f"{safe_name}.mp4")
 
@@ -642,19 +1654,34 @@ def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, d
 
         print(f"📦 [DỰ ÁN {safe_name}] Đang đóng gói file cuối cùng...")
         du_kien_tong_dur = max(tong_thoi_gian_nhac, phoi_dur)
-        stage_final = _stage_status(update_status_func, 85, 99)
+        stage_final = _stage_status(update_status_func, _map(92), 99)
         def _on_pct_final(pct):
             stage_final(index, "Đóng gói Final", "orange-400", pct)
-        returncode_final, stderr_final = _run_ffmpeg_with_progress(cmd_final, flags, du_kien_tong_dur, _on_pct_final)
 
-        if returncode_final != 0:
-            print(f"🚨 [LỖI GHÉP CUỐI] {stderr_final.decode(errors='ignore')[-500:]}")
-            raise Exception("Lỗi ghép Video ngầm FFmpeg.")
+        da_ghep_loi = False
+        if loi_ok:
+            print(f"🎤 [DỰ ÁN {safe_name}] Đang ghép lời vào video (phải dựng lại toàn bộ video nên lâu hơn bình thường)...")
+            def _on_pct_loi(ten, pct):
+                stage_final(index, f"Ghép lời - {ten}", "pink-400", pct)
+            da_ghep_loi = ghep_loi_vao_video(F_LOOP, F_NHAC_TAM, F_ASS, project_temp, output_path, chat_luong, flags, du_kien_tong_dur, _on_pct_loi, safe_name, cfg_loi.get('font'))
+            if not da_ghep_loi:
+                ly_do_khong_loi = "ghép lời lỗi, xem log.txt"
+                print(f"⚠️ [DỰ ÁN {safe_name}] Ghép lời thất bại -> xuất video KHÔNG có lời.")
+
+        if not da_ghep_loi:
+            returncode_final, stderr_final = _run_ffmpeg_with_progress(cmd_final, flags, du_kien_tong_dur, _on_pct_final)
+            if returncode_final != 0:
+                print(f"🚨 [LỖI GHÉP CUỐI] {stderr_final.decode(errors='ignore')[-500:]}")
+                raise Exception("Lỗi ghép Video ngầm FFmpeg.")
 
         if not os.path.exists(output_path):
             raise Exception("FFmpeg không tạo ra file Output!")
 
-        if update_status_func: update_status_func(index, "Hoàn thành", "emerald-500", 100)
+        if update_status_func:
+            if co_loi_yeu_cau and not da_ghep_loi:
+                update_status_func(index, f"Xong - KHÔNG có lời ({ly_do_khong_loi})", "amber-500", 100)
+            else:
+                update_status_func(index, "Hoàn thành", "emerald-500", 100)
         print(f"🎉 [DỰ ÁN {safe_name}] HOÀN THÀNH -> {output_path}")
         return True
 
@@ -731,10 +1758,10 @@ def quet_nhac_trong_thu_muc(folder):
                 files.append(os.path.join(root_dir, n))
     return files
 
-STATE_KEY = {'video': 'ds_video', 'nhac_hay': 'ds_nhac_hay', 'nhac_thuong': 'ds_nhac_thuong', 'nhac_suno': 'ds_nhac_suno',
+STATE_KEY = {'video': 'ds_video', 'nhac_hay': 'ds_nhac_hay', 'nhac_chuan': 'ds_nhac_chuan', 'nhac_thuong': 'ds_nhac_thuong', 'nhac_suno': 'ds_nhac_suno',
              'intro': 'file_intro', 'outro': 'file_outro', 'khung': 'file_khung', 'video_don': 'video_don', 'video_auto': 'ds_video'}
 app_state = {
-    'ds_video': [], 'ds_nhac_hay': [], 'ds_nhac_thuong': [], 'ds_nhac_suno': [], 'file_intro': "", 'file_outro': "", 'file_khung': "", 'video_don': [],
+    'ds_video': [], 'ds_nhac_hay': [], 'ds_nhac_chuan': [], 'ds_nhac_thuong': [], 'ds_nhac_suno': [], 'file_intro': "", 'file_outro': "", 'file_khung': "", 'video_don': [],
     'output_dir': os.path.abspath(os.path.join(WORKSPACE_DIR, "Output")),
     'hang_doi': [], 'is_rendering': False
 }
@@ -748,6 +1775,12 @@ def gui_print(*args, **kwargs):
     _original_print(*args, **kwargs)
     try:
         log_queue.put_nowait(msg)
+    except Exception:
+        pass
+    try:
+        import time as _t
+        with open(os.path.join(WORKSPACE_DIR, "log.txt"), "a", encoding="utf-8") as _f:
+            _f.write(_t.strftime("%H:%M:%S ") + msg + "\n")
     except Exception:
         pass
 builtins.print = gui_print
@@ -768,7 +1801,7 @@ import time, json, hashlib, asyncio, webbrowser
 import urllib.request
 from urllib.parse import urljoin
 
-APP_VERSION = "8.0.0"
+APP_VERSION = "8.1.0"
 # Link tới file version.json trên mạng (xem hướng dẫn: GitHub raw / hosting bất kỳ, phải là HTTPS)
 UPDATE_URL = "https://raw.githubusercontent.com/duongcamphong/renstudio/main/version.json"
 LAUNCHER_VERSION = int(os.environ.get('RSP_LAUNCHER_VERSION', '999'))   # 999 = chạy từ mã nguồn
@@ -1098,6 +2131,12 @@ def main_page():
                                 files = quet_nhac_trong_thu_muc(res)
                                 if files: app_state['ds_nhac_hay'] = files; lbl.text = f"Đã nạp {len(files)} bài • {os.path.basename(res) or res}"; icon_el.classes(replace='text-amber-400')
                                 else: ui.notify(f'Không thấy file nhạc nào trong "{res}" (đã quét cả thư mục con). Hỗ trợ: mp3, wav, m4a, flac, aac, ogg, wma, opus.', type='warning', position='top', timeout=6000)
+                        elif loai == 'nhac_chuan':
+                            res = await run.io_bound(get_file_safe_isolated, "Chọn Thư Mục Nhạc Chuẩn", "", False, True)
+                            if res: 
+                                files = quet_nhac_trong_thu_muc(res)
+                                if files: app_state['ds_nhac_chuan'] = files; lbl.text = f"Đã nạp {len(files)} bài • {os.path.basename(res) or res}"; icon_el.classes(replace='text-cyan-400')
+                                else: ui.notify(f'Không thấy file nhạc nào trong "{res}" (đã quét cả thư mục con). Hỗ trợ: mp3, wav, m4a, flac, aac, ogg, wma, opus.', type='warning', position='top', timeout=6000)
                         elif loai == 'nhac_thuong':
                             res = await run.io_bound(get_file_safe_isolated, "Chọn Thư Mục Nhạc Phụ", "", False, True)
                             if res: 
@@ -1146,10 +2185,60 @@ def main_page():
                             def xoa_file(tk=type_key, ls=lbl_status, i=ic):
                                 key = STATE_KEY.get(tk, tk)
                                 if tk == 'video_auto': app_state['video_don'] = []
-                                app_state[key] = [] if key in ['ds_video', 'ds_nhac_hay', 'ds_nhac_thuong', 'ds_nhac_suno'] else ""; ls.text = "Chưa có dữ liệu"; i.classes(replace='text-slate-500')
+                                app_state[key] = [] if key in ['ds_video', 'ds_nhac_hay', 'ds_nhac_chuan', 'ds_nhac_thuong', 'ds_nhac_suno'] else ""; ls.text = "Chưa có dữ liệu"; i.classes(replace='text-slate-500')
                             ui.button(icon='close').props('flat round color="slate-500" size="sm"').classes('hover:bg-red-500/20 hover:text-red-400').on_click(xoa_file).tooltip('Xoá')
                     row_refs[type_key] = (lbl_status, ic)
                     return lbl_status
+
+                # ---------- Xem trước: đối chiếu Nhạc Chuẩn <-> Nhạc Ưu Tiên ----------
+                with ui.dialog() as dlg_xem, ui.card().classes('w-[860px] max-w-[95vw] p-0 pro-card'):
+                    with ui.row().classes('w-full px-5 py-3 bg-[#1e293b] border-b border-[#334155] items-center justify-between flex-nowrap'):
+                        with ui.row().classes('items-center gap-2'):
+                            ui.icon('compare_arrows', size='sm').classes('text-blue-400')
+                            ui.label('ĐỐI CHIẾU NHẠC CHUẨN ↔ ƯU TIÊN').classes('text-xs font-bold text-blue-400 tracking-widest uppercase')
+                        ui.button(icon='close', on_click=lambda: dlg_xem.close()).props('flat round size="sm" color="slate-400"')
+                    lbl_xem_tom_tat = ui.label('').classes('px-5 pt-3 text-[12px] font-semibold text-slate-200')
+                    lbl_xem_ghi_chu = ui.label('').classes('px-5 pb-1 text-[11px] text-slate-500 leading-snug')
+                    xem_body = ui.column().classes('w-full max-h-[60vh] overflow-y-auto custom-scrollbar gap-1 px-4 pb-4')
+
+                def _ten_bai(pth):
+                    return os.path.splitext(os.path.basename(pth))[0]
+
+                def mo_xem_truoc_nhac():
+                    chuan = sorted(app_state['ds_nhac_chuan'], key=lambda x: _ten_bai(x).lower())
+                    hay = list(app_state['ds_nhac_hay'])
+                    if not chuan and not hay:
+                        ui.notify('Chưa có Nhạc Chuẩn / Ưu Tiên để xem. Hãy chọn thư mục nhạc trước.', type='warning', position='top')
+                        return
+                    ordered, khop = ghep_thu_tu_chuan(chuan, hay)
+                    khop_nguoc = {c: u for u, c in khop.items()}
+                    xem_body.clear()
+                    with xem_body:
+                        with ui.row().classes('w-full items-center gap-3 px-3 py-1 flex-nowrap'):
+                            ui.label('#').classes('text-[10px] font-bold text-slate-500 w-8 shrink-0')
+                            ui.label('NHẠC CHUẨN').classes('text-[10px] font-bold text-cyan-300 tracking-wider basis-0 grow min-w-0')
+                            ui.label('NHẠC ƯU TIÊN (trùng)').classes('text-[10px] font-bold text-amber-300 tracking-wider basis-0 grow min-w-0')
+                        stt = 0
+                        for c in chuan:
+                            stt += 1
+                            u = khop_nguoc.get(c)
+                            with ui.row().classes('w-full items-center gap-3 px-3 py-1.5 rounded-lg bg-[#0f172a] flex-nowrap'):
+                                ui.label(f'{stt:02d}').classes('font-mono text-[12px] text-slate-500 w-8 shrink-0')
+                                ui.label(_ten_bai(c)).classes('text-[13px] text-slate-100 truncate basis-0 grow min-w-0')
+                                if u: ui.label(_ten_bai(u)).classes('text-[13px] text-slate-100 truncate basis-0 grow min-w-0')
+                                elif hay: ui.label('— không có bài trùng bên Ưu Tiên —').classes('text-[12px] text-amber-400 truncate basis-0 grow min-w-0')
+                                else: ui.label('').classes('basis-0 grow min-w-0')
+                        thua = [u for u in ordered if u not in khop]
+                        for u in thua:
+                            stt += 1
+                            with ui.row().classes('w-full items-center gap-3 px-3 py-1.5 rounded-lg bg-[#0f172a] flex-nowrap'):
+                                ui.label(f'{stt:02d}').classes('font-mono text-[12px] text-slate-500 w-8 shrink-0')
+                                ui.label('— không có bài trùng bên Chuẩn —' if chuan else '').classes('text-[12px] text-amber-400 truncate basis-0 grow min-w-0')
+                                ui.label(_ten_bai(u)).classes('text-[13px] text-slate-100 truncate basis-0 grow min-w-0')
+                    lbl_xem_tom_tat.text = f'Chuẩn {len(chuan)} bài  •  Ưu Tiên {len(hay)} bài  •  Trùng khớp {len(khop)} cặp'
+                    lbl_xem_ghi_chu.text = ('Danh sách xếp A→Z cho dễ đối chiếu. Khi render, các bài Chuẩn được xáo ngẫu nhiên, '
+                                            'bài Ưu Tiên đi theo đúng thứ tự của bài trùng tên bên Chuẩn. Dòng vàng = bài chưa có cặp.')
+                    dlg_xem.open()
 
                 with ui.row().classes('w-full gap-3 items-stretch flex-nowrap'):
                     with nhom('Video nền', 'movie_creation'):
@@ -1191,13 +2280,180 @@ def main_page():
                         media_row('Video Outro', 'outro', 'stop_circle')
                         media_row('Khung PNG (chỉ video nền)', 'khung', 'filter_frames')
                     with nhom('Âm nhạc', 'library_music'):
-                        media_row('Nhạc Ưu Tiên', 'nhac_hay', 'library_music', True)
+                        media_row('Nhạc Chuẩn (phát trước)', 'nhac_chuan', 'music_note', True)
+                        media_row('Nhạc Ưu Tiên (theo thứ tự Chuẩn)', 'nhac_hay', 'library_music', True)
                         media_row('Nhạc Phụ', 'nhac_thuong', 'queue_music', True)
                         media_row('Nhạc Suno (Đắp bù)', 'nhac_suno', 'smart_toy', True)
-                        ui.label('Chọn thư mục nhạc (quét cả thư mục con). Phát hết Ưu Tiên → Phụ → Suno đắp bù.').classes('text-[11px] text-slate-500 leading-snug')
+                        ui.label('Chọn thư mục nhạc (quét cả thư mục con). Phát hết Chuẩn → Ưu Tiên (cùng thứ tự với bài trùng tên bên Chuẩn) → Phụ → Suno đắp bù.').classes('text-[11px] text-slate-500 leading-snug')
+                        ui.button('Xem trước Chuẩn ↔ Ưu Tiên', icon='format_list_numbered', on_click=mo_xem_truoc_nhac).props('outline no-caps size="sm" color="primary"').classes('w-full border-[#334155]')
 
             with ui.card().classes('w-full p-5 pro-card'):
-                tieu_de_buoc(2, 'Thông số render', 'Chuyển cảnh, tốc độ, chất lượng và độ dài video')
+                tieu_de_buoc(2, 'Lời chạy theo nhạc', 'Karaoke tô màu từng chữ theo bài hát, giống CapCut')
+
+                sw_loi = ui.switch('Hiện lời bài hát chạy theo nhạc', value=False).props('color="primary"').classes('text-[13px] font-semibold text-slate-100')
+                panel_loi = ui.column().classes('w-full gap-3 mt-2')
+                panel_loi.bind_visibility_from(sw_loi, 'value')
+                with panel_loi:
+                    sel_nguon_loi = ui.select({'auto': 'Tự nhận diện lời bằng AI (Whisper)', 'file': 'Chỉ dùng file lời có sẵn (.lrc / .srt)'},
+                                              value='auto', label='Nguồn lời').classes('w-full').props('dark outlined dense')
+                    ui.label('Nếu cạnh bài nhạc có file lời cùng tên (vd: bai1.mp3 + bai1.lrc hoặc bai1.srt) thì LUÔN dùng file đó trước. '
+                             'File .lrc nên có mốc thời gian để lời chạy khớp bài.').classes('text-[11px] text-slate-500 leading-snug -mt-1')
+
+                    row_ai = ui.row().classes('w-full gap-3')
+                    row_ai.bind_visibility_from(sel_nguon_loi, 'value', backward=lambda v: v == 'auto')
+                    with row_ai:
+                        sel_ngon_ngu_loi = ui.select({'vi': 'Tiếng Việt', 'en': 'English', 'ko': '한국어', 'ja': '日本語', 'zh': '中文', 'auto': 'Tự nhận diện'},
+                                                     value='vi', label='Ngôn ngữ bài hát').classes('grow basis-[150px] min-w-0').props('dark outlined dense')
+                        sel_model_loi = ui.select({'base': 'Nhanh (base)', 'small': 'Cân bằng (small)', 'medium': 'Chính xác (medium, chậm)'},
+                                                  value='small', label='Độ chính xác AI').classes('grow basis-[150px] min-w-0').props('dark outlined dense')
+                        ui.label('Lần đầu app tự cài thư viện (~200MB) và tải model AI nên cần Internet. Lời nhận diện xong được lưu thành file .lrc cạnh bài nhạc: '
+                                 'bạn có thể mở ra sửa chữ sai, lần sau app dùng luôn bản đã sửa (xoá file .lrc nếu muốn nhận diện lại).').classes('text-[11px] text-slate-500 leading-snug w-full')
+
+                    ui.label('KIỂU CHỮ & HIỆU ỨNG').classes('text-[11px] font-bold text-slate-300 tracking-widest uppercase mt-2')
+                    lbl_chon_mau = ui.label('Bấm vào một kiểu bên dưới (mỗi kiểu gồm cả hiệu ứng chạy chữ, viền, màu và font). Muốn chỉnh riêng từng thứ thì mở mục "Tùy chỉnh chi tiết".').classes('text-[11px] text-slate-500 leading-snug')
+                    chon_ten = {'v': None}
+                    thumbs_state = {'d': {}}
+                    grid_mau = ui.element('div').classes('w-full grid grid-cols-3 sm:grid-cols-4 gap-2 max-h-[360px] overflow-y-auto pr-1 custom-scrollbar')
+
+                    def ve_luoi():
+                        grid_mau.clear()
+                        with grid_mau:
+                            for ten in MAU_CO_SAN:
+                                act = (chon_ten['v'] == ten)
+                                card = ui.element('div').classes('cursor-pointer rounded-lg p-1 border transition-all ' + ('border-blue-400 bg-blue-500/10' if act else 'border-[#334155] bg-[#0f172a] hover:border-slate-500'))
+                                with card:
+                                    url = thumbs_state['d'].get(ten)
+                                    if url:
+                                        ui.image(url).classes('w-full rounded')
+                                    else:
+                                        ui.element('div').classes('w-full rounded bg-[#1e293b]').style('aspect-ratio: 16/9')
+                                    ui.label(ten).classes('text-[10px] text-slate-300 leading-tight mt-1 text-center w-full')
+                                card.on('click', lambda t=ten: chon_mau(t))
+
+                    MAU_OPT = {'#FFD400': 'Vàng', '#FF4D8D': 'Hồng', '#22D3EE': 'Xanh ngọc', '#4ADE80': 'Xanh lá', '#FFFFFF': 'Trắng',
+                               '#FF8A00': 'Cam', '#FF3B3B': 'Đỏ', '#A78BFA': 'Tím', '#3B82F6': 'Xanh dương', '#FFB000': 'Vàng cam', '#111111': 'Đen'}
+                    MAU_PHU = dict(MAU_OPT)
+                    MAU_PHU.update({'#000000': 'Đen tuyền', '#B8B8B8': 'Xám nhạt', '#FF6A00': 'Cam đậm', '#B45309': 'Nâu cam', '#7C2D12': 'Nâu đỏ',
+                                    '#9D174D': 'Hồng đậm', '#0E7490': 'Xanh biển đậm', '#FF2D95': 'Hồng sốc', '#00E5FF': 'Xanh điện', '#C2410C': 'Cam cháy'})
+                    font_opts = lay_ds_font()
+                    font_state = {'ds': font_opts}
+
+                    with ui.expansion('Tùy chỉnh chi tiết (kiểu chạy chữ, font, màu, viền...)', icon='tune').classes('w-full rounded-lg border border-[#334155] text-slate-200').props('dense dark'):
+                        with ui.column().classes('w-full gap-3 p-3'):
+                            with ui.row().classes('w-full gap-3'):
+                                sel_hieu_ung_loi = ui.select(HIEU_UNG_CHU, value='kf', label='Kiểu chạy chữ').classes('grow basis-[240px] min-w-0').props('dark outlined dense')
+                                sel_vao_loi = ui.select(HIEU_UNG_VAO, value='fade', label='Hiệu ứng xuất hiện của câu').classes('grow basis-[220px] min-w-0').props('dark outlined dense')
+                            with ui.row().classes('w-full gap-3'):
+                                sel_kieu_vien_loi = ui.select(KIEU_VIEN, value='vien', label='Kiểu viền / nền chữ').classes('grow basis-[220px] min-w-0').props('dark outlined dense')
+                                sel_vi_tri_loi = ui.select({'duoi': 'Phía dưới', 'giua': 'Giữa màn hình', 'tren': 'Phía trên'},
+                                                           value='duoi', label='Vị trí').classes('grow basis-[150px] min-w-0').props('dark outlined dense')
+                            with ui.row().classes('w-full gap-3'):
+                                sel_co_chu_loi = ui.select({4.0: 'Rất nhỏ', 4.5: 'Nhỏ', 6.0: 'Vừa', 7.0: 'Khá lớn', 8.0: 'Lớn', 10.0: 'Rất lớn'},
+                                                           value=6.0, label='Cỡ chữ').classes('grow basis-[100px] min-w-0').props('dark outlined dense')
+                                sel_mau_loi = ui.select(MAU_PHU, value='#FFD400', label='Màu chữ đã hát').classes('grow basis-[120px] min-w-0').props('dark outlined dense')
+                                sel_mau_chua_loi = ui.select(MAU_PHU, value='#FFFFFF', label='Màu chữ chưa hát').classes('grow basis-[120px] min-w-0').props('dark outlined dense')
+                            with ui.row().classes('w-full gap-3'):
+                                sel_mau_vien_loi = ui.select(MAU_PHU, value='#000000', label='Màu viền / hộp / neon').classes('grow basis-[150px] min-w-0').props('dark outlined dense')
+                                sel_mau_bong_loi = ui.select(MAU_PHU, value='#000000', label='Màu bóng / khối 3D').classes('grow basis-[150px] min-w-0').props('dark outlined dense')
+                            with ui.row().classes('w-full gap-2 items-center flex-nowrap'):
+                                sel_font_loi = ui.select(font_opts, value='Arial', label='Font chữ (gõ để tìm)', with_input=True).classes('grow min-w-0').props('dark outlined dense')
+                                def lam_moi_font():
+                                    ds = lay_ds_font()
+                                    font_state['ds'] = ds
+                                    sel_font_loi.set_options(ds, value=sel_font_loi.value if sel_font_loi.value in ds else 'Arial')
+                                    ui.notify(f'Đã nạp {len(ds)} font.', type='info', position='top')
+                                def mo_thu_muc_font():
+                                    try:
+                                        os.makedirs(FONTS_DIR, exist_ok=True)
+                                        if os.name == 'nt':
+                                            os.startfile(os.path.abspath(FONTS_DIR))
+                                        else:
+                                            ui.notify(f'Thư mục font riêng: {os.path.abspath(FONTS_DIR)}', type='info', position='top', timeout=8000)
+                                    except Exception as e:
+                                        ui.notify(f'Không mở được thư mục font: {e}', type='negative', position='top')
+                                ui.button(icon='refresh', on_click=lam_moi_font).props('outline color="primary"').classes('h-[40px] w-[40px] border-[#334155]').tooltip('Nạp lại danh sách font')
+                                ui.button(icon='folder_open', on_click=mo_thu_muc_font).props('outline color="primary"').classes('h-[40px] w-[40px] border-[#334155]').tooltip('Mở thư mục font riêng')
+                            with ui.row().classes('w-full gap-6'):
+                                sw_dam = ui.switch('Chữ đậm', value=True).props('color="primary"').classes('text-[13px] text-slate-100')
+                                sw_nghieng = ui.switch('Chữ nghiêng', value=False).props('color="primary"').classes('text-[13px] text-slate-100')
+                                sw_hoa = ui.switch('IN HOA toàn bộ', value=False).props('color="primary"').classes('text-[13px] text-slate-100')
+                            ui.label('Muốn thêm font mới: bấm nút thư mục, chép file .ttf / .otf vào rồi bấm nút làm mới. Nên chọn font có hỗ trợ tiếng Việt có dấu.').classes('text-[11px] text-slate-500 leading-snug')
+
+                    with ui.column().classes('w-full gap-1 p-3 list-row'):
+                        with ui.row().classes('w-full items-center justify-between'):
+                            ui.label('Lệch nhịp lời so với giọng hát').classes('text-[12px] font-bold text-slate-100')
+                            lbl_lech = ui.label('+0.25 giây').classes('text-[12px] font-mono text-blue-300')
+                        sl_lech = ui.slider(min=-2.0, max=2.0, step=0.05, value=0.25).props('label color="primary"')
+                        sl_lech.on_value_change(lambda e: setattr(lbl_lech, 'text', f'{e.value:+.2f} giây'))
+                        ui.label('Thấy chữ chạy NHANH hơn giọng hát: kéo sang phải (+). Thấy chữ chạy CHẬM hơn: kéo sang trái (−). '
+                                 'Nên thử với 1 video ngắn vài phút rồi mới render hàng loạt.').classes('text-[11px] text-slate-500 leading-snug')
+
+                    def lay_cfg_loi():
+                        return {'bat': True, 'nguon': sel_nguon_loi.value, 'ngon_ngu': sel_ngon_ngu_loi.value, 'model': sel_model_loi.value,
+                                'hieu_ung': sel_hieu_ung_loi.value, 'vao': sel_vao_loi.value, 'vi_tri': sel_vi_tri_loi.value,
+                                'kieu_vien': sel_kieu_vien_loi.value, 'co_chu': float(sel_co_chu_loi.value), 'mau': sel_mau_loi.value,
+                                'mau_chua': sel_mau_chua_loi.value, 'mau_vien': sel_mau_vien_loi.value, 'mau_bong': sel_mau_bong_loi.value,
+                                'font': sel_font_loi.value or 'Arial', 'dam': bool(sw_dam.value), 'nghieng': bool(sw_nghieng.value),
+                                'in_hoa': bool(sw_hoa.value), 'lech': float(sl_lech.value or 0)}
+
+                    def chon_mau(ten):
+                        p = MAU_CO_SAN.get(ten)
+                        if not p:
+                            return
+                        chon_ten['v'] = ten
+                        for sel, k in ((sel_hieu_ung_loi, 'hieu_ung'), (sel_vao_loi, 'vao'), (sel_vi_tri_loi, 'vi_tri'), (sel_kieu_vien_loi, 'kieu_vien'),
+                                       (sel_co_chu_loi, 'co_chu'), (sel_mau_loi, 'mau'), (sel_mau_chua_loi, 'mau_chua'),
+                                       (sel_mau_vien_loi, 'mau_vien'), (sel_mau_bong_loi, 'mau_bong')):
+                            try: sel.value = p[k]
+                            except Exception: pass
+                        sw_dam.value, sw_hoa.value, sw_nghieng.value = p['dam'], p['in_hoa'], p['nghieng']
+                        sel_font_loi.value = p['font'] if p['font'] in font_state['ds'] else 'Arial'
+                        lbl_chon_mau.text = f'Đang dùng kiểu: {ten}. Bấm XEM TRƯỚC bên dưới để xem trên video của bạn.'
+                        ve_luoi()
+
+                    ve_luoi()
+                    async def nap_thumb():
+                        try:
+                            thumbs_state['d'] = await run.io_bound(tao_tat_ca_thumb, MAU_CO_SAN, list(font_state['ds'].keys()))
+                        except Exception as e:
+                            print(f"⚠️ Không dựng được ảnh minh hoạ kiểu chữ: {e}")
+                            return
+                        ve_luoi()
+                    ui.timer(1.0, nap_thumb, once=True)
+
+                    ui.label('XEM TRƯỚC').classes('text-[11px] font-bold text-slate-300 tracking-widest uppercase mt-2')
+                    inp_pv = ui.textarea('Câu mẫu để xem thử (mỗi dòng 1 câu, tối đa 3 dòng)',
+                                         value='Em ơi đừng đi xa anh nhé\nMình cùng nhau hát khúc ca này').classes('w-full').props('dark outlined dense autogrow')
+                    lbl_pv = ui.label('Nền xem thử là video nền bạn đã chọn (chưa chọn thì dùng nền xanh tối). Sửa gì bên trên cũng bấm lại để xem.').classes('text-[11px] text-slate-500 leading-snug')
+
+                    async def xem_truoc():
+                        cfg = lay_cfg_loi()
+                        vids = app_state['ds_video'] or app_state.get('video_don') or []
+                        vpath = vids[0] if vids else ''
+                        btn_pv.disable()
+                        lbl_pv.text = 'Đang dựng bản xem thử (vài giây)...'
+                        try:
+                            ok, kq = await run.io_bound(tao_preview_loi, cfg, inp_pv.value or '', vpath)
+                        except Exception as e:
+                            ok, kq = False, str(e)[:200]
+                        finally:
+                            btn_pv.enable()
+                        if not ok:
+                            lbl_pv.text = f'❌ {kq}'
+                            ui.notify(kq, type='negative', position='top', timeout=8000)
+                            return
+                        lbl_pv.text = 'Bản xem thử đang tự phát lặp lại. Ưng ý thì bấm THÊM VÀO HÀNG ĐỢI RENDER ở dưới.'
+                        pv_video.set_source(f'/rsp_preview/{os.path.basename(kq)}?v={int(time.time() * 1000)}')
+                        pv_video.set_visibility(True)
+
+                    btn_pv = ui.button('XEM TRƯỚC KIỂU LỜI', icon='visibility', on_click=xem_truoc).props('unelevated no-caps').classes('w-full h-[40px] rounded-lg btn-main')
+                    pv_video = ui.video('', controls=True, autoplay=True, muted=True, loop=True).classes('w-full rounded-lg border border-[#334155]')
+                    pv_video.set_visibility(False)
+
+                    ui.label('Lưu ý: khi bật lời, bước cuối phải dựng lại toàn bộ video (ưu tiên GPU) nên sẽ lâu hơn so với không có lời.').classes('text-[11px] text-amber-400/80 leading-snug')
+
+            with ui.card().classes('w-full p-5 pro-card'):
+                tieu_de_buoc(3, 'Thông số render', 'Chuyển cảnh, tốc độ, chất lượng và độ dài video')
                 
                 with ui.row().classes('w-full gap-3 mb-5'):
                     sel_hieu_ung = ui.select(['Mờ êm ái', 'Tối thui', 'Chớp sáng', 'Cắt cái rụp'], value='Mờ êm ái', label='Chuyển cảnh').classes('grow basis-[130px] min-w-0').props('dark outlined dense')
@@ -1227,7 +2483,7 @@ def main_page():
                         return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
 
                     def _ds_nhac_tat_ca():
-                        return app_state['ds_nhac_hay'] + app_state['ds_nhac_thuong'] + app_state.get('ds_nhac_suno', [])
+                        return app_state['ds_nhac_chuan'] + app_state['ds_nhac_hay'] + app_state['ds_nhac_thuong'] + app_state.get('ds_nhac_suno', [])
 
                     def lay_do_dai():
                         all_songs = _ds_nhac_tat_ca()
@@ -1321,7 +2577,7 @@ def main_page():
                             btn_tinh_nhac.enable()
                         nhac_cache.update(key=key, giay=giay)
                         lbl_nhac_tong.text = _fmt_mmss(giay)
-                        lbl_nhac_chi_tiet.text = (f"{len(ds)} bài  •  Ưu Tiên {len(app_state['ds_nhac_hay'])}  •  Phụ {len(app_state['ds_nhac_thuong'])}"
+                        lbl_nhac_chi_tiet.text = (f"{len(ds)} bài  •  Chuẩn {len(app_state['ds_nhac_chuan'])}  •  Ưu Tiên {len(app_state['ds_nhac_hay'])}  •  Phụ {len(app_state['ds_nhac_thuong'])}"
                                                   f"  •  Suno {len(app_state.get('ds_nhac_suno', []))}")
                         return giay
 
@@ -1380,7 +2636,7 @@ def main_page():
                     ui.timer(1.5, _theo_doi_nhac)
 
                 async def add_to_queue():
-                    if not (app_state['ds_video'] or app_state.get('video_don')) or (not app_state['ds_nhac_hay'] and not app_state['ds_nhac_thuong'] and not app_state.get('ds_nhac_suno', [])):
+                    if not (app_state['ds_video'] or app_state.get('video_don')) or (not app_state['ds_nhac_hay'] and not app_state['ds_nhac_chuan'] and not app_state['ds_nhac_thuong'] and not app_state.get('ds_nhac_suno', [])):
                         ui.notify('Lỗi: Thiếu Video nền hoặc Nhạc!', type='negative')
                         return
                     
@@ -1422,6 +2678,17 @@ def main_page():
                         top = hi if tong_giay_nhac is None else max(lo, min(hi, int(tong_giay_nhac)))
                         return random.randint(lo, top)
 
+                    # --- Cấu hình lời chạy theo nhạc ---
+                    cfg_loi = None
+                    if sw_loi.value:
+                        cfg_loi = lay_cfg_loi()
+                        if cfg_loi['nguon'] == 'file':
+                            tat_ca_bai = app_state['ds_nhac_hay'] + app_state['ds_nhac_chuan'] + app_state['ds_nhac_thuong'] + app_state.get('ds_nhac_suno', [])
+                            if not any(tim_file_loi(b) for b in tat_ca_bai):
+                                ui.notify('Bạn chọn "Chỉ dùng file lời có sẵn" nhưng chưa thấy file .lrc/.srt nào cạnh bài nhạc (phải trùng tên với bài nhạc). '
+                                          'Hãy đặt file lời vào hoặc đổi sang "Tự nhận diện lời bằng AI".', type='warning', position='top', timeout=9000)
+                                return
+
                     # --- Đặt tên theo thứ tự: video1, video2, video3... (tăng số cuối của tên bạn đặt) ---
                     ten_goc = (input_ten.value or "video1").strip() or "video1"
                     prefix_name = ten_goc.rstrip('0123456789')
@@ -1442,6 +2709,7 @@ def main_page():
                             "che_do_video": che_do_video_dung,
 
                             "ds_nhac_hay": app_state['ds_nhac_hay'].copy(),
+                            "ds_nhac_chuan": app_state['ds_nhac_chuan'].copy(),
                             "ds_nhac_thuong": app_state['ds_nhac_thuong'].copy(),
                             "ds_nhac_suno": app_state.get('ds_nhac_suno', []).copy(),
                             "file_intro": app_state.get('file_intro', ""), "file_outro": app_state.get('file_outro', ""),
@@ -1451,6 +2719,7 @@ def main_page():
                             "v_speed": sel_toc_do.value,
                             "che_do_nhac": che_do_nhac_dung,
                             "chat_luong": sel_chat_luong.value,
+                            "cfg_loi": dict(cfg_loi) if cfg_loi else None,
                             "trang_thai": "Chờ xử lý", "color": "slate-400", "progress": 0
                         }
                         app_state['hang_doi'].append(du_an)
@@ -1512,7 +2781,7 @@ def main_page():
                                         ui.label(f"{i+1:02d}").classes('font-bold text-slate-400 text-lg font-mono')
                                         with ui.column().classes('gap-0'):
                                             ui.label(d['ten_file']).classes('font-semibold text-[14px] text-slate-100 truncate')
-                                            ui.label(f"Thời lượng: {d['target_seconds']//60} phút {d['target_seconds']%60:02d}s • Cân bằng phần cứng").classes('text-[11px] text-slate-400')
+                                            ui.label(f"Thời lượng: {d['target_seconds']//60} phút {d['target_seconds']%60:02d}s • Cân bằng phần cứng{' • Có lời karaoke' if d.get('cfg_loi') else ''}").classes('text-[11px] text-slate-400')
                                     
                                     with ui.row().classes('items-center gap-3'):
                                         lbl = ui.label(d['trang_thai']).classes(f'text-[11px] font-bold text-{d["color"]} bg-{d["color"]}/10 px-2 py-1 rounded uppercase')
@@ -1575,7 +2844,8 @@ def main_page():
                                     du_an["file_intro"], du_an["file_outro"], 
                                     du_an["target_seconds"], du_an["output_dir"], du_an["hieu_ung"], du_an["tg_hieu_ung"], 
                                     du_an.get("v_speed", 1.0), du_an.get("che_do_nhac", "Lặp vô tận"), du_an.get("chat_luong", "5000k"), update_status, i,
-                                    file_khung=du_an.get("file_khung", ""), che_do_video=du_an.get("che_do_video", "gop")
+                                    file_khung=du_an.get("file_khung", ""), che_do_video=du_an.get("che_do_video", "gop"),
+                                    cfg_loi=du_an.get("cfg_loi"), ds_nhac_chuan=du_an.get("ds_nhac_chuan", [])
                                 )
                                 futures.append(future)
                             
@@ -1608,5 +2878,6 @@ def resource_path(name):
     base = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
     return os.path.join(base, name)
 
+app.add_static_files('/rsp_preview', os.path.abspath(PREVIEW_DIR))
 _ico = resource_path('icon.ico')
 ui.run(title="Render Studio Pro", port=8080, reload=False, dark=True, native=True, window_size=(1300, 850), favicon=_ico if os.path.exists(_ico) else None)
