@@ -675,8 +675,10 @@ def _tag_lrc(t):
     m = int(t // 60)
     return f"{m:02d}:{t - m * 60:05.2f}"
 
-def viet_lrc(lines):
+def viet_lrc(lines, meta=""):
     out = ["[by:Render Studio Pro - tu nhan dien, ban co the sua chu sai roi luu lai; xoa file nay de nhan dien lai]"]
+    if meta:
+        out.append(f"[re:rsp-auto v2 {meta}]")   # ghi nho ngon ngu da nhan dien: doi ngon ngu thi app tu nhan dien lai
     for words in lines:
         seg = [f"[{_tag_lrc(words[0][0])}]"]
         for ws, we, tx in words:
@@ -705,9 +707,9 @@ def doc_file_loi(path):
     text = _doc_text_file(path)
     return parse_srt(text) if path.lower().endswith('.srt') else parse_lrc(text)
 
-def luu_file_loi(song_path, lines):
+def luu_file_loi(song_path, lines, meta=""):
     """Lưu lời nhận diện được cạnh file nhạc (để bạn sửa chữ sai, lần sau dùng lại luôn). Không ghi được thì lưu vào Render_Workspace."""
-    content = viet_lrc(lines)
+    content = viet_lrc(lines, meta)
     p = os.path.splitext(song_path)[0] + ".lrc"
     try:
         with open(p, 'w', encoding='utf-8') as f:
@@ -777,6 +779,26 @@ def _giai_ma_16k(path):
         raise RuntimeError("ffmpeg không giải mã được bài nhạc để nhận diện lời")
     return np.frombuffer(r.stdout, dtype=np.float32).copy()
 
+_AO_GIAC = ('subscribe', 'đăng ký kênh', 'đăng kí kênh', 'ghiền mì gõ', 'cảm ơn các bạn đã', 'hẹn gặp lại các bạn', 'like và share',
+            'thanks for watching', 'thank you for watching', 'amara.org', 'subtitles by', 'phụ đề', 'bỏ lỡ những video')
+
+def _la_chu_ao_giac(text, nsp, alp):
+    """Whisper hay 'bịa' chữ khi gặp nhạc không lời: câu lặp một cụm ngắn nhiều lần, hoặc câu quảng cáo quen thuộc."""
+    t = re.sub(r'[^\w\s]', ' ', text.lower()).split()
+    low = ' '.join(t)
+    if any(k in low for k in _AO_GIAC):
+        return True
+    for n in (1, 2, 3, 4):
+        if len(t) >= 3 * n:
+            gram = t[:n]
+            lap = 0
+            for i in range(0, len(t) - n + 1, n):
+                if t[i:i + n] == gram: lap += 1
+                else: break
+            if lap >= 3 and (lap * n >= len(t) - n) and (nsp > 0.3 or alp < -0.7):
+                return True
+    return False
+
 def _nhan_dien_whisper(song_path, ngon_ngu, model_size, nhan, on_pct=None):
     if not _dam_bao_faster_whisper():
         raise RuntimeError("Chưa có thư viện nhận diện lời (faster-whisper). Hãy chạy: pip install faster-whisper (hoặc đặt file .lrc/.srt cạnh bài nhạc).")
@@ -787,8 +809,17 @@ def _nhan_dien_whisper(song_path, ngon_ngu, model_size, nhan, on_pct=None):
         model = WhisperModel(model_size, device="cpu", compute_type="int8", cpu_threads=min(8, os.cpu_count() or 4))
         _WHISPER_MODELS[model_size] = model
     audio = _giai_ma_16k(song_path)
-    segs, info = model.transcribe(audio, language=None if ngon_ngu == 'auto' else ngon_ngu,
-                                  word_timestamps=True, vad_filter=False, condition_on_previous_text=False, beam_size=5)
+    # no_speech_threshold/log_prob_threshold = None: không để Whisper tự bỏ cả đoạn hát vì nhạc nền lớn (nguyên nhân mất lời từng đoạn)
+    # VAD (ngưỡng thấp) chỉ để loại đoạn nhạc không lời, tránh Whisper "ảo giác" ra chữ
+    kw = dict(language=None if ngon_ngu == 'auto' else ngon_ngu,
+              word_timestamps=True, condition_on_previous_text=False, beam_size=5,
+              vad_filter=True, vad_parameters=dict(threshold=0.45, min_silence_duration_ms=500, speech_pad_ms=300),
+              no_speech_threshold=0.8, log_prob_threshold=-1.2, compression_ratio_threshold=2.4)
+    try:
+        segs, info = model.transcribe(audio, hallucination_silence_threshold=1.5, **kw)   # bỏ chữ "bịa" ở đoạn im lặng/nhạc không lời
+    except TypeError:
+        segs, info = model.transcribe(audio, **kw)      # bản faster-whisper cũ chưa có tham số này
+    print(f"🌐 [{nhan}] Ngôn ngữ dùng để nhận diện: {getattr(info, 'language', '?')} (độ tin cậy {float(getattr(info, 'language_probability', 0) or 0):.0%}, bạn chọn: {ngon_ngu})")
     total = float(getattr(info, 'duration', 0) or 0)
     max_words = 14 if (ngon_ngu in ('zh', 'ja') or getattr(info, 'language', '') in ('zh', 'ja')) else 8
     lines = []
@@ -796,9 +827,12 @@ def _nhan_dien_whisper(song_path, ngon_ngu, model_size, nhan, on_pct=None):
         if on_pct and total > 0:
             on_pct(min(99.0, seg.end / total * 100.0))
         # bỏ đoạn nhạc không lời bị Whisper "ảo giác" ra chữ
-        if (getattr(seg, 'no_speech_prob', 0) or 0) > 0.92 and (getattr(seg, 'avg_logprob', 0) or 0) < -1.3:
+        nsp, alp = (getattr(seg, 'no_speech_prob', 0) or 0), (getattr(seg, 'avg_logprob', 0) or 0)
+        if nsp > 0.85 and alp < -1.2:
             continue
-        if (getattr(seg, 'compression_ratio', 0) or 0) > 3.0:
+        if (getattr(seg, 'compression_ratio', 0) or 0) > 2.8:
+            continue
+        if _la_chu_ao_giac(seg.text or '', nsp, alp):
             continue
         words = []
         for w in (getattr(seg, 'words', None) or []):
@@ -811,9 +845,34 @@ def _nhan_dien_whisper(song_path, ngon_ngu, model_size, nhan, on_pct=None):
             lines.extend(_chia_dong_hat(_lam_muot_thoi_gian(words), max_words=max_words))
     return lines
 
+def _loi_can_lam_lai(path, cfg, ngon_ngu):
+    """File .lrc do CHÍNH APP tạo ra (có dòng đánh dấu) nhưng đã cũ (bản trước hay bị chữ bịa) hoặc khác ngôn ngữ đang chọn -> nhận diện lại.
+    File .srt, hoặc .lrc bạn tự đặt vào (không có dòng đánh dấu của app) thì KHÔNG bao giờ bị đụng tới. Bản cũ luôn được lưu thành .bak."""
+    if cfg.get('nguon') != 'auto' or not path.lower().endswith('.lrc'):
+        return False
+    try:
+        head = _doc_text_file(path)[:600]
+    except Exception:
+        return False
+    if 'Render Studio Pro - tu nhan dien' not in head:
+        return False
+    m = re.search(r'\[re:rsp-auto (v\d+ )?lang=(\w+)', head)
+    if not m or not m.group(1):
+        return True          # file do bản app cũ tạo (có thể chứa chữ bịa) -> làm lại 1 lần
+    return ngon_ngu != 'auto' and m.group(2) != ngon_ngu
+
 def lay_loi_cho_bai(song_path, cfg, nhan, on_pct=None):
     """Ưu tiên file .lrc/.srt cạnh bài nhạc; không có thì (nếu bật) nhận diện bằng Whisper rồi lưu lại."""
+    ngon_ngu = cfg.get('ngon_ngu', 'auto')
     p = tim_file_loi(song_path)
+    if p and _loi_can_lam_lai(p, cfg, ngon_ngu):
+        try:
+            shutil.copy2(p, p + ".bak")
+            os.remove(p)
+            print(f"♻️ [{nhan}] File lời cũ nhận diện ngôn ngữ khác -> làm lại (bản cũ lưu thành {os.path.basename(p)}.bak)")
+        except Exception:
+            pass
+        p = tim_file_loi(song_path)
     if p:
         print(f"🎤 [{nhan}] Dùng file lời: {os.path.basename(p)}")
         return doc_file_loi(p)
@@ -824,9 +883,11 @@ def lay_loi_cho_bai(song_path, cfg, nhan, on_pct=None):
         if p:
             return doc_file_loi(p)
         print(f"🎤 [{nhan}] Đang nhận diện lời: {os.path.basename(song_path)} (có thể mất vài phút)...")
-        lines = _nhan_dien_whisper(song_path, cfg.get('ngon_ngu', 'vi'), cfg.get('model', 'small'), nhan, on_pct)
-        if lines:
-            saved = luu_file_loi(song_path, lines)
+        lines = _nhan_dien_whisper(song_path, ngon_ngu, cfg.get('model', 'small'), nhan, on_pct)
+        if not lines:
+            print(f"ℹ️ [{nhan}] Không nghe thấy giọng hát trong '{os.path.basename(song_path)}' (nhạc không lời?) -> không có lời. Xoá file .lrc cạnh bài để nhận diện lại.")
+        if True:
+            saved = luu_file_loi(song_path, lines or [], f"lang={ngon_ngu} model={cfg.get('model', 'small')}")
             print(f"💾 [{nhan}] Đã lưu lời -> {saved} (mở sửa chữ sai rồi lưu, lần sau app dùng luôn bản đã sửa)")
         return lines
 
@@ -1944,7 +2005,7 @@ import time, json, hashlib, asyncio, webbrowser, copy
 import urllib.request
 from urllib.parse import urljoin
 
-APP_VERSION = "8.3.0"
+APP_VERSION = "8.4.0"
 # Link tới file version.json trên mạng (xem hướng dẫn: GitHub raw / hosting bất kỳ, phải là HTTPS)
 UPDATE_URL = "https://raw.githubusercontent.com/duongcamphong/renstudio/main/version.json"
 LAUNCHER_VERSION = int(os.environ.get('RSP_LAUNCHER_VERSION', '999'))   # 999 = chạy từ mã nguồn
@@ -2645,7 +2706,7 @@ def main_page():
                         row_ai.bind_visibility_from(sel_nguon_loi, 'value', backward=lambda v: v == 'auto')
                         with row_ai:
                             sel_ngon_ngu_loi = ui.select({'vi': 'Tiếng Việt', 'en': 'English', 'ko': '한국어', 'ja': '日本語', 'zh': '中文', 'auto': 'Tự nhận diện'},
-                                                         value='vi', label='Ngôn ngữ bài hát').classes('grow basis-[150px] min-w-0').props('dark outlined dense')
+                                                         value='auto', label='Ngôn ngữ bài hát (chọn đúng để khỏi ra chữ lạ)').classes('grow basis-[150px] min-w-0').props('dark outlined dense')
                             sel_model_loi = ui.select({'base': 'Nhanh (base)', 'small': 'Cân bằng (small)', 'medium': 'Chính xác (medium, chậm)'},
                                                       value='small', label='Độ chính xác AI').classes('grow basis-[150px] min-w-0').props('dark outlined dense')
                             ui.label('Lần đầu app tự cài thư viện (~200MB) và tải model AI nên cần Internet. Lời nhận diện xong được lưu thành file .lrc cạnh bài nhạc: '
