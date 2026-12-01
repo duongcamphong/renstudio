@@ -23,6 +23,30 @@ if getattr(sys, 'frozen', False):
     try: os.chdir(os.path.dirname(sys.executable))
     except Exception: pass
 
+# Nạp sẵn các thư mục DLL CUDA/cuDNN do pip cài (nvidia-cublas-cu12, nvidia-cudnn-cu12...) để Whisper chạy được bằng GPU.
+# pip chỉ chép DLL vào site-packages\nvidia\<gói>\bin, Windows không tự tìm ở đó nên phải khai báo thủ công.
+def _nap_dll_cuda():
+    if os.name != 'nt':
+        return
+    try:
+        import site
+        goc = list(site.getsitepackages()) + [site.getusersitepackages()] + [q for q in sys.path if q.endswith('site-packages')]
+        if getattr(sys, 'frozen', False):    # bản .exe: DLL nằm trong thư mục đóng gói của PyInstaller
+            goc += [getattr(sys, '_MEIPASS', ''), os.path.dirname(sys.executable), os.path.join(os.path.dirname(sys.executable), '_internal')]
+        for g in dict.fromkeys(goc):
+            nv = os.path.join(g, 'nvidia')
+            if not os.path.isdir(nv):
+                continue
+            for sub in os.listdir(nv):
+                b = os.path.join(nv, sub, 'bin')
+                if os.path.isdir(b):
+                    try: os.add_dll_directory(b)
+                    except Exception: pass
+                    os.environ['PATH'] = b + os.pathsep + os.environ.get('PATH', '')
+    except Exception:
+        pass
+_nap_dll_cuda()
+
 # =========================================================================
 # 1. KÍCH HOẠT GHOST MODE (TÀNG HÌNH TASKBAR VÀ MÀN HÌNH ĐEN)
 # =========================================================================
@@ -2668,7 +2692,7 @@ import time, json, hashlib, asyncio, webbrowser, copy
 import urllib.request
 from urllib.parse import urljoin
 
-APP_VERSION = "8.5.4"
+APP_VERSION = "8.5.5"
 # Link tới file version.json trên mạng (xem hướng dẫn: GitHub raw / hosting bất kỳ, phải là HTTPS)
 UPDATE_URL = "https://raw.githubusercontent.com/duongcamphong/renstudio/main/version.json"
 LAUNCHER_VERSION = int(os.environ.get('RSP_LAUNCHER_VERSION', '999'))   # 999 = chạy từ mã nguồn
