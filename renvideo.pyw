@@ -890,6 +890,35 @@ def _siet_moc_theo_giong(lines, audio, nhan=""):
     print(f"🎯 [{nhan}] Đã siết mốc thời gian theo giọng hát thật cho {da_sua}/{len(lines)} câu (chữ không còn hiện sớm lúc nhạc dạo).")
     return out
 
+def _thu_muc_model():
+    """Thư mục chứa model Whisper cạnh app (Render_Workspace/Models) - đường dẫn cố định, ghi được, không phụ thuộc user Windows của từng máy."""
+    d = os.path.abspath(os.path.join(WORKSPACE_DIR, "Models"))
+    try: os.makedirs(d, exist_ok=True)
+    except Exception: pass
+    return d
+
+def _nguon_model(model_size):
+    """Tìm model đã có sẵn trên máy (ưu tiên thư mục Models cạnh app, rồi cache HuggingFace mặc định) để chạy OFFLINE.
+    Không có -> trả về tên model để faster-whisper tự tải vào thư mục Models (cần Internet, lần đầu)."""
+    roots = [_thu_muc_model()]
+    try:
+        from huggingface_hub.constants import HF_HUB_CACHE
+        roots.append(HF_HUB_CACHE)
+    except Exception:
+        pass
+    for goc in roots:
+        ung_vien = [os.path.join(goc, model_size), os.path.join(goc, f"faster-whisper-{model_size}")]
+        snap = os.path.join(goc, f"models--Systran--faster-whisper-{model_size}", "snapshots")
+        try:
+            if os.path.isdir(snap):
+                ung_vien += [os.path.join(snap, s) for s in sorted(os.listdir(snap))]
+        except Exception:
+            pass
+        for c in ung_vien:
+            if os.path.isfile(os.path.join(c, "model.bin")):
+                return c
+    return model_size
+
 def _nhan_dien_whisper(song_path, ngon_ngu, model_size, nhan, on_pct=None, task='transcribe', ep_gpu=False, tt=None):
     """task='transcribe' = nhận diện nguyên bản; task='translate' = DỊCH lời sang tiếng Anh (khả năng dịch gốc của Whisper, mọi ngôn ngữ nguồn đều ra tiếng Anh).
     ep_gpu=True = ÉP chạy GPU: không dùng được GPU thì BÁO LỖI và dừng bài đó, tuyệt đối không âm thầm rơi về CPU (large-v3 trên CPU chậm gấp nhiều lần)."""
@@ -904,11 +933,11 @@ def _nhan_dien_whisper(song_path, ngon_ngu, model_size, nhan, on_pct=None, task=
         print(f"🧠 [{nhan}] Đang nạp model Whisper '{model_size}' (lần đầu sẽ tải về vài trăm MB, cần Internet)...")
         def _tao_model(dev, ct, **kw2):
             try:
-                return WhisperModel(model_size, device=dev, compute_type=ct, **kw2)
+                return WhisperModel(_nguon_model(model_size), device=dev, compute_type=ct, download_root=_thu_muc_model(), **kw2)
             except ValueError as _ve:
                 if model_size == 'large-v3-turbo' and 'model size' in str(_ve).lower():
                     print(f"ℹ️ [{nhan}] Bản faster-whisper cũ chưa có large-v3-turbo -> dùng large-v3 (hãy chạy: pip install -U faster-whisper)")
-                    return WhisperModel('large-v3', device=dev, compute_type=ct, **kw2)
+                    return WhisperModel(_nguon_model('large-v3'), device=dev, compute_type=ct, download_root=_thu_muc_model(), **kw2)
                 raise
         model = None
         loi_gpu = None
@@ -928,7 +957,11 @@ def _nhan_dien_whisper(song_path, ngon_ngu, model_size, nhan, on_pct=None, task=
                                "Kiểm tra: máy có card NVIDIA + driver mới, và cài bản faster-whisper/ctranslate2 hỗ trợ CUDA (pip install -U faster-whisper). "
                                "App KHÔNG tự chạy CPU ở chế độ này. Muốn chạy CPU thì tắt 'Ép chạy bằng GPU'.")
         if model is None:
-            model = _tao_model("cpu", "int8", cpu_threads=min(8, os.cpu_count() or 4))
+            try:
+                model = _tao_model("cpu", "int8", cpu_threads=min(8, os.cpu_count() or 4))
+            except Exception as _em:
+                raise RuntimeError(f"Không nạp được model Whisper '{model_size}' (máy chưa có model và không tải được từ Internet). "
+                                   f"Hãy chép thư mục model vào: {_thu_muc_model()}  hoặc kiểm tra mạng. Chi tiết: {str(_em)[:100]}")
         _WHISPER_MODELS[key] = model
     audio = _giai_ma_16k(song_path)
     # no_speech_threshold/log_prob_threshold = None: không để Whisper tự bỏ cả đoạn hát vì nhạc nền lớn (nguyên nhân mất lời từng đoạn)
@@ -2692,7 +2725,7 @@ import time, json, hashlib, asyncio, webbrowser, copy
 import urllib.request
 from urllib.parse import urljoin
 
-APP_VERSION = "8.5.5"
+APP_VERSION = "8.5.6"
 # Link tới file version.json trên mạng (xem hướng dẫn: GitHub raw / hosting bất kỳ, phải là HTTPS)
 UPDATE_URL = "https://raw.githubusercontent.com/duongcamphong/renstudio/main/version.json"
 LAUNCHER_VERSION = int(os.environ.get('RSP_LAUNCHER_VERSION', '999'))   # 999 = chạy từ mã nguồn
