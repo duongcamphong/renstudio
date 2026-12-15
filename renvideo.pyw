@@ -2015,7 +2015,7 @@ def tao_loi_cho_du_an(ds_bai, cfg, w, h, ass_path, nhan, on_status=None):
     print(f"🎤 [{nhan}] Đã tạo {n} dòng lời cho {so_bai_co_loi}/{len(ds_bai)} bài.")
     return n
 
-def ghep_loi_vao_video(f_loop, f_nhac, f_ass, thu_muc_tam, output_path, chat_luong, flags, tong_dur, on_pct, nhan, font='', song=None, nhip=None, so_khung=0, kich_thuoc=(0, 0), fps_song=30, van_ban=None):
+def ghep_loi_vao_video(f_loop, f_nhac, f_ass, thu_muc_tam, output_path, chat_luong, flags, tong_dur, on_pct, nhan, font='', song=None, nhip=None, so_khung=0, kich_thuoc=(0, 0), fps_song=30, van_ban=None, khung=None, chan_loi=None):
     """Dựng lại video cuối: lớp sáng theo nhịp -> sóng nhạc -> lời bài hát (ưu tiên GPU NVENC, lỗi thì CPU). on_pct(nhãn, %). Trả về True nếu xong.
     f_ass = '' -> không có lời. song = NguonSong (hoặc None). nhip = danh sách từ lop_nhip()."""
     cwd = os.path.abspath(thu_muc_tam)
@@ -2024,6 +2024,13 @@ def ghep_loi_vao_video(f_loop, f_nhac, f_ass, thu_muc_tam, output_path, chat_luo
     out_abs = os.path.abspath(output_path)
     base = [FFMPEG_EXE, "-y"] + ([] if song else ["-nostdin"]) + ["-f", "concat", "-safe", "0", "-i", os.path.abspath(f_loop), "-i", os.path.abspath(f_nhac)]
     dong, lb, idx = [], "0:v", 2
+    if khung:      # nhiều khung theo thời gian, rồi tới logo (giữ đúng thứ tự: logo luôn trên khung)
+        dong, inp, so_vao, lb = loc_khung_lich(khung['tt'], lb, idx)
+        base += inp; idx += so_vao
+        if khung['logo']:
+            base += ["-i", os.path.abspath(khung['logo'])]
+            lg, lb = loc_logo_em(idx, kich_thuoc[0], lb, khung['logo_pos'], khung['logo_size'], khung['bo_cuc'], khung['t0'], khung['t1'], khung['fps'], khung['co_dau'], khung['co_cuoi'])
+            dong.append(lg); idx += 1
     if nhip:
         d2, inp, lb = loc_nhip(nhip, lb, idx, kich_thuoc[0], kich_thuoc[1], fps_song)
         dong += d2; base += inp; idx += len(nhip)
@@ -2034,6 +2041,10 @@ def ghep_loi_vao_video(f_loop, f_nhac, f_ass, thu_muc_tam, output_path, chat_luo
         thu_muc_font = fd if dung_font else ''
         # ffmpeg chạy trong thư mục tạm -> tên file .ass tương đối, không dính dấu ':' của ổ đĩa
         cuoi = (_vf_ass(os.path.basename(f_ass), thu_muc_font) + ",") if f_ass else ""
+        bat = []
+        if chan_loi and chan_loi[0] is not None: bat.append(f"lt(t,{chan_loi[0]:.3f})")
+        if chan_loi and chan_loi[1] is not None: bat.append(f"gte(t,{chan_loi[1]:.3f})")
+        if f_ass and bat: cuoi = f"split[lx][ly];[lx]{cuoi[:-1]}[lz];[lz][ly]overlay=0:0:enable='{'+'.join(bat)}',"
         if van_ban: cuoi = _loc_van_ban(van_ban, dung_font) + "," + cuoi      # văn bản nằm dưới lời bài hát
         return ";".join(dong + [f"[{lb}]{cuoi}format=yuv420p[outv]"])
     tail = ["-map", "[outv]", "-map", "1:a", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-shortest", out_abs]
@@ -2042,7 +2053,7 @@ def ghep_loi_vao_video(f_loop, f_nhac, f_ass, thu_muc_tam, output_path, chat_luo
            ("CPU (libx264)", True, x264)]
     if co_fd:
         thu.append(("CPU (không chỉ định thư mục font)", False, x264))
-    viec = " + ".join([t for t, c in (("hiệu ứng nhịp", nhip), ("sóng nhạc", song), ("văn bản", van_ban), ("lời", f_ass)) if c])
+    viec = " + ".join([t for t, c in (("khung", khung), ("hiệu ứng nhịp", nhip), ("sóng nhạc", song), ("văn bản", van_ban), ("lời", f_ass)) if c])
     for ten, f_dir, venc in thu:
         try:
             if os.path.exists(out_abs): os.remove(out_abs)
@@ -2159,15 +2170,16 @@ def _vb_cac_lop(m, mau, size, lap):
     if m.get('bong'): L[0 if not m.get('khoi') else -1]['s'] = (m['bong'][0] * size, m['bong'][1], m['bong'][2])
     return L
 
-def _vb_thoi_diem(v, tong, ds_bai):
+def _vb_thoi_diem(v, tong, ds_bai, khoang=None):
     """[(bắt đầu, kết thúc, chữ)] các lần xuất hiện. Chữ có {tenbai} thì tính riêng cho từng bài hát."""
     chu = unicodedata_nfc(v['chu']).strip()
     co_ten = '{tenbai}' in chu
     doan = [(a, min(tong, a + d), chu.replace('{tenbai}', t)) for a, d, t in (ds_bai or [(0.0, tong, 'Tên bài hát')])] if co_ten else [(0.0, tong, chu)]
     hien, moi = max(1.0, float(v.get('hien') or 6)), max(2.0, float(v.get('moi') or 60))
     out = []
+    k0, k1 = khoang or (0.0, tong)      # chỉ hiện trong khoảng này (sau Intro, trước Outro)
     for a, b, c in doan:
-        a = max(0.0, a)
+        a, b = max(0.0, k0, a), min(b, k1)
         if b - a < .4: continue
         khi = v.get('khi', 'suot')
         if khi == 'dau': out.append((a, min(b, a + hien), c))
@@ -2182,7 +2194,7 @@ def unicodedata_nfc(t):
     import unicodedata
     return unicodedata.normalize('NFC', t or '')
 
-def ass_van_ban(v, w, h, tong, path, ds_bai=None, ds_nhip=None):
+def ass_van_ban(v, w, h, tong, path, ds_bai=None, ds_nhip=None, khoang=None):
     """Ghi 1 lớp văn bản ra file ASS. ds_nhip = mốc giây các nhịp mạnh (cho kiểu 'Đập theo nhịp nhạc'). Trả về số sự kiện."""
     m = MAU_VAN_BAN.get(v.get('mau_chu')) or MAU_VAN_BAN['trangvien']
     vao, lap, ra = (v.get(k) if v.get(k) in d else 'khong' for k, d in (('vao', VB_VAO), ('lap', VB_LAP), ('ra', VB_RA)))
@@ -2192,7 +2204,7 @@ def ass_van_ban(v, w, h, tong, path, ds_bai=None, ds_nhip=None):
     cx0, cy0 = w * max(0.0, min(100.0, float(v.get('x', 50)))) / 100.0, h * max(0.0, min(100.0, float(v.get('y', 15)))) / 100.0
     C = lambda c: _ass_c(c)
     ev, C_RB = [], ['#FF3B3B', '#FFB000', '#FFF000', '#4ADE80', '#22D3EE', '#818CF8', '#E879F9']
-    for a, b, chu in _vb_thoi_diem(v, tong, ds_bai):
+    for a, b, chu in _vb_thoi_diem(v, tong, ds_bai, khoang):
         rows = [x.strip().replace('{', '(').replace('}', ')').replace('\\', '/') for x in chu.split('\n')]
         rows = [x.upper() if m.get('hoa') else x for x in rows if x]
         if not rows: continue
@@ -2393,17 +2405,198 @@ def nhip_thanh_moc(an):
         if not out or t - out[-1] >= .3: out.append(float(t))
     return out
 
-def tao_van_ban(ds, w, h, tong, thu_muc, ds_bai=None, an=None, ten='vb'):
+def tao_van_ban(ds, w, h, tong, thu_muc, ds_bai=None, an=None, ten='vb', khoang=None):
     """Ghi các lớp văn bản. Trả về [(tên file .ass, font)] để nối vào bộ lọc."""
     out = []
     for i, v in enumerate(vb_co_chu(ds)):
         f = f"{ten}_{i}.ass"
-        if ass_van_ban(v, w, h, tong, os.path.join(thu_muc, f), ds_bai, nhip_thanh_moc(an) if an else None):
+        if ass_van_ban(v, w, h, tong, os.path.join(thu_muc, f), ds_bai, nhip_thanh_moc(an) if an else None, khoang):
             out.append((f, v.get('font') or MAU_VAN_BAN.get(v.get('mau_chu'), MAU_VAN_BAN['trangvien'])['font']))
     return out
 
 def _loc_van_ban(ds_ass, dung_font=True):
     return ",".join(_vf_ass(f, chon_fontsdir(font) if dung_font else '') for f, font in (ds_ass or []))
+
+# =========================================================================
+# NHIỀU KHUNG PNG TRONG 1 VIDEO (mỗi khung hiện ở 1 khoảng thời gian)
+# lich = {'kieu': 'deu', 'giay': 0, 'ds': [...]}             chia đều cả video (giay = 0) hoặc đổi sau mỗi N giây; mỗi khung dùng 1 lần
+#        {'kieu': 'bai', 'ds': [...]}                        mỗi bài hát 1 khung
+#        {'kieu': 'moc', 'moc': [{'f', 'a', 'b'}, ...]}      tự đặt từ giây a đến giây b (b = None: tới mốc kế tiếp / hết video)
+# Thời gian tính theo video hoàn chỉnh. Intro / Outro không bị đè khung.
+# =========================================================================
+KHUNG_KIEU = {'mot': 'Mỗi video 1 khung (xoay vòng)', 'deu': 'Nhiều khung: chia đều cả video', 'bai': 'Nhiều khung: đổi theo bài hát', 'moc': 'Nhiều khung: tự đặt thời điểm'}
+
+def giay_tu_chu(s):
+    """'1:30' -> 90, '1:02:03' -> 3723, '45' -> 45, rỗng -> None. Sai thì báo ValueError."""
+    s = str(s if s is not None else '').strip().replace(',', '.')
+    if not s: return None
+    p = s.split(':')
+    if len(p) > 3: raise ValueError(s)
+    v = [float(x) for x in p]
+    if any(x < 0 or x != x or x == float('inf') for x in v) or any(x >= 60 for x in v[1:]): raise ValueError(s)
+    t = 0.0
+    for x in v: t = t * 60 + x
+    return t
+
+def chu_tu_giay(t):
+    if t is None: return ''
+    t = round(float(t), 1); h, r = divmod(int(t), 3600); m, s = divmod(r, 60)
+    le = f".{int(round((t - int(t)) * 10))}" if t != int(t) else ''
+    return (f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}") + le
+
+def khung_trong_lich(lich):
+    """Danh sách khung (không trùng, còn tồn tại) của 1 lịch, đúng thứ tự hiện."""
+    if not lich: return []
+    ds = [m['f'] for m in sorted(lich.get('moc') or [], key=lambda m: m['a'])] if lich.get('kieu') == 'moc' else list(lich.get('ds') or [])
+    return [f for f in dict.fromkeys(ds) if f and os.path.exists(f)]
+
+def mo_ta_lich_khung(lich):
+    if not lich: return ''
+    if lich.get('kieu') == 'deu': return f"{len(lich.get('ds') or [])} khung, " + (f"đổi sau mỗi {chu_tu_giay(lich['giay'])}" if lich.get('giay') else 'chia đều cả video')
+    if lich.get('kieu') == 'bai': return f"{len(lich.get('ds') or [])} khung, đổi theo bài hát"
+    moc = sorted(lich.get('moc') or [], key=lambda m: m['a'])
+    return f"{len(moc)} mốc (" + ', '.join(chu_tu_giay(m['a']) for m in moc[:5]) + ('...' if len(moc) > 5 else '') + ')'
+
+# ---------- Khung đổi có hiệu ứng, mỗi khung chỉ dùng 1 lần trong video ----------
+# tên hiển thị -> kiểu xfade (chỉ các kiểu giữ đúng phần trong suốt của khung PNG)
+DOI_KHUNG = {
+    'Mờ dần êm': 'fade', 'Ngẫu nhiên': '*', 'Đổi ngay': None, 'Tan hạt': 'dissolve',
+    'Trượt sang trái': 'smoothleft', 'Trượt sang phải': 'smoothright', 'Trượt lên': 'smoothup', 'Trượt xuống': 'smoothdown',
+    'Đẩy sang trái': 'slideleft', 'Đẩy sang phải': 'slideright', 'Đẩy lên': 'slideup', 'Đẩy xuống': 'slidedown',
+    'Mở vòng tròn': 'circleopen', 'Khép vòng tròn': 'circleclose', 'Kim đồng hồ': 'radial', 'Mở cửa dọc': 'vertopen', 'Mở cửa ngang': 'horzopen', 'Khép cửa dọc': 'vertclose', 'Khép cửa ngang': 'horzclose',
+    'Quét chéo': 'diagtl', 'Quét chéo ngược': 'diagbr', 'Rèm lá ngang': 'hlslice', 'Rèm lá dọc': 'vuslice', 'Gió thổi': 'hlwind',
+}
+
+def trang_thai_khung(lich, t0, t1, ds_bai=None):
+    """Chia [t0, t1) thành các đoạn liền nhau [(a, b, (các khung đang hiện, dưới -> trên))]; () = không có khung."""
+    if t1 - t0 < .05: return []
+    kieu = lich.get('kieu')
+    if kieu == 'moc':
+        moc = sorted([m for m in lich.get('moc') or [] if m.get('f') and os.path.exists(m['f'])], key=lambda m: m['a'])
+        iv = []
+        for m in moc:
+            b = m.get('b')
+            if b is None: b = min([x['a'] for x in moc if x['a'] > m['a']] or [t1])
+            a, b = max(t0, float(m['a'])), min(t1, float(b))
+            if b - a >= .03: iv.append((m['f'], a, b))
+        diem = sorted({t0, t1} | {x for _, a, b in iv for x in (a, b)})
+        out = [(a, b, tuple(f for f, x, y in iv if x <= a + 1e-6 and y >= b - 1e-6)) for a, b in zip(diem, diem[1:]) if b - a > 1e-6]
+    else:
+        ds = khung_trong_lich(lich)
+        if not ds: return []
+        if kieu == 'bai' and ds_bai:      # nhiều bài hơn khung: chia đều số bài cho từng khung, không quay vòng
+            bai = [(max(t0, bd), min(t1, bd + d)) for bd, d, _ in ds_bai]
+            bai = [x for x in bai if x[1] - x[0] >= .05] or [(t0, t1)]
+            M, K = len(bai), len(ds)
+            out = [[a, b, (ds[i * K // M if M > K else i],)] for i, (a, b) in enumerate(bai)]
+            out[0][0], out[-1][1] = t0, t1
+            for x, y in zip(out, out[1:]): x[1] = y[0]
+            out = [tuple(x) for x in out]
+        else:                             # đổi sau mỗi N giây (khung cuối giữ tới hết video), hoặc chia đều cả video
+            n = float(lich.get('giay') or 0) or (t1 - t0) / len(ds)
+            out = [(t0 + i * n, min(t1, t0 + (i + 1) * n) if i < len(ds) - 1 else t1, (f,)) for i, f in enumerate(ds) if t0 + i * n < t1 - .05]
+    gop = []
+    for a, b, f in out:                   # gộp các đoạn liền nhau giống hệt nhau
+        if gop and gop[-1][2] == f: gop[-1] = (gop[-1][0], b, f)
+        else: gop.append((a, b, f))
+    return gop if any(f for _, _, f in gop) else []
+
+def chuan_bi_khung(lich, t0, t1, w, h, bo_cuc, thu_muc, ten, ds_bai=None, mo_cuoi=False, fps=30):
+    """Vẽ sẵn ảnh cho từng lần đổi khung. mo_cuoi: có Outro -> khung cuối cũng rút ra êm.
+    Trả về dict(file, a, b, so) cho loc_khung_lich, hoặc None nếu không có gì để hiện."""
+    import numpy as np
+    from PIL import Image
+    tt = trang_thai_khung(lich, t0, t1, ds_bai)
+    if not tt: return None
+    co = _xfade_ho_tro()
+    kieu = DOI_KHUNG.get(lich.get('doi') or 'Mờ dần êm', 'fade')
+    Tm = max(.1, min(3.0, float(lich.get('tg_doi') or .8)))
+    if mo_cuoi and tt[-1][2] and kieu:
+        a, b, f = tt.pop(); T = min(Tm, (b - a) * .45)
+        tt += [(a, b - T, f), (b - T, b, ())]
+    elif not mo_cuoi: a, b, f = tt[-1]; tt[-1] = (a, b + 60, f)      # không có Outro: giữ khung cuối tới tận hết video
+    ks = _num_bc(bo_cuc, 'khung_scale', 100, 20, 300) / 100.0
+    kx, ky = _num_bc(bo_cuc, 'khung_x', 50, -100, 200) / 100.0, _num_bc(bo_cuc, 'khung_y', 50, -100, 200) / 100.0
+    fw, fh = max(2, int(w * ks) // 2 * 2), max(2, int(h * ks) // 2 * 2)
+    nho = {}
+    def anh(fs):
+        if fs not in nho:
+            im = Image.new('RGBA', (w, h), (0, 0, 0, 0))
+            for f in fs:
+                lop = Image.new('RGBA', (w, h), (0, 0, 0, 0))
+                try:
+                    with Image.open(f) as g: lop.paste(g.convert('RGBA').resize((fw, fh), Image.LANCZOS), (int(round(w * kx - fw / 2.0)), int(round(h * ky - fh / 2.0))))
+                except Exception as e: print(f"⚠️ Không đọc được khung {os.path.basename(f)}: {str(e)[:100]}"); continue
+                im = Image.alpha_composite(im, lop)
+            a = np.array(im)
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1), (2, 0), (-2, 0), (0, 2), (0, -2)):      # loang màu ra ngoài mép -> viền khung không bị quầng đen
+                s = np.roll(a, (dy, dx), (0, 1)); m = (a[..., 3] == 0) & (s[..., 3] > 0) & (a[..., :3].sum(-1) == 0)
+                a[m, :3] = s[m, :3]
+            nho.clear() if len(nho) > 3 else None
+            nho[fs] = a
+        return nho[fs]
+    flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+    def clip(i, A, B, T, k):
+        """Đoạn hình động A -> B rất ngắn (nền trong suốt), khung hình cuối là ảnh B để giữ yên tới lần đổi sau."""
+        goc = os.path.join(thu_muc, f"{ten}_{i}"); out_ = goc + ".mkv"
+        n = int(math.ceil(T * fps)) + 2 if T else 1
+        ds_png = [goc + "a.png", goc + "b.png"] if T else [goc + "b.png"]
+        for p, x in zip(ds_png, (A, B) if T else (B,)): Image.fromarray(x, 'RGBA').save(p, compress_level=1)
+        inp = []
+        for p in ds_png: inp += ["-threads", "1", "-i", p]
+        keo = f"format=yuva420p,loop=loop={n + 3}:size=1:start=0,settb=AVTB,setpts=N/{fps}/TB,fps={fps}"      # đọc ảnh đúng 1 lần
+        fc = (f"[0:v]{keo}[a];[1:v]{keo}[b];[a][b]xfade=transition={k}:duration={T:.3f}:offset=0,format=yuva420p[o]" if T else "[0:v]format=yuva420p[o]")
+        r = subprocess.run([FFMPEG_EXE, "-y", "-nostdin", "-v", "error"] + inp + ["-filter_complex", fc, "-map", "[o]", "-frames:v", str(n), "-c:v", "ffv1", "-level", "3", "-g", "1", "-slices", "4", out_],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, creationflags=flags)
+        for p in ds_png:
+            try: os.remove(p)
+            except Exception: pass
+        if r.returncode != 0: raise RuntimeError("không dựng được hình đổi khung: " + r.stderr.decode(errors='ignore')[-200:])
+        return os.path.basename(out_)
+    out, truoc = [], ()
+    for i, (a, b, f) in enumerate(tt):
+        if i == 0 and not f: continue
+        k = kieu
+        if k == '*': k = random.choice([v for v in DOI_KHUNG.values() if v and v != '*' and v in co] or ['fade'])
+        if k and k not in co: k = 'fade'
+        T = 0 if (not k or (not out and a <= .01)) else min(Tm, (b - a) * .9 if not f else (b - a) * .45)      # khung có ngay từ giây 0 thì hiện luôn
+        A, B = anh(truoc), anh(f)
+        if T < .07: ten_clip = clip(i, None, B, 0, '')
+        else:
+            A2, B2 = A.copy(), B.copy()      # chỗ trong suốt mượn màu của ảnh kia -> lúc mờ dần không bị xám đen
+            m = A[..., 3] == 0; A2[m, :3] = B[m, :3]
+            m = (B[..., 3] == 0) & (B[..., :3].sum(-1) == 0); B2[m, :3] = A[m, :3]
+            ten_clip = clip(i, A2, B2, T, k)
+        out.append((a, b if f else min(b, a + T + .04), ten_clip))
+        truoc = f
+    if not out: return None
+    # Gom thành 1 luồng duy nhất: ffmpeg chỉ giữ 1 khung trong RAM tại mỗi thời điểm, dù video dùng bao nhiêu khung
+    ds_file = os.path.abspath(os.path.join(thu_muc, f"{ten}_ds.txt"))
+    with open(ds_file, 'w', encoding='utf-8') as g:
+        g.write("ffconcat version 1.0\n")
+        for j, (a, b, t) in enumerate(out):
+            g.write(f"file '{t}'\n" + (f"duration {out[j + 1][0] - a:.6f}\n" if j + 1 < len(out) else ''))
+    return {'file': ds_file, 'a': out[0][0], 'b': out[-1][1], 'so': len(out)}
+
+def loc_khung_lich(goi, vao, idx):
+    """Bộ lọc đè luồng khung đã gom sẵn. Trả về (dòng lọc, tham số input, số input, nhãn cuối)."""
+    if not goi: return [], [], 0, vao
+    inp = ["-threads", "1", "-f", "concat", "-safe", "0", "-i", goi['file']]
+    return [f"[{idx}:v]setpts=PTS-STARTPTS+{goi['a']:.3f}/TB[khl];[{vao}][khl]overlay=0:0:eof_action=repeat:enable='gte(t,{goi['a']:.3f})*lt(t,{goi['b']:.3f})'[khr]"], inp, 1, "khr"
+
+def loc_logo_em(idx, w, vao, pos, pct, bo_cuc, t0, t1, fps, co_dau, co_cuoi):
+    """Logo hiện / tắt mờ dần nửa giây ở sát Intro / Outro thay vì bật tắt đột ngột."""
+    mau = _logo_filter(idx, w, "IN", "OUT", pos, pct, bo_cuc)
+    phong = mau.split("format=rgba[lgo]")[0]; vt = mau.split("[lgo]overlay=")[1].split(":shortest=1")[0]
+    n = int(fps * .5) + 3
+    keo = lambda st: f"loop=loop={n}:size=1:start=0,settb=AVTB,setpts=N/{fps}/TB+{st:.3f}/TB"
+    cuoi = t1 - .5 if co_cuoi else t1
+    dong = [f"{phong}format=yuva420p" + (",split[lgA][lgB]" if co_cuoi else "[lgA]")]
+    dong.append(f"[lgA]{keo(t0) + f',fade=t=in:st={t0:.3f}:d=0.5:alpha=1' if co_dau else 'null'}[lgC];[{vao}][lgC]overlay={vt}:eof_action=repeat:enable='gte(t,{t0:.3f})*lt(t,{cuoi:.3f})'[lgk]")
+    if co_cuoi:
+        dong.append(f"[lgB]{keo(cuoi)},fade=t=out:st={cuoi:.3f}:d=0.5:alpha=1[lgD];[lgk][lgD]overlay={vt}:eof_action=repeat:enable='gte(t,{cuoi:.3f})*lt(t,{t1:.3f})'[lgk2]")
+        return ";".join(dong), "lgk2"
+    return ";".join(dong), "lgk"
 
 # =========================================================================
 # NHÃN DÁN SÓNG NHẠC + HIỆU ỨNG VIDEO + CHUYỂN TIẾP
@@ -3310,11 +3503,16 @@ class NguonSong:
         self.ve = VeSong(cfg, min(self.sw, toi_da), an, ds_bai)
         self.fps = an['fps']
         self.loi = ''
+        self.t0 = self.t1 = None      # chỉ hiện từ giây t0 đến giây t1 (None = không giới hạn)
     def dau_vao(self):
         return ["-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{self.ve.W}x{self.ve.H}", "-framerate", str(self.fps), "-thread_queue_size", "32", "-i", "pipe:0"]
     def bo_loc(self, idx, vao, ra):
-        return (f"[{idx}:v]scale={self.sw}:{self.sh}:flags=bicubic,format=yuva420p[sng{idx}];"
-                f"[{vao}][sng{idx}]overlay=x=main_w*{self.x / 100:.4f}-overlay_w/2:y=main_h*{self.y / 100:.4f}-overlay_h/2:eof_action=pass[{ra}]")
+        mo, bat = "", []
+        if self.t0 is not None: mo += f",fade=t=in:st={self.t0:.3f}:d=0.5:alpha=1"; bat.append(f"gte(t,{self.t0:.3f})")
+        if self.t1 is not None: mo += f",fade=t=out:st={max(0.0, self.t1 - .5):.3f}:d=0.5:alpha=1"; bat.append(f"lt(t,{self.t1:.3f})")
+        bat = f":enable='{'*'.join(bat)}'" if bat else ""
+        return (f"[{idx}:v]scale={self.sw}:{self.sh}:flags=bicubic,format=yuva420p{mo}[sng{idx}];"
+                f"[{vao}][sng{idx}]overlay=x=main_w*{self.x / 100:.4f}-overlay_w/2:y=main_h*{self.y / 100:.4f}-overlay_h/2:eof_action=pass{bat}[{ra}]")
     def bom(self, f, so_khung):
         try:
             for i in range(so_khung): f.write(memoryview(self.ve.khung(i)).cast('B'))
@@ -4517,11 +4715,17 @@ def them_hieu_ung(ds_ma, vao, idx, w, h, fps, D):
         lb = ra
     return dong, inp, lb
 
-def lop_nhip(ds_ma, an, so_khung, thu_muc, ten='nhip'):
+def lop_nhip(ds_ma, an, so_khung, thu_muc, ten='nhip', khoang=None):
     """Ghi các lớp sáng theo nhịp ra file thô cực nhỏ (16x9 điểm/khung), ffmpeg tự phóng to. Trả về [(mã, file)]."""
     import numpy as np
     out = []
     v = an['nhip'][np.minimum(np.arange(so_khung), an['n'] - 1)]
+    mo = np.ones(so_khung, np.float32)      # 0 = tắt, 1 = bật, có nửa giây chuyển dần
+    if khoang:
+        tg = np.arange(so_khung) / float(an['fps'])
+        if khoang[0] is not None: mo *= np.clip((tg - khoang[0]) / .5, 0, 1)
+        if khoang[1] is not None: mo *= np.clip((khoang[1] - tg) / .5, 0, 1)
+        v = v * mo
     so_nhip = np.cumsum(np.r_[0, (np.diff(v) > .25).astype(int)])      # đếm nhịp để đổi màu
     yy, xx = np.mgrid[0:9, 0:16]
     ria = np.clip(np.maximum(np.abs(xx - 7.5) / 7.5, np.abs(yy - 4) / 4.0), 0, 1) ** 5
@@ -4549,6 +4753,7 @@ def lop_nhip(ds_ma, an, so_khung, thu_muc, ten='nhip'):
                         pha = ((np.arange(i0, i0 + len(vv)) / an['fps'] / 8.0)[:, None, None] + (xx + yy) / 40.0) % 1.0
                         k[..., :3] = bang[(pha * 64).astype(int) % 64]
                         k[..., 3] = ria[None] * (40 + 200 * vv)[:, None, None]
+                    if khoang: k[..., 3] = k[..., 3] * mo[i0:i0 + len(vv)][:, None, None]
                     f.write(k.tobytes())
         out.append((ma, os.path.abspath(p)))
     return out
@@ -4774,13 +4979,16 @@ def tao_preview_tong(cfg, text, video_path='', khung='', logo='', logo_pos='tr',
             pw, ph = max(2, int(w0 * sc) // 2 * 2), max(2, int(h0 * sc) // 2 * 2)
         else:
             co_video = False
-    khung_ok = khung if (khung and os.path.exists(khung)) else ''
+    ds_khung_xem = [f for f in khung['ds'] if os.path.exists(f)][:8] if isinstance(khung, dict) else []
+    doi_xem = {k: khung.get(k) for k in ('doi', 'tg_doi')} if isinstance(khung, dict) else {}
+    if len(ds_khung_xem) == 1: khung, ds_khung_xem = ds_khung_xem[0], []
+    khung_ok = khung if (isinstance(khung, str) and khung and os.path.exists(khung)) else ''
     logo_ok = logo if (logo and os.path.exists(logo)) else ''
     co_loi = bool(cfg)
     co_song = bool(cfg_song and cfg_song.get('kieu') in KIEU_SONG)
     ds_hu = [m for m in (hieu_ung_video or []) if m in HIEU_UNG_VIDEO]
     ds_vb = vb_co_chu(van_ban)
-    dong_video = co_loi or co_song or bool(ds_hu) or bool(ds_vb)      # có thứ chuyển động -> dựng clip ngắn thay vì ảnh tĩnh
+    dong_video = co_loi or co_song or bool(ds_hu) or bool(ds_vb) or bool(ds_khung_xem)      # có thứ chuyển động -> dựng clip ngắn thay vì ảnh tĩnh
     if (co_loi or ds_vb) and not ffmpeg_co_loc_ass():
         return False, "Bản ffmpeg đang dùng không có bộ lọc 'ass' (libass) nên không dựng được lời / văn bản.", ''
 
@@ -4793,7 +5001,7 @@ def tao_preview_tong(cfg, text, video_path='', khung='', logo='', logo_pos='tr',
     ass_name = f"{tag}_{stamp}.ass"
     out_name = f"{tag}_{stamp}.mp4" if dong_video else f"{tag}_{stamp}.jpg"
 
-    tong = 6.0
+    tong = max(6.0, 2.2 * len(ds_khung_xem))
     if co_loi:
         dong = [l.strip() for l in (text or '').splitlines() if l.strip()][:3]
         if not dong:
@@ -4816,10 +5024,15 @@ def tao_preview_tong(cfg, text, video_path='', khung='', logo='', logo_pos='tr',
     label, idx = "b0", 1
     fps_pv = 30
     if ds_hu:
-        dong, ex, label = them_hieu_ung(ds_hu, label, idx, pw, ph, fps_pv, 6.0 if not co_loi else tong)
+        dong, ex, label = them_hieu_ung(ds_hu, label, idx, pw, ph, fps_pv, tong)
         if dong: fc += ";" + ";".join(dong)
         for f_, ar in ex: inputs += list(ar) + ["-i", f_]
         idx += len(ex)
+    if ds_khung_xem:
+        tt_k = chuan_bi_khung({'kieu': 'deu', 'ds': ds_khung_xem, **doi_xem}, 0.0, tong, pw, ph, bo_cuc, os.path.abspath(PREVIEW_DIR), f"{tag}_{stamp}_k")
+        dong, ex, so_vao, label = loc_khung_lich(tt_k, label, idx)
+        if dong: fc += ";" + ";".join(dong)
+        inputs += ex; idx += so_vao
     if khung_ok:
         fc += ";" + _frame_filter(idx, pw, ph, label, "b1", bo_cuc)
         inputs += ["-loop", "1", "-i", os.path.abspath(khung_ok)]
@@ -4992,7 +5205,7 @@ def fmt_mmss(total):
     m, sec = divmod(rest, 60)
     return f"{h}:{m:02d}:{sec:02d}" if h else f"{m:02d}:{sec:02d}"
 
-def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, ds_nhac_suno, file_intro, file_outro, target_seconds, output_dir, hieu_ung, tg_hieu_ung, v_speed, che_do_nhac, chat_luong, update_status_func=None, index=0, file_khung="", che_do_video="gop", cfg_loi=None, ds_nhac_chuan=None, file_logo="", logo_pos="tr", logo_size=12, bo_cuc=None, cfg_song=None, hieu_ung_video=None, van_ban=None):
+def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, ds_nhac_suno, file_intro, file_outro, target_seconds, output_dir, hieu_ung, tg_hieu_ung, v_speed, che_do_nhac, chat_luong, update_status_func=None, index=0, file_khung="", che_do_video="gop", cfg_loi=None, ds_nhac_chuan=None, file_logo="", logo_pos="tr", logo_size=12, bo_cuc=None, cfg_song=None, hieu_ung_video=None, van_ban=None, khung_lich=None):
     project_temp = None
     try:
         flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
@@ -5025,7 +5238,7 @@ def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, d
         ds_vb = vb_co_chu(van_ban)
         if ds_vb and not ffmpeg_co_loc_ass():
             print(f"⚠️ [DỰ ÁN {safe_name}] Bản ffmpeg đang dùng không có bộ lọc 'ass' -> bỏ qua văn bản."); ds_vb = []
-        co_lop_nhac = co_song or bool(ds_nhip) or bool(ds_vb)      # sóng nhạc / hiệu ứng theo nhịp: phải dựng lại toàn bộ video ở bước cuối
+        co_lop_nhac = co_song or bool(ds_nhip) or bool(ds_vb) or bool(khung_trong_lich(khung_lich))      # sóng nhạc / hiệu ứng theo nhịp: phải dựng lại toàn bộ video ở bước cuối
         def _map(p):
             # Có lời / sóng nhạc: chừa 2-12% cho bước tạo lời và 50-99% cho bước dựng lại video cuối (rất tốn thời gian)
             return (12 + (p - 5) * 38.0 / 87.0) if (co_loi or co_lop_nhac) else p
@@ -5180,6 +5393,15 @@ def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, d
             else:
                 print(f"⚠️ [DỰ ÁN {safe_name}] Không tìm thấy file logo, bỏ qua.")
 
+        # Nhiều khung theo thời gian: khung + logo được đè ở bước ghép cuối (video nền lặp lại nên không gắn sẵn vào nền được)
+        dung_lich_khung = bool(khung_trong_lich(khung_lich))
+        logo_cuoi = ""
+        if dung_lich_khung:
+            file_khung_ok, logo_cuoi, file_logo_ok = "", file_logo_ok, ""
+            print(f"🖼️ [DỰ ÁN {safe_name}] Nhiều khung trong 1 video: {mo_ta_lich_khung(khung_lich)}")
+        elif khung_lich:
+            print(f"⚠️ [DỰ ÁN {safe_name}] Không tìm thấy file khung nào trong lịch khung, bỏ qua.")
+
         T = tg_hieu_ung
         seg_durs_est = []
         for seg in segments:
@@ -5311,49 +5533,61 @@ def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, d
             except Exception: pass
 
         # -------------- SÓNG NHẠC + HIỆU ỨNG THEO NHỊP: phân tích đúng track nhạc của video này --------------
+        khung_lop = None
+        # Khung, sóng nhạc, văn bản, lời và hiệu ứng theo nhịp chỉ hiện trong phần video nền: sau khi hết Intro và trước lúc chuyển sang Outro
+        kt0 = thoi_gian_intro_seq if co_intro else 0.0
+        kt1 = (bridge_in_dur if bridge_in_ok else kt0) + mid_loops * phoi_dur + ((bridge_out_dur - thoi_gian_outro_seq) if bridge_out_ok else 0.0)
+        kt1 = min(kt1, tong_thoi_gian_nhac) if co_outro else tong_thoi_gian_nhac + 5
+        khoang_vb = (kt0, min(kt1, tong_thoi_gian_nhac))
+        chan_loi = (kt0 if co_intro else None, kt1 if co_outro else None)
         song_nguon, nhip_lop, vb_lop, so_khung, fps_song, ly_do_khong_song = None, [], [], 0, min(30, chung_fps), ""
         if co_lop_nhac:
             try:
                 moc, ds_bai_t = 0.0, []
-                for bai in (ds_audio_thu_tu if (co_song or any('{tenbai}' in v['chu'] for v in ds_vb)) else []):
+                for bai in (ds_audio_thu_tu if (co_song or (dung_lich_khung and khung_lich.get('kieu') == 'bai') or any('{tenbai}' in v['chu'] for v in ds_vb)) else []):
                     dd = do_dai_chinh_xac(bai)
                     ds_bai_t.append((moc, dd, _ten_bai_dep(bai))); moc += dd
+                if dung_lich_khung:
+                    doan_k = chuan_bi_khung(khung_lich, kt0, khoang_vb[1], w, h, bo_cuc, project_temp, 'khung', ds_bai_t, mo_cuoi=co_outro, fps=chung_fps)
+                    if not doan_k: print(f"⚠️ [DỰ ÁN {safe_name}] Các mốc khung nằm ngoài thời lượng video ({chu_tu_giay(tong_thoi_gian_nhac)}) nên không hiện khung nào.")
+                    if doan_k or logo_cuoi: khung_lop = {'tt': doan_k, 'fps': chung_fps, 'co_dau': co_intro, 'co_cuoi': co_outro, 'logo': logo_cuoi, 'logo_pos': logo_pos, 'logo_size': logo_size, 'bo_cuc': bo_cuc, 't0': kt0, 't1': kt1}
                 if ds_vb and not any(v.get('lap') == 'dapnhip' for v in ds_vb):      # chữ không cần nhạc -> dựng trước, lỗi phân tích nhạc cũng không mất chữ
-                    vb_lop = tao_van_ban(ds_vb, w, h, tong_thoi_gian_nhac, project_temp, ds_bai_t)
+                    vb_lop = tao_van_ban(ds_vb, w, h, tong_thoi_gian_nhac, project_temp, ds_bai_t, khoang=khoang_vb)
                 an = None
-                if co_song or ds_nhip or not vb_lop:
+                if co_song or ds_nhip or (ds_vb and not vb_lop):
                     stage_final(index, "Đang phân tích nhạc", "emerald-400", 0)
                     an = phan_tich_nhac(F_NHAC_TAM, fps_song)
-                if ds_vb and not vb_lop: vb_lop = tao_van_ban(ds_vb, w, h, tong_thoi_gian_nhac, project_temp, ds_bai_t, an)
+                if ds_vb and not vb_lop: vb_lop = tao_van_ban(ds_vb, w, h, tong_thoi_gian_nhac, project_temp, ds_bai_t, an, khoang=khoang_vb)
                 if vb_lop: print(f"🔤 [DỰ ÁN {safe_name}] Văn bản: {vb_ten_ngan(ds_vb)}")
                 so_khung = (an['n'] if an else 0) + fps_song
-                if ds_nhip: nhip_lop = lop_nhip(ds_nhip, an, so_khung, project_temp)
+                if ds_nhip: nhip_lop = lop_nhip(ds_nhip, an, so_khung, project_temp, khoang=chan_loi if (co_intro or co_outro) else None)
                 if co_song:
                     song_nguon = NguonSong(cfg_song, w, h, an, ds_bai_t)
+                    song_nguon.t0, song_nguon.t1 = (kt0 if co_intro else None), (kt1 if co_outro else None)
                 if an: print(f"🌊 [DỰ ÁN {safe_name}] Đã phân tích nhạc" + (f", nhãn dán: {KIEU_SONG[cfg_song['kieu']]['ten']}" if co_song else "") + (f", theo nhịp: {', '.join(HIEU_UNG_VIDEO[m][0] for m in ds_nhip)}" if ds_nhip else ""))
             except Exception as e:
                 song_nguon, nhip_lop, ly_do_khong_song = None, [], str(e)[:80]
                 print(f"⚠️ [DỰ ÁN {safe_name}] Không vẽ được sóng nhạc, xuất video không có sóng:\n{traceback.format_exc()[-600:]}")
         if ds_vb and not vb_lop:      # phân tích nhạc lỗi: vẫn giữ chữ, chỉ bỏ phần đập theo nhịp thật
-            try: vb_lop = tao_van_ban(ds_vb, w, h, tong_thoi_gian_nhac, project_temp)
+            try: vb_lop = tao_van_ban(ds_vb, w, h, tong_thoi_gian_nhac, project_temp, khoang=khoang_vb)
             except Exception: print(f"⚠️ [DỰ ÁN {safe_name}] Không dựng được văn bản:\n{traceback.format_exc()[-400:]}")
-        lop_nhac = bool(song_nguon or nhip_lop or vb_lop)
+        lop_nhac = bool(song_nguon or nhip_lop or vb_lop or khung_lop)
 
         def _dung_cuoi(dich, ass):
             """Dựng lại video cuối với sóng nhạc / hiệu ứng nhịp / lời. Sóng lỗi thì thử lại chỉ với lời. Trả về True nếu ra file."""
             nonlocal ly_do_khong_song
-            nhan_buoc = " + ".join([t for t, c in (("sóng nhạc", song_nguon or nhip_lop), ("văn bản", vb_lop), ("lời", ass)) if c])
+            nhan_buoc = " + ".join([t for t, c in (("khung", khung_lop), ("sóng nhạc", song_nguon or nhip_lop), ("văn bản", vb_lop), ("lời", ass)) if c])
             def _on(ten, pct): stage_final(index, f"Ghép {nhan_buoc} - {ten}", "pink-400", pct)
             font_loi = (cfg_loi or {}).get('font') if ass else ''
             if lop_nhac:
                 if ghep_loi_vao_video(F_LOOP, F_NHAC_TAM, ass, project_temp, dich, chat_luong, flags, du_kien_tong_dur, _on, safe_name, font_loi,
-                                      song=song_nguon, nhip=nhip_lop, so_khung=so_khung, kich_thuoc=(w, h), fps_song=fps_song, van_ban=vb_lop):
+                                      song=song_nguon, nhip=nhip_lop, so_khung=so_khung, kich_thuoc=(w, h), fps_song=fps_song, van_ban=vb_lop, khung=khung_lop, chan_loi=chan_loi):
                     if song_nguon and song_nguon.loi: ly_do_khong_song = song_nguon.loi
                     return True
-                ly_do_khong_song = "ghép sóng / văn bản lỗi, xem log.txt"
+                ly_do_khong_song = "ghép lỗi, xem log.txt"
                 if vb_lop and (song_nguon or nhip_lop):      # thử lại không có sóng, vẫn giữ chữ
-                    if ghep_loi_vao_video(F_LOOP, F_NHAC_TAM, ass, project_temp, dich, chat_luong, flags, du_kien_tong_dur, _on, safe_name, font_loi, van_ban=vb_lop): return True
-            return bool(ass) and ghep_loi_vao_video(F_LOOP, F_NHAC_TAM, ass, project_temp, dich, chat_luong, flags, du_kien_tong_dur, _on, safe_name, font_loi)
+                    if ghep_loi_vao_video(F_LOOP, F_NHAC_TAM, ass, project_temp, dich, chat_luong, flags, du_kien_tong_dur, _on, safe_name, font_loi, van_ban=vb_lop, khung=khung_lop, kich_thuoc=(w, h), chan_loi=chan_loi): return True
+            return bool(ass or khung_lop) and ghep_loi_vao_video(F_LOOP, F_NHAC_TAM, ass, project_temp, dich, chat_luong, flags, du_kien_tong_dur, _on, safe_name, font_loi, khung=khung_lop, kich_thuoc=(w, h), chan_loi=chan_loi)
 
         da_ghep_loi = False
         xuat_hai_ban = bool(loi_ok and cfg_loi and cfg_loi.get('xuat_ca_hai'))
@@ -5384,7 +5618,7 @@ def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, d
             elif co_loi_yeu_cau and not da_ghep_loi:
                 update_status_func(index, f"Xong - KHÔNG có lời ({ly_do_khong_loi})", "amber-500", 100)
             elif ly_do_khong_song:
-                update_status_func(index, f"Xong - thiếu sóng nhạc / văn bản ({ly_do_khong_song})", "amber-500", 100)
+                update_status_func(index, f"Xong - thiếu khung / sóng nhạc / văn bản ({ly_do_khong_song})", "amber-500", 100)
             else:
                 update_status_func(index, "Hoàn thành", "emerald-500", 100)
         print(f"🎉 [DỰ ÁN {safe_name}] HOÀN THÀNH -> {output_path}" + (f"  và  {output_loi_path}" if (xuat_hai_ban and da_ghep_loi) else ""))
@@ -5506,7 +5740,7 @@ import time, json, hashlib, asyncio, webbrowser, copy
 import urllib.request
 from urllib.parse import urljoin
 
-APP_VERSION = "9.0.1"
+APP_VERSION = "9.2.1"
 # Link tới file version.json trên mạng (xem hướng dẫn: GitHub raw / hosting bất kỳ, phải là HTTPS)
 UPDATE_URL = "https://raw.githubusercontent.com/duongcamphong/renstudio/main/version.json"
 LAUNCHER_VERSION = int(os.environ.get('RSP_LAUNCHER_VERSION', '999'))   # 999 = chạy từ mã nguồn
@@ -6168,7 +6402,7 @@ def main_page():
                                     for f_ in res:
                                         if f_ not in cu: cu.append(f_)
                                     app_state['ds_khung'] = cu
-                                    lbl.text = (f"Đã nạp: {os.path.basename(cu[0])}" if len(cu) == 1 else f"Đã nạp {len(cu)} khung • mỗi video dùng 1 khung xoay vòng")
+                                    lbl.text = (f"Đã nạp: {os.path.basename(cu[0])}" if len(cu) == 1 else f"Đã nạp {len(cu)} khung")
                                     icon_el.classes(replace='text-cyan-400')
                             elif loai == 'logo':
                                 res = await run.io_bound(get_file_safe_isolated, "Chọn Logo kênh", "*.png *.jpg *.jpeg *.webp", False)
@@ -6202,6 +6436,7 @@ def main_page():
                                 def xoa_file(tk=type_key, ls=lbl_status, i=ic):
                                     key = STATE_KEY.get(tk, tk)
                                     if tk == 'video_auto': app_state['video_don'] = []
+                                    if tk == 'khung': app_state['khung_moc'] = []
                                     if tk == 'nhac_chuan':
                                         app_state['nhac_chuan_folders'] = []; app_state['chuan_idx'] = 0
                                         for f_ in app_state['ds_nhac_chuan']: CHUAN_NHOM.pop(f_, None)
@@ -6311,7 +6546,136 @@ def main_page():
                             ui.label('Chọn được nhiều intro cùng lúc (Ctrl/Shift) và bấm + thêm nữa để bổ sung. Mỗi video trong hàng đợi nhận 1 intro; muốn đổi intro riêng cho từng video thì chỉnh ngay trong DANH SÁCH RENDER (trước khi bấm Bắt đầu).').classes('text-[11px] text-slate-500 leading-snug -mt-1')
                             media_row('Video Outro', 'outro', 'stop_circle')
                             media_row('Khung PNG (nhiều khung, chỉ video nền)', 'khung', 'filter_frames')
-                            ui.label('Chọn được nhiều khung cùng lúc (Ctrl/Shift) và bấm + thêm nữa để bổ sung. Mỗi video trong hàng đợi dùng 1 khung, xoay vòng không lặp liền nhau.').classes('text-[11px] text-slate-500 leading-snug -mt-1')
+                            with ui.row().classes('w-full items-center gap-2 px-1'):
+                                sel_khung_kieu = ui.select(KHUNG_KIEU, value=app_state.get('khung_kieu', 'mot'), label='Cách dùng khung', on_change=lambda e: _doi_khung_kieu(e.value)).props('dark outlined dense').classes('grow basis-[190px] min-w-0')
+                                num_khung_giay = ui.number('Đổi sau (giây), trống = chia đều', value=app_state.get('khung_giay'), min=1, max=7200, step=5, format='%.0f',
+                                                           on_change=lambda e: app_state.__setitem__('khung_giay', float(e.value) if e.value else None)).props('dark outlined dense').classes('grow basis-[110px] min-w-0')
+                                btn_khung_moc = ui.button('Đặt thời điểm từng khung', icon='schedule', on_click=lambda: mo_lich_khung(None)).props('outline no-caps dense color="primary"').classes('border-[#334155] px-3')
+                            hang_doi_khung = ui.row().classes('w-full items-center gap-2 px-1 flex-nowrap')
+                            with hang_doi_khung:
+                                ui.select(list(DOI_KHUNG), value=app_state.get('khung_doi', 'Mờ dần êm'), label='Hiệu ứng khi đổi khung', on_change=lambda e: app_state.__setitem__('khung_doi', e.value or 'Mờ dần êm')).props('dark outlined dense').classes('grow basis-0 min-w-0')
+                                ui.number('Đổi trong (giây)', value=app_state.get('khung_tg_doi', 0.8), min=0.2, max=3, step=0.1, format='%.1f', on_change=lambda e: app_state.__setitem__('khung_tg_doi', float(e.value)) if e.value else None).props('dark outlined dense').classes('w-[120px] shrink-0')
+                            lbl_khung_gc = ui.label('').classes('text-[11px] text-slate-500 leading-snug -mt-1')
+
+                            def _doi_khung_kieu(k=None):
+                                if k: app_state['khung_kieu'] = k
+                                k = app_state.get('khung_kieu', 'mot')
+                                num_khung_giay.set_visibility(k == 'deu'); btn_khung_moc.set_visibility(k == 'moc'); hang_doi_khung.set_visibility(k != 'mot')
+                                lbl_khung_gc.text = {
+                                    'mot': 'Chọn được nhiều khung cùng lúc (Ctrl/Shift) và bấm + thêm nữa để bổ sung. Mỗi video trong hàng đợi dùng 1 khung, xoay vòng không lặp liền nhau.',
+                                    'deu': 'Mỗi khung hiện 1 lần, không lặp lại. Để trống ô giây thì các khung chia đều cả video; có gõ giây thì khung cuối giữ tới hết video.',
+                                    'bai': 'Sang bài hát mới thì đổi sang khung kế tiếp. Nhiều bài hơn khung thì chia đều số bài cho từng khung, không khung nào lặp lại.',
+                                    'moc': ('Đang đặt: ' + mo_ta_lich_khung({'kieu': 'moc', 'moc': app_state['khung_moc']}) + '.') if app_state.get('khung_moc') else 'Bấm nút để chọn khung nào hiện từ phút nào đến phút nào.',
+                                }[k] + ('' if k == 'mot' else ' Bước cuối phải dựng lại cả video nên lâu hơn dùng 1 khung.')
+
+                            def lay_lich_khung():
+                                """Lịch khung áp cho video mới thêm (None = mỗi video 1 khung như cũ)."""
+                                k, ds = app_state.get('khung_kieu', 'mot'), [f for f in app_state.get('ds_khung', []) if os.path.exists(f)]
+                                if k == 'mot' or not ds: return None
+                                doi = {'doi': app_state.get('khung_doi', 'Mờ dần êm'), 'tg_doi': float(app_state.get('khung_tg_doi') or .8)}
+                                if k == 'moc': return {'kieu': 'moc', 'moc': copy.deepcopy(app_state['khung_moc']), **doi} if app_state.get('khung_moc') else None
+                                return {'kieu': k, 'ds': ds, 'giay': float(app_state.get('khung_giay') or 0), **doi}
+
+                            # ---------- Hộp thoại đặt thời điểm từng khung (dùng chung: cài đặt chính và từng video trong hàng đợi) ----------
+                            lk = {'d': None, 'hang': [], 'ds': []}
+                            with ui.dialog() as dlg_khung, ui.card().classes('w-[760px] max-w-[95vw] p-5 gap-3 pro-card'):
+                                lbl_lk = ui.label('').classes('text-sm font-bold text-blue-300')
+                                with ui.row().classes('w-full gap-2 items-center'):
+                                    sel_lk = ui.select({k: v for k, v in KHUNG_KIEU.items() if k != 'mot'}, value='moc', label='Cách đổi khung', on_change=lambda e: _ve_lk()).props('dark outlined dense').classes('grow basis-[220px] min-w-0')
+                                    num_lk = ui.number('Mỗi khung (giây), trống = chia đều', value=None, min=1, max=7200, step=5, format='%.0f').props('dark outlined dense').classes('grow basis-[110px] min-w-0')
+                                    btn_lk_deu = ui.button('Điền nhanh tất cả khung', icon='auto_fix_high', on_click=lambda: _dien_nhanh_lk()).props('outline no-caps dense color="primary"').classes('border-[#334155] px-3')
+                                row_lk_doi = ui.row().classes('w-full gap-2 items-center flex-nowrap')
+                                with row_lk_doi:
+                                    sel_lk_doi = ui.select(list(DOI_KHUNG), value='Mờ dần êm', label='Hiệu ứng khi đổi khung').props('dark outlined dense').classes('grow basis-0 min-w-0')
+                                    num_lk_tg = ui.number('Đổi trong (giây)', value=0.8, min=0.2, max=3, step=0.1, format='%.1f').props('dark outlined dense').classes('w-[130px] shrink-0')
+                                hang_lk = ui.column().classes('w-full gap-2 max-h-[50vh] overflow-y-auto custom-scrollbar')
+                                lbl_lk_gc = ui.label('').classes('text-[11px] text-slate-400 leading-snug')
+                                with ui.row().classes('w-full justify-between'):
+                                    btn_lk_them = ui.button('Thêm mốc', icon='add', on_click=lambda: _them_lk()).props('flat no-caps dense color="primary"')
+                                    with ui.row().classes('gap-2'):
+                                        btn_lk_bo = ui.button('Dùng lại 1 khung', on_click=lambda: _bo_lk()).props('flat no-caps dense color="red-400"')
+                                        ui.button('Huỷ', on_click=lambda: dlg_khung.close()).props('flat no-caps dense color="slate-400"')
+                                        ui.button('Lưu', icon='check', on_click=lambda: _luu_lk()).props('no-caps dense color="primary"').classes('px-4')
+
+                            def _ve_lk():
+                                moc = sel_lk.value == 'moc'
+                                num_lk.set_visibility(sel_lk.value in ('moc', 'deu')); btn_lk_deu.set_visibility(moc); btn_lk_them.set_visibility(moc); hang_lk.set_visibility(moc)
+                                lbl_lk_gc.text = ('Thời gian tính theo video hoàn chỉnh, gõ dạng phút:giây (ví dụ 1:30). Bỏ trống ô "Đến" thì khung hiện tới khi khung kế tiếp bắt đầu, hoặc tới hết video. '
+                                                  'Hai khung trùng giờ thì khung bắt đầu sau nằm trên. Khung không đè lên Intro/Outro.') if moc else 'Mỗi khung hiện 1 lần, không lặp lại trong video.'
+                                hang_lk.clear()
+                                if not moc: return
+                                with hang_lk:
+                                    for h in lk['hang']:
+                                        opts = {f: os.path.basename(f) for f in dict.fromkeys(lk['ds'] + [h['f']])}
+                                        with ui.row().classes('w-full gap-2 items-center flex-nowrap'):
+                                            ui.select(opts, value=h['f'], label='Khung', on_change=lambda e, h=h: h.__setitem__('f', e.value)).props('dark outlined dense').classes('grow basis-0 min-w-0')
+                                            ui.input('Từ', value=h['a'], on_change=lambda e, h=h: h.__setitem__('a', e.value or '')).props('dark outlined dense').classes('w-[90px] shrink-0')
+                                            ui.input('Đến', value=h['b'], on_change=lambda e, h=h: h.__setitem__('b', e.value or '')).props('dark outlined dense').classes('w-[90px] shrink-0')
+                                            ui.button(icon='close', on_click=lambda h=h: _xoa_lk(h)).props('flat round dense size="sm" color="slate-400"')
+
+                            def _xoa_lk(h):
+                                lk['hang'] = [x for x in lk['hang'] if x is not h]; _ve_lk()
+
+                            def _them_lk():
+                                con = [f for f in lk['ds'] if f not in {h['f'] for h in lk['hang']}]
+                                if not con:
+                                    ui.notify('Đã dùng hết các khung. Mỗi khung chỉ hiện 1 lần trong video; muốn thêm mốc hãy nạp thêm khung.', type='info', position='top'); return
+                                a = 0.0
+                                for h in lk['hang']:      # mốc mới nối tiếp sau mốc cuối
+                                    try: a = max(a, giay_tu_chu(h['b']) or ((giay_tu_chu(h['a']) or 0) + float(num_lk.value or 30)))
+                                    except ValueError: pass
+                                lk['hang'].append({'f': con[0], 'a': chu_tu_giay(a), 'b': ''}); _ve_lk()
+
+                            def _dien_nhanh_lk():
+                                n = float(num_lk.value or 30)
+                                lk['hang'] = [{'f': f, 'a': chu_tu_giay(i * n), 'b': ''} for i, f in enumerate(lk['ds'])]; _ve_lk()
+
+                            def mo_lich_khung(d):
+                                """d = None: cài đặt chung cho video thêm sau này; d = 1 video trong hàng đợi: chỉ sửa video đó."""
+                                lich = (d.get('khung_lich') if d else {'kieu': 'moc', 'moc': app_state.get('khung_moc') or []}) or {}
+                                lk['d'] = d
+                                lk['ds'] = list(dict.fromkeys([f for f in app_state.get('ds_khung', []) if os.path.exists(f)] + khung_trong_lich(lich) + ([d['file_khung']] if d and d.get('file_khung') else [])))
+                                if not lk['ds']:
+                                    ui.notify('Hãy nạp khung PNG trước (bấm dấu + ở mục Khung PNG).', type='warning', position='top'); return
+                                lbl_lk.text = f"Khung theo thời điểm • {d['ten_file']}" if d else 'Khung theo thời điểm • áp cho các video thêm vào sau'
+                                lk['hang'] = [{'f': m['f'], 'a': chu_tu_giay(m['a']), 'b': chu_tu_giay(m.get('b'))} for m in sorted(lich.get('moc') or [], key=lambda m: m['a'])]
+                                if not lk['hang']: lk['hang'] = [{'f': lk['ds'][0], 'a': '0:00', 'b': ''}]
+                                num_lk.value = float(lich.get('giay') or app_state.get('khung_giay') or 0) or None
+                                sel_lk_doi.value = lich.get('doi') or app_state.get('khung_doi', 'Mờ dần êm'); num_lk_tg.value = float(lich.get('tg_doi') or app_state.get('khung_tg_doi') or .8)
+                                row_lk_doi.set_visibility(bool(d)); sel_lk.set_visibility(bool(d)); btn_lk_bo.set_visibility(bool(d and d.get('khung_lich')))
+                                sel_lk.value = lich.get('kieu') or 'moc'
+                                _ve_lk(); dlg_khung.open()
+
+                            def _bo_lk():
+                                d = lk['d']; d['file_khung'] = (khung_trong_lich(d.get('khung_lich')) or [''])[0]; d['khung_lich'] = None
+                                dlg_khung.close(); ve_lai_hang_doi()
+
+                            def _luu_lk():
+                                d, kieu = lk['d'], sel_lk.value
+                                if kieu == 'moc':
+                                    moc = []
+                                    for i, h in enumerate(lk['hang'], 1):
+                                        try: a, b = giay_tu_chu(h['a']) or 0.0, giay_tu_chu(h['b'])
+                                        except ValueError:
+                                            ui.notify(f'Dòng {i}: thời gian không đúng. Hãy gõ dạng phút:giây, ví dụ 1:30.', type='warning', position='top'); return
+                                        if b is not None and b <= a:
+                                            ui.notify(f'Dòng {i}: ô "Đến" phải lớn hơn ô "Từ".', type='warning', position='top'); return
+                                        if any(m['f'] == h['f'] for m in moc):
+                                            ui.notify(f'Dòng {i}: khung "{os.path.basename(h["f"])}" đã dùng ở dòng trên. Mỗi khung chỉ hiện 1 lần, hãy chọn khung khác.', type='warning', position='top'); return
+                                        moc.append({'f': h['f'], 'a': a, 'b': b})
+                                    if not moc:
+                                        ui.notify('Chưa có mốc nào. Bấm "Thêm mốc" trước khi lưu.', type='warning', position='top'); return
+                                    lich = {'kieu': 'moc', 'moc': moc}
+                                else: lich = {'kieu': kieu, 'ds': list(lk['ds']), 'giay': float(num_lk.value or 0)}
+                                lich['doi'], lich['tg_doi'] = sel_lk_doi.value or 'Mờ dần êm', float(num_lk_tg.value or .8)
+                                if d is None:
+                                    app_state['khung_moc'] = lich['moc']; _doi_khung_kieu()
+                                else:
+                                    d['khung_lich'], d['file_khung'] = lich, ''
+                                    ve_lai_hang_doi()
+                                dlg_khung.close()
+
+                            _doi_khung_kieu()
                             media_row('Logo kênh (chỉ video nền)', 'logo', 'verified')
                             with ui.row().classes('w-full items-center gap-2 px-1 flex-nowrap'):
                                 ui.select({'tr': 'Trên phải', 'tl': 'Trên trái', 'br': 'Dưới phải', 'bl': 'Dưới trái'}, value=app_state.get('logo_pos', 'tr'), label='Vị trí logo',
@@ -6614,15 +6978,15 @@ def main_page():
                         if tab == 'van_ban':
                             v = _lop_vb()
                             lbl_fx.text = (f"Chữ {fx['vb_i'] + 1}: {MAU_VAN_BAN[v['mau_chu']]['ten']} • Vào: {VB_VAO[v['vao']]} • Lặp: {VB_LAP[v['lap']]} • Ra: {VB_RA[v['ra']]}" if v['chu'].strip() else 'Lớp này chưa có chữ nên sẽ không hiện')
-                            lbl_fx_ghi_chu.text = 'Thêm được tối đa 4 lớp chữ, mỗi lớp có mẫu, hiệu ứng và vị trí riêng. Kéo chấm "Chữ 1", "Chữ 2"... trên khung xem trước để dời chỗ. Khi có chữ, bước cuối phải dựng lại cả video nên lâu hơn.'
+                            lbl_fx_ghi_chu.text = 'Thêm được tối đa 4 lớp chữ, mỗi lớp có mẫu, hiệu ứng và vị trí riêng. Kéo chấm "Chữ 1", "Chữ 2"... trên khung xem trước để dời chỗ. Có Intro/Outro thì chữ chỉ hiện sau khi hết Intro và ẩn trước Outro. Khi có chữ, bước cuối phải dựng lại cả video nên lâu hơn.'
                         elif tab == 'song':
                             lbl_fx.text = f"Đang dùng: {KIEU_SONG[fx['song']]['ten']}" if fx['song'] else 'Chưa dùng nhãn dán nào'
-                            lbl_fx_ghi_chu.text = ('Sóng nhảy theo đúng bài nhạc của từng video; loại có trình phát tự hiện tên bài và tiến độ. Kéo chấm "Sóng" trên khung xem trước để dời chỗ. '
+                            lbl_fx_ghi_chu.text = ('Có Intro/Outro thì sóng chỉ hiện sau khi hết Intro và ẩn trước Outro. Sóng nhảy theo đúng bài nhạc của từng video; loại có trình phát tự hiện tên bài và tiến độ. Kéo chấm "Sóng" trên khung xem trước để dời chỗ. '
                                                    'Khi bật, bước cuối phải dựng lại cả video nên lâu hơn.')
                         elif tab == 'hieu_ung':
                             lbl_fx.text = ('Đang dùng: ' + ', '.join(HIEU_UNG_VIDEO[m][0] for m in fx['hu'])) if fx['hu'] else 'Chưa dùng hiệu ứng nào'
                             lbl_fx_ghi_chu.text = ('Chọn được tối đa 3 hiệu ứng cùng lúc, bấm lại để bỏ. Hiệu ứng không đè lên khung PNG và logo. '
-                                                   'Ba hiệu ứng "theo nhịp" chạy theo nhạc nên phải dựng lại cả video, lâu hơn các loại khác.')
+                                                   'Ba hiệu ứng "theo nhịp" chạy theo nhạc nên phải dựng lại cả video, lâu hơn các loại khác. Không hiệu ứng nào đè lên Intro/Outro.')
                         else:
                             lbl_fx.text = f'Đang dùng: {sel_hieu_ung.value}'
                             lbl_fx_ghi_chu.text = 'Dùng ở chỗ nối giữa các video nền, Intro và Outro. "Ngẫu nhiên" đổi kiểu ở mỗi chỗ nối. Thời gian chuyển chỉnh ở mục Thông số render.'
@@ -7010,6 +7374,10 @@ def main_page():
                             try: so_bat_dau = int(ten_goc[len(prefix_name):])
                             except Exception: co_so = False
 
+                        lich_khung = lay_lich_khung()
+                        if app_state.get('khung_kieu') == 'moc' and app_state.get('ds_khung') and not lich_khung:
+                            ui.notify('Bạn chọn "tự đặt thời điểm" nhưng chưa đặt mốc khung nào. Hãy bấm "Đặt thời điểm từng khung", hoặc đổi cách dùng khung.', type='warning', position='top', timeout=8000)
+                            return
                         ten_da_them = []
                         for idx, ds_v in enumerate(ds_cac_du_an):
                             if co_so: ten = f"{prefix_name}{so_bat_dau + idx}"
@@ -7025,7 +7393,7 @@ def main_page():
                                 "ds_nhac_thuong": app_state['ds_nhac_thuong'].copy(),
                                 "ds_nhac_suno": app_state.get('ds_nhac_suno', []).copy(),
                                 "file_intro": chon_intro_tiep_theo(), "file_outro": app_state.get('file_outro', ""),
-                                "file_khung": chon_khung_tiep_theo(),
+                                "file_khung": "" if lich_khung else chon_khung_tiep_theo(), "khung_lich": copy.deepcopy(lich_khung),
                                 "file_logo": app_state.get('file_logo', ""), "logo_pos": app_state.get('logo_pos', 'tr'), "logo_size": app_state.get('logo_size', 12), "bo_cuc": lay_bo_cuc(), "bc_state": copy.deepcopy(bc_state),
                                 "target_seconds": chon_t_secs(), "output_dir": app_state['output_dir'],
                                 "hieu_ung": sel_hieu_ung.value, "tg_hieu_ung": sel_tg_hieu_ung.value,
@@ -7154,11 +7522,14 @@ def main_page():
 
                     def _pv_cap_nhat_ds_khung():
                         ds = list(app_state.get('ds_khung', []))
-                        if ds != pv_state['ds_khung']:
+                        nhieu = app_state.get('khung_kieu', 'mot') != 'mot' and len(ds) > 1
+                        if ds != pv_state['ds_khung'] or nhieu != pv_state.get('nhieu'):
+                            pv_state['nhieu'] = nhieu
                             pv_state['ds_khung'] = ds
                             opts = {'__none__': 'Không dùng khung'}
+                            if nhieu: opts['__lich__'] = 'Xem lần lượt các khung (lướt nhanh)'
                             for f_ in ds: opts[f_] = os.path.basename(f_)
-                            sel_pv_khung.set_options(opts, value=(ds[0] if ds else '__none__'))
+                            sel_pv_khung.set_options(opts, value=('__lich__' if nhieu else ds[0] if ds else '__none__'))
 
                     def _pv_cap_nhat_ds_video():
                         ds = list(app_state['ds_video'] or app_state.get('video_don') or [])
@@ -7174,12 +7545,15 @@ def main_page():
                         vpath = vids[0] if vids else ''
                         if sel_pv_video.value not in (None, '__first__') and sel_pv_video.value in vids: vpath = sel_pv_video.value
                         khung = '' if sel_pv_khung.value in (None, '__none__') else sel_pv_khung.value
+                        if khung == '__lich__':
+                            lich_ = lay_lich_khung()
+                            khung = {'ds': khung_trong_lich(lich_), 'doi': lich_.get('doi'), 'tg_doi': lich_.get('tg_doi')} if lich_ else (app_state.get('ds_khung') or [''])[0]
                         text = inp_pv.value if cfg else ''
                         bc = lay_bo_cuc()
                         cfg_s, hu = lay_cfg_song(), list(fx['hu'])
                         vb = vb_co_chu(fx['vb'])
                         nhac = _nhac_xem_thu(app_state) if (cfg_s or hu or vb) else ''
-                        sig = (repr(vb), repr(cfg_s), repr(hu), nhac, repr(sorted(cfg.items(), key=lambda kv: str(kv[0]))) if cfg else '', text, vpath, khung,
+                        sig = (repr(vb), repr(cfg_s), repr(hu), nhac, repr(sorted(cfg.items(), key=lambda kv: str(kv[0]))) if cfg else '', text, vpath, repr(khung),
                                app_state.get('file_logo', ''), app_state.get('logo_pos', 'tr'), app_state.get('logo_size', 12), repr(sorted(bc.items())))
                         return sig, (cfg, text, vpath, khung, app_state.get('file_logo', ''), app_state.get('logo_pos', 'tr'), app_state.get('logo_size', 12), bc, 'pv', cfg_s, hu, nhac, vb)
 
@@ -7244,7 +7618,7 @@ def main_page():
                 ui_elements = {}
 
                 def _phu_de(d):
-                    return (f"Thời lượng: {d['target_seconds']//60} phút {d['target_seconds']%60:02d}s • Cân bằng phần cứng{' • Có lyric' if d.get('cfg_loi') else ''}{(' • Khung: ' + os.path.basename(d['file_khung'])) if d.get('file_khung') else ''}{' • Có logo' if d.get('file_logo') else ''}{(' • Chữ: ' + vb_ten_ngan(d['van_ban'])) if d.get('van_ban') else ''}{(' • Sóng: ' + KIEU_SONG[d['cfg_song']['kieu']]['ten']) if d.get('cfg_song') else ''}{(' • Hiệu ứng: ' + ', '.join(HIEU_UNG_VIDEO[m][0] for m in d['hieu_ung_video'])) if d.get('hieu_ung_video') else ''}{(' • Intro: ' + os.path.basename(d['file_intro'])) if d.get('file_intro') else ''}")
+                    return (f"Thời lượng: {d['target_seconds']//60} phút {d['target_seconds']%60:02d}s • Cân bằng phần cứng{' • Có lyric' if d.get('cfg_loi') else ''}{(' • Khung: ' + (mo_ta_lich_khung(d['khung_lich']) if d.get('khung_lich') else os.path.basename(d['file_khung']))) if (d.get('khung_lich') or d.get('file_khung')) else ''}{' • Có logo' if d.get('file_logo') else ''}{(' • Chữ: ' + vb_ten_ngan(d['van_ban'])) if d.get('van_ban') else ''}{(' • Sóng: ' + KIEU_SONG[d['cfg_song']['kieu']]['ten']) if d.get('cfg_song') else ''}{(' • Hiệu ứng: ' + ', '.join(HIEU_UNG_VIDEO[m][0] for m in d['hieu_ung_video'])) if d.get('hieu_ung_video') else ''}{(' • Intro: ' + os.path.basename(d['file_intro'])) if d.get('file_intro') else ''}")
 
                 def dung_pane_hang_doi(i, d):
                     """Ô xem trước riêng của 1 video trong hàng đợi: kéo thả lời / logo / khung, kéo chấm vuông để đổi cỡ."""
@@ -7287,7 +7661,7 @@ def main_page():
                                 if not song0: q_song.disable()
                                 if not cfg0: q_chu.disable()
                                 if not d.get('file_logo'): q_logo.disable()
-                                if not d.get('file_khung'): q_khung.disable()
+                                if not (d.get('file_khung') or d.get('khung_lich')): q_khung.disable()
                             ui.label('Kéo chấm Chữ / Sóng / Lời / Logo / Khung để dời; gõ số vào các ô Cỡ để chỉnh kích thước. Chỉ áp dụng cho video này.').classes('text-[11px] text-slate-500 leading-snug')
                             def _reset_q(dd=d):
                                 dd['bc_state'] = bc_mac_dinh()
@@ -7298,7 +7672,7 @@ def main_page():
                     def _handles_q():
                         cfg = d.get('cfg_loi') or {}
                         return tinh_handles(d['bc_state'], cfg.get('vi_tri', 'duoi'), cfg.get('co_chu', 6.0), bool(cfg),
-                                            d.get('file_logo', ''), d.get('logo_pos', 'tr'), d.get('logo_size', 12), bool(d.get('file_khung')), (d.get('cfg_song') or {}).get('kieu'), d.get('van_ban'))
+                                            d.get('file_logo', ''), d.get('logo_pos', 'tr'), d.get('logo_size', 12), bool(d.get('file_khung') or d.get('khung_lich')), (d.get('cfg_song') or {}).get('kieu'), d.get('van_ban'))
 
                     async def tick_q():
                         if ps['busy']: return
@@ -7308,12 +7682,12 @@ def main_page():
                             vids = d.get('ds_video') or []
                             vpath = vids[0] if vids else ''
                             text = inp_pv.value if cfg else ''
-                            khung = d.get('file_khung', '') or ''
+                            khung = {'ds': khung_trong_lich(d['khung_lich']), 'doi': d['khung_lich'].get('doi'), 'tg_doi': d['khung_lich'].get('tg_doi')} if d.get('khung_lich') else (d.get('file_khung', '') or '')
                             bc = dict(d.get('bo_cuc') or {})
                             cfg_s, hu = d.get('cfg_song'), list(d.get('hieu_ung_video') or [])
                             vb = vb_co_chu(d.get('van_ban'))
                             nhac = _nhac_xem_thu(d) if (cfg_s or hu or vb) else ''
-                            sig = (repr(vb), repr(cfg_s), repr(hu), repr(sorted(cfg.items(), key=lambda kv: str(kv[0]))) if cfg else '', text, vpath, khung, d.get('file_logo', ''),
+                            sig = (repr(vb), repr(cfg_s), repr(hu), repr(sorted(cfg.items(), key=lambda kv: str(kv[0]))) if cfg else '', text, vpath, repr(khung), d.get('file_logo', ''),
                                    d.get('logo_pos', 'tr'), d.get('logo_size', 12), repr(sorted(bc.items())))
                         except Exception:
                             return
@@ -7405,7 +7779,7 @@ def main_page():
                                     pct_lbl = ui.label(f"{int(d.get('progress', 0))}%").classes('text-[10px] font-mono text-slate-400 w-10 text-right')
 
                                 # Cho phép đổi khung riêng từng video (hoặc bỏ khung) trước khi bấm render
-                                if (not app_state.get('is_rendering', False)) and d.get('trang_thai') == 'Chờ xử lý' and (app_state.get('ds_khung') or d.get('file_khung')):
+                                if (not app_state.get('is_rendering', False)) and d.get('trang_thai') == 'Chờ xử lý' and (app_state.get('ds_khung') or d.get('file_khung') or d.get('khung_lich')):
                                     opts_khung = {'__none__': 'Không dùng khung'}
                                     for f_ in app_state.get('ds_khung', []): opts_khung[f_] = os.path.basename(f_)
                                     cur_khung = d.get('file_khung') or '__none__'
@@ -7413,7 +7787,10 @@ def main_page():
                                     def _doi_khung(e, dd=d, sl=sub_lbl):
                                         dd['file_khung'] = '' if e.value == '__none__' else e.value
                                         sl.text = _phu_de(dd)
-                                    ui.select(opts_khung, value=cur_khung, label='Khung của video này', on_change=_doi_khung).props('dark outlined dense').classes('w-full')
+                                    with ui.row().classes('w-full gap-2 items-center flex-nowrap'):
+                                        if d.get('khung_lich'): ui.label('Nhiều khung: ' + mo_ta_lich_khung(d['khung_lich'])).classes('grow min-w-0 truncate text-[12px] text-cyan-300')
+                                        else: ui.select(opts_khung, value=cur_khung, label='Khung của video này', on_change=_doi_khung).props('dark outlined dense').classes('grow min-w-0')
+                                        ui.button('Sửa thời điểm khung' if d.get('khung_lich') else 'Nhiều khung', icon='schedule', on_click=lambda dd=d: mo_lich_khung(dd)).props('outline no-caps dense size="sm" color="primary"').classes('shrink-0 border-[#334155] px-2')
                                 if (not app_state.get('is_rendering', False)) and d.get('trang_thai') == 'Chờ xử lý':
                                     dung_chon_intro_hang_doi(d, sub_lbl)
                                 if (not app_state.get('is_rendering', False)) and d.get('trang_thai') == 'Chờ xử lý':
@@ -7473,7 +7850,7 @@ def main_page():
                                     file_khung=du_an.get("file_khung", ""), che_do_video=du_an.get("che_do_video", "gop"),
                                     cfg_loi=du_an.get("cfg_loi"), ds_nhac_chuan=du_an.get("ds_nhac_chuan", []),
                                     file_logo=du_an.get("file_logo", ""), logo_pos=du_an.get("logo_pos", "tr"), logo_size=du_an.get("logo_size", 12), bo_cuc=du_an.get("bo_cuc"),
-                                    cfg_song=du_an.get("cfg_song"), hieu_ung_video=du_an.get("hieu_ung_video"), van_ban=du_an.get("van_ban")
+                                    cfg_song=du_an.get("cfg_song"), hieu_ung_video=du_an.get("hieu_ung_video"), van_ban=du_an.get("van_ban"), khung_lich=du_an.get("khung_lich")
                                 )
                                 futures.append(future)
                             
