@@ -196,6 +196,15 @@ if missing_packages:
 # =========================================================================
 # 4. LÕI PHẦN MỀM CHÍNH 
 # =========================================================================
+if len(sys.argv) >= 3 and sys.argv[1] == "--khuc":      # tiến trình phụ dựng 1 khúc video: không cần giao diện -> thay bằng bản rỗng để mở nhanh, nhẹ RAM
+    class _Rong(type(os)):
+        def __getattr__(self, n):
+            if n.startswith('__'): raise AttributeError(n)
+            return _Rong(n)
+        def __call__(self, *a, **k): return self
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+    for _n in ('moviepy', 'moviepy.video', 'moviepy.video.fx', 'nicegui'): sys.modules[_n] = _Rong(_n); sys.modules[_n].__path__ = []
 try:
     from moviepy import VideoFileClip, AudioFileClip, concatenate_audioclips, concatenate_videoclips
     from moviepy.video.fx import CrossFadeIn, FadeIn, FadeOut, MultiplySpeed
@@ -895,6 +904,8 @@ def _siet_moc_theo_giong(lines, audio, nhan=""):
     if not sp:
         return lines
     n = _sua_chu_dau_cuoi(lines, sp)
+    try: _VAD_LAST['sp'] = _do_giong(audio); _ngan_dai(lines, sp)
+    except Exception: pass
     print(f"🎯 [{nhan}] Đã canh lại đầu / cuối câu theo giọng hát thật ({n} chỗ), các chữ ở giữa giữ đúng mốc AI nghe được.")
     return lines
 
@@ -952,18 +963,27 @@ def _nhan_dien_whisper(song_path, ngon_ngu, model_size, nhan, on_pct=None, task=
         try:
             # Thử GPU NVIDIA trước (large-v3 chạy trên CPU rất chậm); thử chạy 1 đoạn câm ngắn để chắc chắn CUDA/cuDNN dùng được
             import numpy as _np
-            m_gpu = _tao_model("cuda", "float16")
-            list(m_gpu.transcribe(_np.zeros(16000, dtype=_np.float32), beam_size=1)[0])
+            for _kieu in ("float16", "int8_float16", "int8"):      # card ít bộ nhớ (4 GB) hoặc đời cũ: thử bản nén nhẹ hơn trước khi rơi về CPU
+                try:
+                    m_gpu = _tao_model("cuda", _kieu)
+                    list(m_gpu.transcribe(_np.zeros(16000, dtype=_np.float32), beam_size=1)[0])
+                    break
+                except Exception as _eg:
+                    m_gpu = None
+                    if _kieu == "int8" or not re.search(r"memory|float16|compute type", str(_eg), re.I): raise
             model = m_gpu
-            print(f"🚀 [{nhan}] Whisper '{model_size}' đang chạy bằng GPU (CUDA, float16)")
+            print(f"🚀 [{nhan}] Whisper '{model_size}' đang chạy bằng GPU (CUDA, {_kieu})")
         except Exception as _e:
             loi_gpu = _e
+            _thay = _ai_co_gpu(); _GPU_AI['ok'] = False; _GPU_AI['ly_do'] = _ly_do_card(_e)
+            print(f"🖥️ [{nhan}] AI chưa chạy được bằng card: {_GPU_AI['ly_do']}")
             print(f"ℹ️ [{nhan}] Không dùng được GPU cho Whisper ({str(_e)[:120]})" + (" -> DỪNG vì đang bật 'Ép chạy GPU'" if ep_gpu else " -> chạy bằng CPU (large-v3 sẽ khá chậm)"))
             model = None
         if model is None and ep_gpu:
-            raise RuntimeError(f"Đang bật ÉP GPU nhưng không dùng được GPU cho Whisper: {str(loi_gpu)[:160]}. "
+            raise RuntimeError(f"Đang bật ÉP GPU nhưng không dùng được: {_GPU_AI['ly_do'][:200]}. "
                                "Kiểm tra: máy có card NVIDIA + driver mới, và cài bản faster-whisper/ctranslate2 hỗ trợ CUDA (pip install -U faster-whisper). "
                                "App KHÔNG tự chạy CPU ở chế độ này. Muốn chạy CPU thì tắt 'Ép chạy bằng GPU'.")
+        if model is None and _thay and model_size.startswith('large') and 'turbo' not in model_size: raise _DoiCachCPU()
         if model is None:
             try:
                 model = _tao_model("cpu", "int8", cpu_threads=min(8, os.cpu_count() or 4))
@@ -980,7 +1000,7 @@ def _nhan_dien_whisper(song_path, ngon_ngu, model_size, nhan, on_pct=None, task=
     # và KHÔNG dùng hallucination_silence_threshold (tham số này từng làm mất câu hát sau quãng nhạc dài).
     kw = dict(language=None if ngon_ngu == 'auto' else ngon_ngu, task=task,
               word_timestamps=WHISPER_WORD_TS, condition_on_previous_text=False, beam_size=5,
-              vad_filter=True, vad_parameters=dict(threshold=0.3, min_silence_duration_ms=250, speech_pad_ms=500),
+              vad_filter=True, vad_parameters=dict(threshold=0.2, min_silence_duration_ms=500, speech_pad_ms=600),
               no_speech_threshold=None, log_prob_threshold=-1.2, compression_ratio_threshold=2.4)
     try:      # bài có đoạn dạo dài / nói đầu bài: nghe nhiều đoạn rồi mới kết luận ngôn ngữ (bản faster-whisper cũ chưa có thì bỏ qua)
         import inspect
@@ -998,7 +1018,7 @@ def _nhan_dien_whisper(song_path, ngon_ngu, model_size, nhan, on_pct=None, task=
     # Khi dịch, lời ra là tiếng Anh nên không áp giới hạn chữ CJK theo ngôn ngữ nguồn
     lines = _segs_thanh_dong(segs, total, 'en' if task == 'translate' else ngon_ngu, 'en' if task == 'translate' else getattr(info, 'language', ''), on_pct)
     if task == 'transcribe':
-        try: lines = _nghe_lai_cho_trong(model, audio, lines, kw, getattr(info, 'language', None), nhan)
+        try: lines = _nghe_lai_cho_trong(lambda d: model.transcribe(d, **{**{k: v for k, v in kw.items() if k not in ('vad_parameters', 'language_detection_segments')}, 'vad_filter': False, 'language': getattr(info, 'language', None)})[0], audio, lines, getattr(info, 'language', None), nhan)
         except Exception as e: print(f"ℹ️ [{nhan}] Bỏ qua bước nghe lại quãng trống: {str(e)[:120]}")
     return _siet_moc_theo_giong(lines, audio, nhan)
 
@@ -1017,7 +1037,8 @@ def _segs_thanh_dong(segs, total, ngon_ngu, ngon_ngu_that, on_pct=None):
         nsp, alp = (getattr(seg, 'no_speech_prob', 0) or 0), (getattr(seg, 'avg_logprob', 0) or 0)
         if nsp > 0.95 and alp < -1.5:
             continue
-        if (getattr(seg, 'compression_ratio', 0) or 0) > 3.4:
+        ps = [float(getattr(w, 'probability', None) or 0) for w in (getattr(seg, 'words', None) or [])]      # 'la la la', 'yeah yeah' hát lặp thật thì AI nghe chắc từng chữ -> giữ
+        if (getattr(seg, 'compression_ratio', 0) or 0) > 3.4 and not (ps and sum(ps) / len(ps) > .55):
             continue
         if _la_chu_ao_giac(seg.text or '', nsp, alp):
             continue
@@ -1100,6 +1121,15 @@ def _nhan_dien_openai_whisper(song_path, ngon_ngu, model_size, nhan, on_pct=None
                        no_speech_prob=sg.get('no_speech_prob', 0), avg_logprob=sg.get('avg_logprob', 0),
                        compression_ratio=sg.get('compression_ratio', 0)))
     out = _segs_thanh_dong(segs, 0, 'en' if task == 'translate' else ngon_ngu, 'en' if task == 'translate' else lang, None)
+    if task == 'transcribe':
+        def _nghe(d):
+            k3 = dict(kw, language=lang if lang != '?' else None); kq = []
+            for sg in model.transcribe(d, **k3).get('segments', []):
+                ws = [NS(word=w.get('word', ''), start=w.get('start'), end=w.get('end'), probability=w.get('probability')) for w in (sg.get('words') or [])]
+                kq.append(NS(text=sg.get('text', ''), start=sg.get('start', 0.0), end=sg.get('end', 0.0), words=ws, no_speech_prob=sg.get('no_speech_prob', 0), avg_logprob=sg.get('avg_logprob', 0), compression_ratio=sg.get('compression_ratio', 0)))
+            return kq
+        try: out = _nghe_lai_cho_trong(_nghe, audio, out, lang, nhan)
+        except Exception as e: print(f"ℹ️ [{nhan}] Bỏ qua bước nghe lại quãng trống: {str(e)[:120]}")
     out = _siet_moc_theo_giong(out, audio, nhan)
     if on_pct: on_pct(100.0)
     return out
@@ -1282,8 +1312,18 @@ def _xoa_loi_cu_cua_app(song_path, suffixes, cfg, nhan):
                 print(f"⚠️ [{nhan}] Không xoá được file lời cũ '{os.path.basename(f)}': {str(e)[:100]}")
 
 def _goi_whisper(song_path, cfg, ngon_ngu, nhan, on_pct, task, tt=None):
+    _VAD_LAST.pop('sp', None)
+    if task == 'transcribe' and not cfg.get('ep_gpu') and not _ai_co_gpu():
+        try: co = _loi_san_theo_gio(song_path, cfg, nhan)
+        except Exception as e: co = None; print(f"ℹ️ [{nhan}] Bỏ qua lời có sẵn: {str(e)[:120]}")
+        if co: return co
+        if cfg.get('cpu_nhanh', True) and cfg.get('model', 'large-v3') in ('large-v3', 'large-v2', 'large'):
+            print(f"🐢 [{nhan}] AI không chạy bằng card được -> tự dùng model nhanh large-v3-turbo thay cho {cfg.get('model', 'large-v3')} (lần đầu phải tải khoảng 1,6 GB).")
+            try: return _goi_whisper(song_path, dict(cfg, model='large-v3-turbo', cpu_nhanh=False), ngon_ngu, nhan, on_pct, task, tt)
+            except Exception as e: print(f"ℹ️ [{nhan}] Không dùng được large-v3-turbo ({str(e)[:100]}) -> dùng {cfg.get('model', 'large-v3')}, sẽ lâu hơn nhiều.")
     ham = _nhan_dien_openai_whisper if cfg.get('engine') == 'openai' else _nhan_dien_whisper
-    lines = ham(song_path, ngon_ngu, cfg.get('model', 'large-v3'), nhan, on_pct, task=task, ep_gpu=bool(cfg.get('ep_gpu')), tt=tt)
+    try: lines = ham(song_path, ngon_ngu, cfg.get('model', 'large-v3'), nhan, on_pct, task=task, ep_gpu=bool(cfg.get('ep_gpu')), tt=tt)
+    except _DoiCachCPU: return _goi_whisper(song_path, cfg, ngon_ngu, nhan, on_pct, task, tt)      # lần này đã biết card không chạy được
     if task == 'transcribe':
         try:
             moi = _ap_loi_chuan(song_path, lines, nhan)
@@ -1293,6 +1333,8 @@ def _goi_whisper(song_path, cfg, ngon_ngu, nhan, on_pct, task, tt=None):
                     moi = lines; n = _bau_diep_khuc(lines)
                     if n: print(f"🗳️ [{nhan}] Đối chiếu các lần hát điệp khúc: sửa {n} chữ nghe chưa rõ.")
             lines = moi
+            con = _cho_chua_co_loi(lines, _VAD_LAST.get('sp') or [])
+            if con: print(f"🔎 [{nhan}] '{os.path.basename(song_path)}': còn {len(con)} chỗ nghe như có giọng mà chưa có lời: " + ', '.join(f"{int(a // 60)}:{int(a % 60):02d}-{int(b_ // 60)}:{int(b_ % 60):02d}" for a, b_ in con[:8]) + ". Nếu đúng là có hát, hãy bấm 'Dán lời chuẩn' cho bài này.")
         except Exception as e: print(f"⚠️ [{nhan}] Không ghép được lời chuẩn, dùng lời AI nghe: {str(e)[:150]}")
     return lines
 
@@ -1582,7 +1624,20 @@ def _chia_deu(tu, s, e):
     for t, w in zip(tu, ts): out.append([cur, cur + (e - s) * w / tong, t]); cur = out[-1][1]
     return out
 
-def ghep_loi_chuan(chuan, ai_lines, _sau=0):
+def _rai_theo_giong(tu, g):
+    """Rải các chữ lần lượt lên những quãng có giọng hát g = [(đầu, cuối)], nhảy qua chỗ nghỉ. Hát chậm nhất 0,9 giây / chữ."""
+    tong = sum(e - s for s, e in g); can = min(tong, .9 * len(tu)); q = _chia_deu(tu, 0, can)
+    def that(x):
+        for s, e in g:
+            if x <= e - s + 1e-6: return s + x
+            x -= e - s
+        return g[-1][1]
+    out = []
+    for a, b_, t in q:
+        s = that(a + 1e-4); out.append([s, max(s + .05, min(that(b_), s + (b_ - a) + .01)), t])
+    return out
+
+def ghep_loi_chuan(chuan, ai_lines, _sau=0, giong=None):
     """Giữ CHỮ + cách xuống dòng của lời chuẩn, lấy GIỜ từ các chữ AI nghe được. Điệp khúc hát lại mà lời chỉ ghi 1 lần vẫn được ghép.
     Trả về (các câu, tỉ lệ khớp 0..1, số câu phải bỏ vì không nghe thấy trong bài)."""
     ai = [w for L in ai_lines for w in _be_tu_cjk(L)]
@@ -1617,9 +1672,16 @@ def ghep_loi_chuan(chuan, ai_lines, _sau=0):
             j = i
             while j < len(chuan) and j not in dat: j += 1
             run = chuan[i:j]; so = sum(len(L) for L in run)
-            a = out[ds.index(i - 1)][-1][1] + .1 if (i - 1) in dat else None; c = out[ds.index(j)][0][0] - .1 if j in dat else None
-            if a is not None and c is not None and .16 * so <= c - a <= max(4.0, 1.3 * so):
-                e = min(c, a + .42 * so + .3 * len(run)); moc = _chia_deu([t for L in run for t in L], a, e); z = 0
+            a = out[ds.index(i - 1)][-1][1] + .1 if (i - 1) in dat else (0.0 if i == 0 else None); c = out[ds.index(j)][0][0] - .1 if j in dat else (1e9 if j >= len(chuan) else None); e = None
+            if a is not None and c is not None and c - a >= .16 * so:
+                g = [(max(s, a), min(z_, c)) for s, z_ in (giong or []) if min(z_, c) - max(s, a) > .3]
+                if g and sum(z_ - s for s, z_ in g) >= .2 * so:       # có giọng hát trong quãng trống này -> đặt lời đúng vào các đoạn có giọng
+                    if j >= len(chuan) or i == 0: g = g[-40:] if i == 0 else g[:40]
+                    e = True; moc = _rai_theo_giong([t for L in run for t in L], g)
+                elif 0 < i and j < len(chuan) and c - a <= max(4.0, 1.3 * so):
+                    e = min(c, a + .42 * so + .3 * len(run)); moc = _chia_deu([t for L in run for t in L], a, e)
+            if e:
+                z = 0
                 for L in run: them.append(moc[z:z + len(L)]); z += len(L)
             else: bo += len(run)
             i = j
@@ -1647,7 +1709,7 @@ def _ap_loi_chuan(song_path, lines, nhan):
     if not p or not lines: return lines
     chuan = doc_loi_chuan(_doc_text_file(p))
     if len(chuan) < 2: return lines
-    moi, tl, bo = ghep_loi_chuan(chuan, lines)
+    moi, tl, bo = ghep_loi_chuan(chuan, lines, giong=_VAD_LAST.get('sp'))
     if tl < .35 or not moi:
         print(f"⚠️ [{nhan}] File '{os.path.basename(p)}' chỉ khớp {tl:.0%} với giọng hát nghe được (nhầm bài / không phải lời?) -> vẫn dùng lời AI nghe.")
         return lines
@@ -1673,7 +1735,7 @@ def _doc_the_nhac(path):
         elif '=' in d and not d.startswith((';', '[')): khoa, v = d.split('=', 1); khoa = khoa.strip().lower(); out[khoa] = v
     return {k: re.sub(r'\\(.)', r'\1', v) for k, v in out.items()}
 
-_RE_RAC_TEN = re.compile(r'[\(\[【][^)\]】]*(official|lyric|video|audio|mv|m/v|remaster|live|karaoke|cover|hd|4k|feat|ft\.|version|ver\.|visualizer|suno|lời)[^)\]】]*[\)\]】]|\b(official (music )?(video|audio)|lyrics? video|music video|lyrics|karaoke|320 ?kbps|128 ?kbps|mp3|hq|suno)\b', re.I)
+_RE_RAC_TEN = re.compile(r'[\(\[【][^)\]】]*(official|lyric|video|audio|mv|m/v|remaster|live|karaoke|cover|hd|4k|feat|ft\.|version|ver\.|visualizer|suno|lời)[^)\]】]*[\)\]】]|\b(official (music )?(video|audio)|lyrics? video|music video|lyrics|karaoke|320 ?kbps|128 ?kbps|mp3|hq|suno|v\d{1,2}|final|copy|ver ?\d+)\b', re.I)
 
 def _ten_de_tim(path, the):
     """Các cặp (tên bài, ca sĩ) để tìm lời, đáng tin nhất đứng trước."""
@@ -1684,10 +1746,89 @@ def _ten_de_tim(path, the):
         if len(_bo_dau(a)) >= 2 and not re.fullmatch(r'(track|bài|bai|song|audio|untitled|nhac|nhạc)?\s*\d*', a, re.I) and (a, b_) not in ds: ds.append((a, b_))
     if the.get('title'): them(the['title'], the.get('artist', ''))
     ten = _ten_bai_dep(path); ph = [x for x in re.split(r'\s+[-–—|~]\s+|\s*[|]\s*', don(ten)) if x.strip()]
+    mb = re.match(r'(.+?)\s+by\s+(.+)$', don(ten), re.I)
+    if mb: them(mb.group(1), re.split(r'\s+[-–—|~]\s+', mb.group(2))[0])
     if len(ph) >= 2: them(ph[1], ph[0]); them(ph[0], ph[1])
     them(' '.join(ph) if ph else ten)
     if len(ph) >= 2: them(ph[0]); them(ph[1])
     return ds[:5]
+
+_GPU_AI = {'ok': None, 'ly_do': '', 'card': None}
+class _DoiCachCPU(Exception):
+    """Card có mà không chạy được AI -> quay ra dùng cách nhanh cho CPU thay vì nghe bằng model nặng."""
+
+def _xem_card():
+    """{'nv': [(tên, driver, MB bộ nhớ)], 'khac': [tên card khác]} của máy này."""
+    if _GPU_AI['card'] is None:
+        flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0; nv, khac = [], []
+        def chay(c): return subprocess.run(c, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, creationflags=flags, timeout=25).stdout.decode('utf-8', 'ignore')
+        for exe in ('nvidia-smi', os.path.join(os.environ.get('SystemRoot', r'C:\Windows'), 'System32', 'nvidia-smi.exe')):
+            try:
+                for d in chay([exe, '--query-gpu=name,driver_version,memory.total', '--format=csv,noheader,nounits']).splitlines():
+                    p = [x.strip() for x in d.split(',')]
+                    if len(p) == 3 and re.match(r'\d+', p[2]): nv.append((p[0], p[1], int(float(p[2]))))
+                if nv: break
+            except Exception: pass
+        if os.name == 'nt':
+            try: khac = [x.strip() for x in chay(['powershell', '-NoProfile', '-Command', '(Get-CimInstance Win32_VideoController).Name']).splitlines() if x.strip()]
+            except Exception: pass
+        _GPU_AI['card'] = {'nv': nv, 'khac': [x for x in khac if x not in [n[0] for n in nv]]}
+    return _GPU_AI['card']
+
+def _ly_do_card(loi=''):
+    """Giải thích bằng tiếng Việt vì sao AI không chạy được bằng card."""
+    c = _xem_card(); l = str(loi).lower()
+    if not c['nv']:
+        ds = [x for x in c['khac'] if not re.search('basic|remote|virtual|parsec|idd', x, re.I)]
+        if any('nvidia' in x.lower() for x in ds): return f"máy có {[x for x in ds if 'nvidia' in x.lower()][0]} nhưng driver chưa chạy được -> cài lại driver từ trang nvidia.com rồi khởi động lại máy"
+        return (f"card của máy là {', '.join(ds)}, không phải NVIDIA; AI nghe lời chỉ chạy được bằng card NVIDIA" if ds else "không tìm thấy card NVIDIA")
+    ten, drv, mb = c['nv'][0]
+    try: so = int(drv.split('.')[0])
+    except Exception: so = 999
+    if so < 528: return f"driver của {ten} quá cũ (bản {drv}, cần từ 528 trở lên) -> cập nhật driver từ nvidia.com rồi khởi động lại máy"
+    if 'memory' in l: return f"{ten} chỉ có {mb / 1024:.0f} GB bộ nhớ, không đủ cho model đang chọn -> đóng bớt app khác hoặc chọn large-v3-turbo"
+    if re.search(r'dll|cublas|cudnn|library|\.so', l): return f"máy có {ten} nhưng bản app này thiếu thư viện CUDA -> cài lại app bằng Setup.exe đầy đủ (chỉ chép renvideo.pyw là không đủ)"
+    if re.search(r'compute type|no kernel|architecture|not support', l): return f"{ten} đời quá cũ, hoặc quá mới so với thư viện trong app -> build lại app để lấy thư viện mới"
+    return f"máy có {ten} (driver {drv}) nhưng AI báo lỗi: {str(loi)[:140] or 'thư viện AI không thấy card'}"
+
+def bao_tinh_trang_card():
+    if _GPU_AI.get('da_bao'): return
+    _GPU_AI['da_bao'] = True; c = _xem_card()
+    print("🖥️ Card của máy: " + (', '.join([f"{n} {mb / 1024:.0f} GB, driver {d}" for n, d, mb in c['nv']] + c['khac']) or 'không tìm thấy'))
+    print("🖥️ Nén video: " + ("bằng card NVIDIA ✅" if _co_nvenc() else "bằng CPU") + " • AI nghe lời: " + ("thấy card NVIDIA, sẽ thử chạy bằng card" if _ai_co_gpu() else f"bằng CPU, vì {_ly_do_card()}"))
+def _ai_co_gpu():
+    """Máy có chạy AI nghe lời bằng card NVIDIA được không (chỉ dò 1 lần)."""
+    if _GPU_AI['ok'] is None:
+        try:
+            import ctranslate2
+            _GPU_AI['ok'] = ctranslate2.get_cuda_device_count() > 0
+        except Exception: _GPU_AI['ok'] = False
+        if not _GPU_AI['ok'] and not _GPU_AI['ly_do']: _GPU_AI['ly_do'] = _ly_do_card()
+    return _GPU_AI['ok']
+
+def _loi_san_theo_gio(song_path, cfg, nhan):
+    """Máy không có card: bài có sẵn trong kho lời, ĐÚNG tên bài + ca sĩ + độ dài (lệch không quá 2 giây) và có mốc giờ từng câu
+    -> dùng luôn, khỏi chờ AI nghe (vài giây thay vì vài phút). Không chắc chắn thì trả None để AI nghe như thường."""
+    if not cfg.get('tim_mang', True) or not cfg.get('cpu_nhanh', True) or tim_loi_chuan(song_path): return None
+    the = _doc_the_nhac(song_path); dai = do_dai_chinh_xac(song_path)
+    ten_day = _bo_dau(os.path.basename(song_path) + ' ' + the.get('title', '') + ' ' + the.get('artist', '')); tot = None
+    try:
+        for ten, cs in _ten_de_tim(song_path, the):
+            for x in _tai_lrclib(ten, cs):
+                if not isinstance(x, dict) or x.get('instrumental') or not x.get('syncedLyrics'): continue
+                d = abs(float(x.get('duration') or 0) - dai); t = _bo_dau(re.sub(r'[\(\[].*?[\)\]]|\s-\s.*$', '', x.get('trackName') or '')); c = _bo_dau(re.split(r',|&| feat| ft', x.get('artistName') or '')[0])
+                if d <= 2 and len(t) >= 3 and len(c) >= 3 and t in ten_day and c in ten_day and (tot is None or d < tot[0]): tot = (d, x)
+            if tot: break
+    except Exception as e:
+        print(f"ℹ️ [{nhan}] Không tra được kho lời LRCLIB ({str(e)[:80]})."); return None
+    if not tot: return None
+    goc = [L for L in parse_lrc(tot[1]['syncedLyrics']) if L]; out = []
+    for i, L in enumerate(goc):
+        tu = [x[2] for x in _be_tu_cjk(L)]; s = L[0][0]; nx = goc[i + 1][0][0] if i + 1 < len(goc) else dai
+        if tu and nx - s > .2 and s < dai: out.append(_chia_deu(tu, s, min(nx - .05, s + .5 * len(tu) + .8, dai)))
+    if len(out) < 4: return None
+    print(f"⚡ [{nhan}] AI không chạy bằng card được: dùng ngay lời có sẵn mốc giờ '{tot[1].get('trackName')}' - {tot[1].get('artistName')} ({len(out)} câu, độ dài lệch {tot[0]:.1f} giây), khỏi chờ AI nghe.")
+    return out
 
 _LOI_MANG_NHO, _MANG_HONG = {}, set()      # _MANG_HONG: bài không tra được vì lỗi mạng -> lần render sau tự tra lại
 def _tai_lrclib(ten, ca_si):
@@ -1728,7 +1869,7 @@ def _tim_loi_that(song_path, ai, cfg, nhan):
         if k.startswith('lyrics') or k in ('unsyncedlyrics', 'unsynced lyrics', 'syncedlyrics'):
             ch = doc_loi_chuan(v)
             if len(ch) >= 2:
-                moi, tl, bo = ghep_loi_chuan(ch, ai)
+                moi, tl, bo = ghep_loi_chuan(ch, ai, giong=_VAD_LAST.get('sp'))
                 if tl >= .35 and moi:
                     print(f"📝 [{nhan}] Dùng LỜI GẮN SẴN trong file nhạc: {len(moi)} câu, khớp {tl:.0%} với giọng hát."); return moi
     if not cfg.get('tim_mang', True): return None
@@ -1749,7 +1890,7 @@ def _tim_loi_that(song_path, ai, cfg, nhan):
     for d, x, t in sorted(ung, key=lambda u: u[0])[:12]:
         ch = doc_loi_chuan(t); dau = _bo_dau(''.join(w for L in ch for w in L))
         if len(ch) < 3 or dau in xem: continue
-        xem.add(dau); moi, tl, bo = ghep_loi_chuan(ch, ai)
+        xem.add(dau); moi, tl, bo = ghep_loi_chuan(ch, ai, giong=_VAD_LAST.get('sp'))
         phu = sum(len(L) for L in moi) / float(max(1, so_tu))
         if moi and tl >= (.35 if d <= 3 else .5) and phu > .5 and (tot is None or tl > tot[0] + .02): tot = (tl, moi, x)
         if tot and tot[0] > .85: break
@@ -1781,24 +1922,50 @@ def _bau_diep_khuc(lines):
         lines[i][x][2] = (t[:1].upper() + t[1:] if c[:1].isupper() else (t if t[:2].isupper() or t == 'I' else t[:1].lower() + t[1:])) + duoi; n.add((i, x))
     return len(n)
 
-def _nghe_lai_cho_trong(model, audio, lines, kw, lang, nhan):
-    """Quãng dài không có lời mà vẫn dò thấy giọng: nghe lại riêng quãng đó (không qua bộ lọc giọng), chỉ nhận khi AI chắc chắn."""
+def _do_giong(audio, nguong=.15):
+    """Các quãng có giọng người, dò ở mức RẤT NHẠY (giọng nhỏ, nhạc nền lớn vẫn bắt)."""
     from faster_whisper.vad import get_speech_timestamps, VadOptions
-    tong = len(audio) / 16000.0; moc = [0.0] + [x for L in lines for x in (L[0][0], L[-1][1])] + [tong]; them, tg = [], 0.0
+    ts = get_speech_timestamps(audio, VadOptions(threshold=nguong, min_speech_duration_ms=200, min_silence_duration_ms=400, speech_pad_ms=80))
+    return [(x['start'] / 16000.0, x['end'] / 16000.0) for x in ts]
+
+def _nghe_lai_cho_trong(nghe, audio, lines, lang, nhan):
+    """MỌI quãng trống từ 3,5 giây đều được nghe lại riêng, không qua bộ lọc giọng. nghe(doan) -> list đoạn lời của AI.
+    Dò thấy giọng hát thì nhận dễ hơn và thử 2 lần (lần 2 nghe kèm vài giây trước / sau); không thấy giọng thì AI phải rất chắc mới nhận (tránh bịa chữ lúc nhạc dạo)."""
+    tong = len(audio) / 16000.0
+    try: sp = _do_giong(audio)
+    except Exception: sp = []
+    moc = [0.0] + [x for L in sorted(lines, key=lambda L: L[0][0]) for x in (L[0][0], L[-1][1])] + [tong]; them = []
     for a, b_ in zip(moc[::2], moc[1::2]):
-        if b_ - a < 5 or tg > tong * .5: continue
-        doan = audio[int(max(0, a - .1) * 16000):int((b_ + .1) * 16000)]; a = max(0, a - .1)
-        ts = get_speech_timestamps(doan, VadOptions(threshold=.2, min_speech_duration_ms=200, min_silence_duration_ms=400, speech_pad_ms=100))
-        if sum(t['end'] - t['start'] for t in ts) < 16000: continue
-        tg += b_ - a; k2 = dict(kw, vad_filter=False, language=lang); k2.pop('vad_parameters', None); k2.pop('language_detection_segments', None)
-        segs, _ = model.transcribe(doan, **k2)
-        tot = [s for s in segs if (s.avg_logprob or 0) > -.7 and (s.no_speech_prob or 0) < .6 and (s.compression_ratio or 0) < 2.2]
-        for L in _segs_thanh_dong(tot, 0, lang, lang):
-            if len(L) < 3 or sum(getattr(w, 'p', 0) for w in L) / len(L) < .55: continue
-            for w in L: w[0] += a; w[1] += a
-            them.append(L)
+        if b_ - a < 3.5: continue
+        co = sum(max(0, min(e, b_) - max(s, a)) for s, e in sp) >= .8; duoc = []
+        for dem in ((.1, 2.5) if co else (.1,)):
+            x, y = max(0.0, a - dem), min(tong, b_ + dem); segs = list(nghe(audio[int(x * 16000):int(y * 16000)]))
+            tot = [s for s in segs if (s.avg_logprob or 0) > (-1.0 if co else -.55) and ((s.no_speech_prob or 0) < (.85 if co else .4))]
+            for L in _segs_thanh_dong(tot, 0, lang, lang):
+                for w in L: w[0] += x; w[1] += x
+                L = [w for w in L if a - .15 <= (w[0] + w[1]) / 2 <= b_ + .15]
+                if len(L) < (2 if co else 3) or sum(getattr(w, 'p', 0) for w in L) / len(L) < (.4 if co else .65): continue
+                duoc.append(L)
+            if duoc: break
+        them += duoc
     if them: print(f"👂 [{nhan}] Nghe lại các quãng trống: tìm thêm được {len(them)} câu hát bị sót.")
     return sorted(lines + them, key=lambda L: L[0][0])
+
+def _ngan_dai(lines, sp):
+    """Ca sĩ ngân chữ cuối: giữ chữ tới khi hết giọng (tối đa thêm 3 giây, không lấn câu sau)."""
+    for i, L in enumerate(lines):
+        e = L[-1][1]; nx = lines[i + 1][0][0] - .05 if i + 1 < len(lines) else 1e9
+        for x, y in sp:
+            if x <= e + .1 and y > e + .25: L[-1][1] = max(e, min(y, e + 3.0, nx)); break
+
+def _cho_chua_co_loi(lines, sp):
+    out = []
+    for s, e in sp:
+        for L in lines:
+            if L[0][0] - .6 <= s < L[-1][1] + .6: s = L[-1][1] + .6
+        nx = min([L[0][0] for L in lines if L[0][0] > s] or [1e9]); e = min(e, nx)
+        if e - s >= 2.0: out.append((s, e))
+    return out
 
 # ---------- nhớ mốc từng chữ + nhận biết file lời bạn đã sửa ----------
 def _file_moc_chu(srt):
@@ -1844,7 +2011,7 @@ def _meta_loi(song_path, cfg, ngon_ngu, task='transcribe', ghi=False):
     try: st = os.stat(song_path); aud = f"{st.st_size}-{int(st.st_mtime)}"
     except Exception: aud = '0'
     p = tim_loi_chuan(song_path); txt = hashlib.md5(open(p, 'rb').read()).hexdigest()[:8] if p else '0'
-    return f"lang={ngon_ngu} model={cfg.get('model', 'large-v3')} engine={cfg.get('engine', 'faster')} task={task} aud={aud} txt={txt} mang={'hong' if ghi and song_path in _MANG_HONG else int(bool(cfg.get('tim_mang', True)))} bo=2 vad=1"
+    return f"lang={ngon_ngu} model={cfg.get('model', 'large-v3')} engine={cfg.get('engine', 'faster')} task={task} nhanh={int(bool(cfg.get('cpu_nhanh', True)) and not cfg.get('ep_gpu') and not _ai_co_gpu())} aud={aud} txt={txt} mang={'hong' if ghi and song_path in _MANG_HONG else int(bool(cfg.get('tim_mang', True)))} bo=3 vad=1"
 
 # ---------- phần nhìn: chữ sáng theo giọng + bố cục nhiều dòng ----------
 BO_CUC_LOI = {'cau': 'Từng câu một', 'hai': '2 dòng: câu đang hát + câu sắp hát', 'cuon': '3 dòng cuộn lên (như app nghe nhạc)', 'sole': '2 dòng so le trái / phải (như karaoke)'}
@@ -1874,7 +2041,7 @@ def _bong_mem(size):
 
 def _ass_nhieu_dong(items, o):
     """Dựng phụ đề cho bố cục 'hai' / 'cuon' / 'sole'. o = thông số hình học + màu do tao_ass tính sẵn. Trả về list dòng Dialogue."""
-    kieu, giong, w, h, size = o['bo_cuc'], o['giong'], o['w'], o['h'], o['size']; LEAD, TAIL, NGHI = max(.15, o['lead']), .45, 4.0
+    kieu, giong, w, h, size = o['bo_cuc'], o['giong'], o['w'], o['h'], o['size']; LEAD, TAIL, NGHI = max(.15, o['lead']), .9, 4.0
     out, ds = [], [it for it in items if it['words']]
     khoi, cur = [], []
     for it in ds:
@@ -2405,7 +2572,7 @@ def tao_ass(all_lines, cfg, w, h, ass_path):
     # nghỉ lâu hơn (nhạc dạo, đoạn không lời) -> tắt chữ ngay sau TAIL, không giữ chữ suốt lúc nhạc dạo.
     try: LEAD = max(0.0, float(cfg.get('lead', 0.0) or 0.0))
     except Exception: LEAD = 0.0
-    TAIL, NOI_LIEN = 0.35, 1.0
+    TAIL, NOI_LIEN = 0.9, 2.2
     # --- câu quá dài: chia dòng / thu nhỏ / tách thành nhiều lần hiện, để không tràn khỏi khung hay đè lên logo, khung ---
     mode_cd, max_chu_ = cfg.get('cau_dai', 'thunho'), int(cfg.get('max_chu', 0) or 0)
     if mode_cd not in CAU_DAI:
@@ -2612,7 +2779,9 @@ def tao_loi_cho_du_an(ds_bai, cfg, w, h, ass_path, nhan, on_status=None):
     so_bai_co_loi = 0
     for i, song in enumerate(ds_bai):
         dur = do_dai_chinh_xac(song)
-        _LOI_TIEN_DO['mo_ta'] = f"[{nhan}] đang tạo lời: bài {i + 1}/{tong} — {os.path.basename(song)}"
+        if i == 0: t_bd, moi_xong = time.time(), 0
+        con = f" (còn khoảng {int((time.time() - t_bd) / moi_xong * len({x for x in ds_bai[i:] if x not in cache_loi}) / 60) + 1} phút)" if moi_xong else ''
+        _LOI_TIEN_DO['mo_ta'] = f"[{nhan}] đang tạo lời: bài {i + 1}/{tong}{con} — {os.path.basename(song)}"
         if song not in cache_loi:
             def _pct(p, i=i):
                 if on_status: on_status((i + p / 100.0) / tong * 100.0)
@@ -2622,6 +2791,7 @@ def tao_loi_cho_du_an(ds_bai, cfg, w, h, ass_path, nhan, on_status=None):
                 print(f"⚠️ [{nhan}] Không lấy được lời bài '{os.path.basename(song)}': {str(e)[:200]}")
                 _LOI_LY_DO['v'] = str(e)[:80]
                 cache_loi[song] = None
+            moi_xong += 1
         lines = cache_loi[song]
         if lines:
             so_bai_co_loi += 1
@@ -2639,7 +2809,192 @@ def tao_loi_cho_du_an(ds_bai, cfg, w, h, ass_path, nhan, on_status=None):
     print(f"🎤 [{nhan}] Đã tạo {n} dòng lời cho {so_bai_co_loi}/{len(ds_bai)} bài.")
     return n
 
-def ghep_loi_vao_video(f_loop, f_nhac, f_ass, thu_muc_tam, output_path, chat_luong, flags, tong_dur, on_pct, nhan, font='', song=None, nhip=None, so_khung=0, kich_thuoc=(0, 0), fps_song=30, van_ban=None, khung=None, chan_loi=None, sub=None):
+# =========================================================================
+# DỰNG SONG SONG: chia video thành nhiều khúc, dựng cùng lúc rồi nối lại (không nén lại lần nữa)
+# Từng khúc vẫn tính theo giờ của cả video nên sóng, lời, khung, nhịp khớp y như dựng 1 lượt.
+# =========================================================================
+_SO_DANG_GHEP, _KHOA_GHEP, _NVENC = [0], threading.Lock(), {'ok': None}
+
+def _ram_trong_gb():
+    try:
+        if os.name == 'nt':
+            import ctypes
+            class M(ctypes.Structure):
+                _fields_ = [('a', ctypes.c_ulong), ('b', ctypes.c_ulong)] + [(x, ctypes.c_ulonglong) for x in 'cdefghi']
+            m = M(); m.a = ctypes.sizeof(M); ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)); return m.d / 2 ** 30
+        return os.sysconf('SC_AVPHYS_PAGES') * os.sysconf('SC_PAGE_SIZE') / 2 ** 30
+    except Exception: return 4.0
+
+def _co_nvenc():
+    """Thử nén 1 đoạn cực ngắn để biết máy có dùng được NVENC không (chỉ thử 1 lần mỗi lần mở app)."""
+    if _NVENC['ok'] is None:
+        flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+        try: _NVENC['ok'] = subprocess.run([FFMPEG_EXE, "-y", "-nostdin", "-f", "lavfi", "-i", "color=black:s=640x360:r=30", "-frames:v", "10", "-pix_fmt", "yuv420p", "-c:v", "h264_nvenc", "-f", "null", "-"],
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags, timeout=40).returncode == 0
+        except Exception: _NVENC['ok'] = False
+    return _NVENC['ok']
+
+def _so_khuc_cung_luc():
+    c = os.cpu_count() or 4
+    return int(max(1, min(8, c // 2, (_ram_trong_gb() - 1.0) / .6) / max(1, _SO_DANG_GHEP[0])))
+
+def _chay_khuc(v, on_pct=None, con_song=None):
+    """Dựng 1 khúc. v = dict(cmd, cwd, giay, song, i0, n). Dùng chung cho tiến trình phụ và luồng trong app."""
+    flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+    bom = None
+    if v.get('song'):
+        import numpy as np
+        g = v['song']; an = dict(g['an_nho']); an.update({k: np.load(f, mmap_mode='r') for k, f in g['an_file'].items()})
+        ng = NguonSong(g['cfg'], g['w'], g['h'], an, g['ds_bai'])
+        def bom(f):
+            try:
+                for i in range(max(0, v['i0'] - 60), v['i0']): ng.ve.khung(i)      # chạy đà 2 giây cho các kiểu có quán tính (đỉnh rơi dần...)
+                for q, i in enumerate(range(v['i0'], v['i0'] + v['n'] + 3)):
+                    if con_song and q % 60 == 0 and not con_song(): break
+                    f.write(memoryview(ng.ve.khung(i)).cast('B'))
+            except (BrokenPipeError, OSError, ValueError): pass
+            except Exception: ng.loi = traceback.format_exc()[-400:]
+            finally:
+                try: f.close()
+                except Exception: pass
+    rc, err = _run_ffmpeg_with_progress(v['cmd'], flags, v['giay'], on_pct, cwd=v['cwd'], bom=bom)
+    if v.get('song') and ng.loi: return 1, ng.loi.encode('utf-8', 'ignore')
+    return rc, err
+
+def _tien_trinh_khuc(p):
+    """Thân của tiến trình phụ '--khuc file.pkl': dựng 1 khúc, ghi tiến độ ra file. App chính tắt (hết 'nhịp tim') thì tự dừng."""
+    import pickle, time
+    with open(p, 'rb') as f: v = pickle.load(f)
+    def ghi(ten, t):
+        try:
+            with open(p + ten, 'w', encoding='utf-8') as f: f.write(t)
+        except Exception: pass
+    def song_():
+        try: return time.time() - os.path.getmtime(v['tim']) < 90
+        except Exception: return False
+    try: rc, err = _chay_khuc(v, lambda q: ghi('.pct', f'{q:.1f}'), song_); ghi('.err', err.decode('utf-8', 'ignore')[-1500:])
+    except Exception: rc = 1; ghi('.err', traceback.format_exc()[-1500:])
+    ghi('.xong', str(rc))
+
+def _ghep_song_song(base, dong, cuoi_fc, f_loop, f_nhac, cwd, out_abs, chat_luong, tong, on_pct, nhan, song, fps, viec):
+    """Trả về True nếu đã ra file. False -> bên gọi dùng cách dựng 1 lượt như trước."""
+    import pickle, time
+    with _KHOA_GHEP: _SO_DANG_GHEP[0] += 1
+    tam, pp = os.path.join(cwd, f"khuc_{threading.get_ident()}_{int(time.time() * 1000) % 100000}"), {}
+    flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+    try:
+        cung, tong = _so_khuc_cung_luc(), do_dai_chinh_xac(f_nhac) or tong
+        N = int(math.ceil(tong * fps - 1e-3))
+        if cung < 2 or tong < 60: return False
+        os.makedirs(tam)
+        # danh sách video nền có ghi độ dài từng đoạn -> ffmpeg nhảy thẳng tới giây bất kỳ, không phải giải mã lại từ đầu
+        dl, ds2, dai = {}, [], 0.0
+        for d in open(f_loop, encoding='utf-8'):
+            m = re.match(r"file '(.+)'\s*$", d)
+            if not m: continue
+            f = m.group(1)
+            if f not in dl: dl[f] = round(get_video_duration(f) * fps) / float(fps)
+            if dl[f] <= 0: return False
+            if dai > tong + 1: break
+            ds2.append(f"file '{f}'\nduration {dl[f]:.6f}\n"); dai += dl[f]
+        N = min(N, int(dai * fps + .5)); f_tua = os.path.join(tam, 'nen.txt')
+        with open(f_tua, 'w', encoding='utf-8') as f: f.write(''.join(ds2))
+        so = max(cung, min(cung * 3, int(N / fps // 45))); moc = [N * k // so for k in range(so + 1)]
+        tim = os.path.join(tam, 'tim'); open(tim, 'w').close()
+        goi = None
+        if song:
+            import numpy as np
+            fl, nho = {}, {}
+            for k, a in song.ve.an.items():
+                if isinstance(a, np.ndarray) and a.size > 1000: fl[k] = os.path.join(tam, f'an_{k}.npy'); np.save(fl[k], a)
+                else: nho[k] = a
+            goi = dict(cfg=song.cfg_goc[0], w=song.cfg_goc[1], h=song.cfg_goc[2], ds_bai=song.cfg_goc[3], an_file=fl, an_nho=nho)
+        gpu = _co_nvenc(); venc = ["-c:v", "h264_nvenc", "-preset", "p4", "-rc:v", "vbr", "-b:v", chat_luong] if gpu else ["-c:v", "libx264", "-preset", "superfast", "-threads", str(max(2, (os.cpu_count() or 4) // cung + 1)), "-b:v", chat_luong]
+        dau = base.index('concat') - 1; duoi = base[dau + 8:]       # bỏ: -f concat -safe 0 -i <loop> -i <nhạc>
+        def viec_khuc(k):
+            i0, n = moc[k], moc[k + 1] - moc[k]; S = i0 / float(fps); vao, j = [], 0
+            while j < len(duoi):
+                if duoi[j:j + 2] == ['-f', 'rawvideo']:
+                    i_ten = duoi.index('-i', j) + 1; ten = duoi[i_ten]
+                    vao += (["-itsoffset", f"{S:.6f}"] if ten == 'pipe:0' else ["-ss", f"{S:.6f}", "-itsoffset", f"{S:.6f}"]) + duoi[j:i_ten + 1]; j = i_ten + 1
+                else: vao.append(duoi[j]); j += 1
+            fc = f"[0:v]fps={fps}:start_time=0,settb=1/{fps},setpts=N+{i0}[goc];" + ";".join(x.replace('[0:v]', '[goc]') for x in dong + [cuoi_fc.replace('[outv]', ',setpts=PTS-STARTPTS[outv]')])
+            f_ra = os.path.join(tam, f'k{k:03d}.mp4')
+            cmd = [FFMPEG_EXE, "-y"] + ([] if song else ["-nostdin"]) + (["-ss", f"{S - .25 / fps:.6f}"] if i0 else []) + ["-f", "concat", "-safe", "0", "-i", f_tua, "-f", "lavfi", "-t", "0.1", "-i", "anullsrc"] + vao
+            cmd += ["-filter_complex", fc, "-map", "[outv]", "-an", "-frames:v", str(n), "-r", str(fps), "-pix_fmt", "yuv420p"] + venc + ["-video_track_timescale", "90000", f_ra]
+            return dict(cmd=cmd, cwd=cwd, giay=n / float(fps), song=goi, i0=i0, n=n, tim=tim, ra=f_ra)
+        ds = [viec_khuc(k) for k in range(so)]; pct, loi, hang, khoa = [0.0] * so, [], list(range(so)), threading.Lock(); gioi = [cung]; chay = [0]; tach = [bool(song)]
+        ten = f"{'GPU (NVENC)' if gpu else 'CPU'} x{cung} luồng"
+        am = {}
+        def nen_nhac():
+            p = os.path.join(tam, 'nhac.m4a'); am['rc'] = subprocess.run([FFMPEG_EXE, "-y", "-nostdin", "-i", f_nhac, "-vn", "-c:a", "aac", "-b:a", "192k", p], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags).returncode; am['p'] = p
+        t_am = threading.Thread(target=nen_nhac, daemon=True); t_am.start()
+        def mot(k):
+            v = ds[k]
+            if tach[0]:       # có vẽ sóng: mỗi khúc 1 tiến trình riêng để dùng được nhiều nhân CPU
+                p = os.path.join(tam, f'k{k:03d}.pkl')
+                for x in ('', '.pct', '.err', '.xong'):
+                    if os.path.exists(p + x): os.remove(p + x)
+                with open(p, 'wb') as f: pickle.dump(v, f)
+                goi_ = [sys.executable] + ([] if getattr(sys, 'frozen', False) else [os.path.abspath(__file__)]) + ['--khuc', p]
+                try: pr = subprocess.Popen(goi_, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags, env=dict(os.environ, RSP_KHUC='1'))
+                except Exception: pr = None
+                if pr:
+                    pp[k] = pr; t0 = time.time()
+                    while pr.poll() is None and not loi:
+                        time.sleep(.4)
+                        try: pct[k] = float(open(p + '.pct').read() or 0)
+                        except Exception: pass
+                        if pct[k] == 0 and time.time() - t0 > 90 and not os.path.exists(p + '.pct'): pr.kill(); break
+                    pp.pop(k, None)
+                    if loi: return 1, b''
+                    try: rc = int(open(p + '.xong').read())
+                    except Exception: rc = None
+                    if rc is not None:
+                        try: return rc, open(p + '.err', encoding='utf-8').read().encode('utf-8', 'ignore')
+                        except Exception: return rc, b''
+                if tach[0]: tach[0] = False; print(f"ℹ️ [{nhan}] Không mở được tiến trình phụ -> vẽ sóng ngay trong app (chậm hơn một chút).")
+            return _chay_khuc(v, lambda q: pct.__setitem__(k, q), lambda: not loi)
+        def tho():
+            while not loi:
+                with khoa:
+                    if not hang or chay[0] >= gioi[0]: return
+                    k = hang.pop(0); chay[0] += 1
+                try: rc, err = mot(k)
+                except Exception: rc, err = 1, traceback.format_exc().encode('utf-8', 'ignore')
+                with khoa:
+                    chay[0] -= 1
+                    if rc == 0 and os.path.exists(ds[k]['ra']): pct[k] = 100.0
+                    elif gioi[0] > 1 and not loi:       # card đồ họa giới hạn số luồng nén cùng lúc -> bớt luồng, làm lại khúc này sau
+                        gioi[0] = max(1, min(gioi[0] - 1, max(1, chay[0]))); hang.insert(0, k); pct[k] = 0.0
+                        print(f"ℹ️ [{nhan}] Khúc {k + 1} lỗi, giảm còn {gioi[0]} luồng rồi làm lại: {err.decode(errors='ignore')[-160:].strip()}")
+                    else: loi.append(err.decode(errors='ignore')[-400:])
+        print(f"⚡ [{nhan}] Dựng song song {so} khúc, {cung} khúc cùng lúc bằng {'GPU (NVENC)' if gpu else 'CPU (libx264)'}.")
+        luong = [threading.Thread(target=tho, daemon=True) for _ in range(cung)]; t0 = time.time()
+        for t in luong: t.start()
+        while any(t.is_alive() for t in luong):
+            time.sleep(.5); os.utime(tim, None); p_ = sum(q * v['n'] for q, v in zip(pct, ds)) / N; qua = time.time() - t0
+            on_pct(ten + (f" • còn ~{int(qua * (100 - p_) / p_ // 60)}p{int(qua * (100 - p_) / p_ % 60):02d}s" if p_ > 3 and qua > 8 else ''), min(98.0, p_))
+        t_am.join()
+        if loi or hang or am.get('rc') != 0:
+            print(f"⚠️ [{nhan}] Dựng song song lỗi -> chuyển sang dựng 1 lượt như cũ: {(loi or ['không nén được nhạc'])[0]}"); return False
+        f_noi = os.path.join(tam, 'noi.txt')
+        with open(f_noi, 'w', encoding='utf-8') as f: f.write(''.join("file '%s'\nduration %.6f\n" % (v['ra'].replace(chr(92), '/'), v['giay']) for v in ds))
+        r = subprocess.run([FFMPEG_EXE, "-y", "-nostdin", "-f", "concat", "-safe", "0", "-i", f_noi, "-i", am['p'], "-map", "0:v", "-map", "1:a", "-c", "copy", out_abs], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, creationflags=flags)
+        if r.returncode != 0 or not os.path.exists(out_abs) or abs(get_video_duration(out_abs) - N / float(fps)) > 1.5:
+            print(f"⚠️ [{nhan}] Nối các khúc lỗi -> dựng 1 lượt như cũ: {r.stderr.decode(errors='ignore')[-300:]}"); return False
+        qua = time.time() - t0; print(f"✅ [{nhan}] Đã ghép {viec} bằng {ten}: {chu_tu_giay(tong)} video trong {chu_tu_giay(max(1, qua))} (nhanh gấp {tong / max(.1, qua):.1f} lần thời lượng)")
+        return True
+    except Exception:
+        print(f"⚠️ [{nhan}] Dựng song song lỗi -> dựng 1 lượt như cũ:\n{traceback.format_exc()[-500:]}"); return False
+    finally:
+        for pr in list(pp.values()):
+            try: pr.kill()
+            except Exception: pass
+        shutil.rmtree(tam, ignore_errors=True)
+        with _KHOA_GHEP: _SO_DANG_GHEP[0] -= 1
+
+def ghep_loi_vao_video(f_loop, f_nhac, f_ass, thu_muc_tam, output_path, chat_luong, flags, tong_dur, on_pct, nhan, font='', song=None, nhip=None, so_khung=0, kich_thuoc=(0, 0), fps_song=30, van_ban=None, khung=None, chan_loi=None, sub=None, fps_ra=0):
     """Dựng lại video cuối: lớp sáng theo nhịp -> sóng nhạc -> lời bài hát (ưu tiên GPU NVENC, lỗi thì CPU). on_pct(nhãn, %). Trả về True nếu xong.
     f_ass = '' -> không có lời. song = NguonSong (hoặc None). nhip = danh sách từ lop_nhip()."""
     cwd = os.path.abspath(thu_muc_tam)
@@ -2681,6 +3036,12 @@ def ghep_loi_vao_video(f_loop, f_nhac, f_ass, thu_muc_tam, output_path, chat_luo
     if co_fd:
         thu.append(("CPU (không chỉ định thư mục font)", False, x264))
     viec = " + ".join([t for t, c in (("khung", khung), ("hiệu ứng nhịp", nhip), ("sóng nhạc", song), ("subscribe", sub), ("văn bản", van_ban), ("lời", f_ass)) if c])
+    if fps_ra:
+        try:
+            if os.path.exists(out_abs): os.remove(out_abs)
+        except Exception: pass
+        fc1 = _fc(True).split(";"); so_dong = len(";".join(dong).split(";")) if dong else 0
+        if _ghep_song_song(base, dong, ";".join(fc1[so_dong:]), os.path.abspath(f_loop), os.path.abspath(f_nhac), cwd, out_abs, chat_luong, tong_dur, on_pct, nhan, song, int(fps_ra), viec): return True
     for ten, f_dir, venc in thu:
         try:
             if os.path.exists(out_abs): os.remove(out_abs)
@@ -3079,7 +3440,7 @@ def khung_trong_lich(lich):
 
 def mo_ta_lich_khung(lich):
     if not lich: return ''
-    if lich.get('kieu') == 'deu': return f"{len(lich.get('ds') or [])} khung, " + (f"đổi sau mỗi {chu_tu_giay(lich['giay'])}" if lich.get('giay') else 'chia đều cả video')
+    if lich.get('kieu') == 'deu': return f"{len(lich.get('ds') or [])} khung, " + (f"mỗi khung ít nhất {chu_tu_giay(lich['giay'])}" if lich.get('giay') else 'chia đều cả video')
     if lich.get('kieu') == 'bai': return f"{len(lich.get('ds') or [])} khung, đổi theo bài hát"
     moc = sorted(lich.get('moc') or [], key=lambda m: m['a'])
     return f"{len(moc)} mốc (" + ', '.join(chu_tu_giay(m['a']) for m in moc[:5]) + ('...' if len(moc) > 5 else '') + ')'
@@ -3120,7 +3481,7 @@ def trang_thai_khung(lich, t0, t1, ds_bai=None):
             for x, y in zip(out, out[1:]): x[1] = y[0]
             out = [tuple(x) for x in out]
         else:                             # đổi sau mỗi N giây (khung cuối giữ tới hết video), hoặc chia đều cả video
-            n = float(lich.get('giay') or 0) or (t1 - t0) / len(ds)
+            n = max(float(lich.get('giay') or 0), (t1 - t0) / len(ds))      # ít khung quá (2 khung x 5 phút cho video 70 phút) thì giãn đều ra, không để khung cuối đứng suốt phần còn lại
             out = [(t0 + i * n, min(t1, t0 + (i + 1) * n) if i < len(ds) - 1 else t1, (f,)) for i, f in enumerate(ds) if t0 + i * n < t1 - .05]
     gop = []
     for a, b, f in out:                   # gộp các đoạn liền nhau giống hệt nhau
@@ -4459,6 +4820,7 @@ class NguonSong:
     """Gói nhãn dán thành 1 đầu vào 'rawvideo' cho ffmpeg (bơm qua stdin)."""
     def __init__(self, cfg, w, h, an, ds_bai=None):
         self.sw, self.sh, self.x, self.y = song_kich_thuoc(cfg, w, h)
+        self.cfg_goc = (cfg, w, h, ds_bai)
         s = KIEU_SONG.get(cfg.get('kieu')) or KIEU_SONG['thanh_trang']
         toi_da = (440 if s['ti_le'] > .7 else 720) if s['loai'] == 've' else 760 if s['loai'] == 'duong' else (720 if s['loai'] == 'tron' else 1200)
         self.ve = VeSong(cfg, min(self.sw, toi_da), an, ds_bai)
@@ -6472,6 +6834,7 @@ def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, d
         safe_name = "".join([c for c in ten_file_xuat if c.isalpha() or c.isdigit() or c==' ' or c=='_']).rstrip()
         if not safe_name: safe_name = f"Video_Render_{index}"
 
+        tg_dau = time.time()
         print(f"🚀 [DỰ ÁN {safe_name}] Bắt đầu xử lý (luồng #{index+1})...")
 
         project_temp = os.path.join(TEMP_DIR, f"temp_{safe_name}_{index}")
@@ -6649,6 +7012,12 @@ def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, d
         if file_logo:
             if os.path.exists(file_logo):
                 file_logo_ok = file_logo
+                try:
+                    from PIL import Image
+                    with Image.open(file_logo) as _lg:
+                        if not getattr(_lg, 'is_animated', False):      # tên có dấu %, ảnh WebP / CMYK... ffmpeg đọc không chắc -> đổi về PNG chuẩn
+                            _p = os.path.abspath(os.path.join(project_temp, 'logo_chuan.png')); _lg.convert('RGBA').save(_p); file_logo_ok = _p
+                except Exception as _e: print(f"⚠️ Không đọc được logo '{os.path.basename(file_logo)}': {str(_e)[:100]}")
                 print(f"🏷️ [DỰ ÁN {safe_name}] Dùng logo kênh (chỉ video nền): {os.path.basename(file_logo)}")
             else:
                 print(f"⚠️ [DỰ ÁN {safe_name}] Không tìm thấy file logo, bỏ qua.")
@@ -6761,6 +7130,7 @@ def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, d
         # sẽ tự dừng đúng khi nhạc kết thúc, không cần ép "-t".
         cmd_final.extend(["-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", output_path])
 
+        tg_nen = time.time()
         print(f"📦 [DỰ ÁN {safe_name}] Đang đóng gói file cuối cùng...")
         du_kien_tong_dur = max(tong_thoi_gian_nhac, phoi_dur)
         stage_final = _stage_status(update_status_func, _map(92), 99)
@@ -6771,7 +7141,7 @@ def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, d
             # Chờ lời theo kiểu "gõ cửa" mỗi 5 giây: thanh trạng thái luôn cập nhật (đang tạo lời bài nào, %,
             # đã chờ bao lâu) thay vì đứng yên ở "Chờ tạo lời bài hát". Quá 60 phút mà lời chưa xong thì
             # BỎ LỜI và xuất video không lời, để dự án không bao giờ treo mãi không ra video.
-            cho_giay = 0
+            cho_giay, dung_yen, dau_cu = 0, 0, None
             while True:
                 try:
                     loi_ok, _ly = loi_future.result(timeout=5)
@@ -6780,18 +7150,20 @@ def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, d
                     cho_giay += 5
                     _td_mota = _LOI_TIEN_DO.get('mo_ta') or 'đang nạp model / chờ lượt nhận diện'
                     _td_pct = float(_LOI_TIEN_DO.get('pct', 0.0) or 0.0)
-                    stage_final(index, f"Chờ tạo lời ({cho_giay // 60}p{cho_giay % 60:02d}s) — {_td_mota}", "pink-400", _td_pct)
+                    stage_final(index, f"Chờ tạo lời ({cho_giay // 60}p{cho_giay % 60:02d}s) — {_td_mota}" + (f" — CHẬM vì {_GPU_AI['ly_do']}" if _GPU_AI['ok'] is False and _GPU_AI['ly_do'] else ''), "pink-400", _td_pct)
                     if cho_giay == 5 or cho_giay % 60 == 0:
                         print(f"🎤 [DỰ ÁN {safe_name}] Đang chờ tạo lời: {_td_mota} — {_td_pct:.0f}% (đã chờ {cho_giay // 60} phút)")
-                    if cho_giay >= 3600:
-                        loi_ok, _ly = False, "tạo lời quá 60 phút -> xuất video KHÔNG lời"
-                        print(f"⏰ [DỰ ÁN {safe_name}] Tạo lời quá 60 phút -> BỎ LỜI, xuất video không lời để khỏi treo mãi. "
+                    dau = (_td_mota, round(_td_pct, 1)); dung_yen = 0 if dau != dau_cu else dung_yen + 5; dau_cu = dau
+                    if dung_yen >= (5400 if 'nạp model' in _td_mota else 3600):      # còn nhúc nhích thì còn chờ, chỉ bỏ khi đứng yên hẳn
+                        loi_ok, _ly = False, "tạo lời đứng yên quá lâu -> xuất video KHÔNG lời"
+                        print(f"⏰ [DỰ ÁN {safe_name}] Tạo lời đứng yên quá 60 phút -> BỎ LỜI, xuất video không lời để khỏi treo mãi. "
                               "Lời bài nào đã nhận diện xong vẫn nằm trong file .srt cạnh bài nhạc, lần render sau app dùng lại ngay.")
                         break
             if _ly: ly_do_khong_loi = _ly
             try: loi_executor.shutdown(wait=False)
             except Exception: pass
 
+        tg_loi = time.time()
         # -------------- SÓNG NHẠC + HIỆU ỨNG THEO NHỊP: phân tích đúng track nhạc của video này --------------
         khung_lop = None
         # Khung, sóng nhạc, văn bản, lời và hiệu ứng theo nhịp chỉ hiện trong phần video nền: sau khi hết Intro và trước lúc chuyển sang Outro
@@ -6810,6 +7182,8 @@ def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, d
                 if dung_lich_khung:
                     doan_k = chuan_bi_khung(khung_lich, kt0, khoang_vb[1], w, h, bo_cuc, project_temp, 'khung', ds_bai_t, mo_cuoi=co_outro, fps=chung_fps)
                     if not doan_k: print(f"⚠️ [DỰ ÁN {safe_name}] Các mốc khung nằm ngoài thời lượng video ({chu_tu_giay(tong_thoi_gian_nhac)}) nên không hiện khung nào.")
+                    for _a, _b, _f in trang_thai_khung(khung_lich, kt0, khoang_vb[1], ds_bai_t): print(f"🖼️ [DỰ ÁN {safe_name}] {chu_tu_giay(int(_a)) or '0:00'} - {chu_tu_giay(int(_b))}: " + (' + '.join(os.path.basename(x) for x in _f) or 'không có khung'))
+                    print(f"🏷️ [DỰ ÁN {safe_name}] Logo: " + (f"hiện liên tục {chu_tu_giay(int(kt0)) or '0:00'} - {chu_tu_giay(int(min(kt1, tong_thoi_gian_nhac)))}, luôn nằm trên khung" if logo_cuoi else "KHÔNG có (chưa chọn logo lúc bấm Thêm vào hàng đợi, hoặc file logo không còn trên máy này)"))
                     if doan_k or logo_cuoi: khung_lop = {'tt': doan_k, 'fps': chung_fps, 'co_dau': co_intro, 'co_cuoi': co_outro, 'logo': logo_cuoi, 'logo_pos': logo_pos, 'logo_size': logo_size, 'bo_cuc': bo_cuc, 't0': kt0, 't1': kt1}
                 if ds_vb and not any(v.get('lap') == 'dapnhip' for v in ds_vb):      # chữ không cần nhạc -> dựng trước, lỗi phân tích nhạc cũng không mất chữ
                     vb_lop = tao_van_ban(ds_vb, w, h, tong_thoi_gian_nhac, project_temp, ds_bai_t, khoang=khoang_vb)
@@ -6848,13 +7222,13 @@ def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, d
             font_loi = (cfg_loi or {}).get('font') if ass else ''
             if lop_nhac:
                 if ghep_loi_vao_video(F_LOOP, F_NHAC_TAM, ass, project_temp, dich, chat_luong, flags, du_kien_tong_dur, _on, safe_name, font_loi,
-                                      song=song_nguon, nhip=nhip_lop, so_khung=so_khung, kich_thuoc=(w, h), fps_song=fps_song, van_ban=vb_lop, khung=khung_lop, chan_loi=chan_loi, sub=sub_goi):
+                                      song=song_nguon, nhip=nhip_lop, so_khung=so_khung, kich_thuoc=(w, h), fps_song=fps_song, van_ban=vb_lop, khung=khung_lop, chan_loi=chan_loi, sub=sub_goi, fps_ra=chung_fps):
                     if song_nguon and song_nguon.loi: ly_do_khong_song = song_nguon.loi
                     return True
                 ly_do_khong_song = "ghép lỗi, xem log.txt"
                 if vb_lop and (song_nguon or nhip_lop):      # thử lại không có sóng, vẫn giữ chữ
-                    if ghep_loi_vao_video(F_LOOP, F_NHAC_TAM, ass, project_temp, dich, chat_luong, flags, du_kien_tong_dur, _on, safe_name, font_loi, van_ban=vb_lop, khung=khung_lop, kich_thuoc=(w, h), chan_loi=chan_loi, sub=sub_goi): return True
-            return bool(ass or khung_lop or sub_goi) and ghep_loi_vao_video(F_LOOP, F_NHAC_TAM, ass, project_temp, dich, chat_luong, flags, du_kien_tong_dur, _on, safe_name, font_loi, khung=khung_lop, kich_thuoc=(w, h), chan_loi=chan_loi, sub=sub_goi)
+                    if ghep_loi_vao_video(F_LOOP, F_NHAC_TAM, ass, project_temp, dich, chat_luong, flags, du_kien_tong_dur, _on, safe_name, font_loi, van_ban=vb_lop, khung=khung_lop, kich_thuoc=(w, h), chan_loi=chan_loi, sub=sub_goi, fps_ra=chung_fps): return True
+            return bool(ass or khung_lop or sub_goi) and ghep_loi_vao_video(F_LOOP, F_NHAC_TAM, ass, project_temp, dich, chat_luong, flags, du_kien_tong_dur, _on, safe_name, font_loi, khung=khung_lop, kich_thuoc=(w, h), chan_loi=chan_loi, sub=sub_goi, fps_ra=chung_fps)
 
         da_ghep_loi = False
         xuat_hai_ban = bool(loi_ok and cfg_loi and cfg_loi.get('xuat_ca_hai'))
@@ -6888,6 +7262,7 @@ def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, d
                 update_status_func(index, f"Xong - thiếu khung / sóng nhạc / văn bản ({ly_do_khong_song})", "amber-500", 100)
             else:
                 update_status_func(index, "Hoàn thành", "emerald-500", 100)
+        print(f"⏱️ [DỰ ÁN {safe_name}] Tổng {chu_tu_giay(int(time.time() - tg_dau) or 1)}: dựng video nền {chu_tu_giay(int(tg_nen - tg_dau) or 1)} • chờ AI nghe lời {chu_tu_giay(int(tg_loi - tg_nen) or 1)} • ghép cuối {chu_tu_giay(int(time.time() - tg_loi) or 1)}")
         print(f"🎉 [DỰ ÁN {safe_name}] HOÀN THÀNH -> {output_path}" + (f"  và  {output_loi_path}" if (xuat_hai_ban and da_ghep_loi) else ""))
         return True
 
@@ -7002,12 +7377,15 @@ def _drain_log_queue():
     except queue.Empty:
         pass
 
+if len(sys.argv) >= 3 and sys.argv[1] == "--khuc":
+    _tien_trinh_khuc(sys.argv[2]); sys.stdout.flush(); os._exit(0)
+
 # ===== BẮT ĐẦU: HỆ THỐNG CẬP NHẬT =====
 import time, json, hashlib, asyncio, webbrowser, copy
 import urllib.request
 from urllib.parse import urljoin
 
-APP_VERSION = "9.3.0"
+APP_VERSION = "9.3.1"
 # Link tới file version.json trên mạng (xem hướng dẫn: GitHub raw / hosting bất kỳ, phải là HTTPS)
 UPDATE_URL = "https://raw.githubusercontent.com/duongcamphong/renstudio/main/version.json"
 LAUNCHER_VERSION = int(os.environ.get('RSP_LAUNCHER_VERSION', '999'))   # 999 = chạy từ mã nguồn
@@ -7832,7 +8210,7 @@ def main_page():
                                 num_khung_giay.set_visibility(k == 'deu'); btn_khung_moc.set_visibility(k == 'moc'); hang_doi_khung.set_visibility(k != 'mot')
                                 lbl_khung_gc.text = {
                                     'mot': 'Chọn được nhiều khung cùng lúc (Ctrl/Shift) và bấm + thêm nữa để bổ sung. Mỗi video trong hàng đợi dùng 1 khung, xoay vòng không lặp liền nhau.',
-                                    'deu': 'Mỗi khung hiện 1 lần, không lặp lại. Để trống ô giây thì các khung chia đều cả video; có gõ giây thì khung cuối giữ tới hết video.',
+                                    'deu': 'Mỗi khung hiện 1 lần, không lặp lại. Để trống ô giây thì các khung chia đều cả video. Có gõ giây mà số khung không đủ phủ hết video thì app tự giãn đều ra, không đổi sớm. Muốn đổi đúng phút nào thì chọn "tự đặt thời điểm".',
                                     'bai': 'Sang bài hát mới thì đổi sang khung kế tiếp. Nhiều bài hơn khung thì chia đều số bài cho từng khung, không khung nào lặp lại.',
                                     'moc': ('Đang đặt: ' + mo_ta_lich_khung({'kieu': 'moc', 'moc': app_state['khung_moc']}) + '.') if app_state.get('khung_moc') else 'Bấm nút để chọn khung nào hiện từ phút nào đến phút nào.',
                                 }[k] + ('' if k == 'mot' else ' Bước cuối phải dựng lại cả video nên lâu hơn dùng 1 khung.')
@@ -7981,6 +8359,8 @@ def main_page():
                                 lbl_chuan = ui.label('').classes('text-[11px] text-slate-400')
                             sw_tim_mang = ui.switch('Tự tìm lời thật trên mạng theo tên bài (kho mở LRCLIB)', value=True).props('color="primary" dense').classes('text-[12px] text-slate-100')
                             ui.label('Chỉ gửi tên bài + ca sĩ đi để tra. Lời tìm được phải khớp với giọng AI nghe mới được dùng, nên không lo nhầm bài. Đặt tên file kiểu "Ca sĩ - Tên bài.mp3" thì dễ tìm đúng nhất.').classes('text-[11px] text-slate-500 leading-snug')
+                            sw_cpu_nhanh = ui.switch('AI không chạy bằng card được: tự dùng cách nhanh', value=True).props('color="primary" dense').classes('text-[12px] text-slate-100')
+                            ui.label('Bài có sẵn lời kèm mốc giờ thì dùng ngay, bài còn lại nghe bằng model turbo. Máy chạy được bằng card NVIDIA không bị ảnh hưởng.').classes('text-[11px] text-slate-500 leading-snug')
                             sw_lam_lai = ui.switch('Nghe lại từ đầu dù bài đã có lời', value=False).props('color="primary" dense').classes('text-[12px] text-slate-100')
                         cot_chuan.bind_visibility_from(sel_nguon_loi, 'value', backward=lambda v: v == 'auto')
                         def _bai_co():
@@ -8143,7 +8523,7 @@ def main_page():
                             _eng, _mdl = (sel_ai_loi.value or 'faster|large-v3').split('|', 1)
                             return {'bat': True, 'nguon': sel_nguon_loi.value, 'ngon_ngu': sel_ngon_ngu_loi.value, 'model': _mdl, 'engine': _eng, 'xuat_ca_hai': bool(sw_hai_ban.value),
                                     'dich_sang': '', 'task': 'transcribe', 'ep_gpu': bool(sw_ep_gpu_loi.value),
-                                    'vao': sel_vao_loi.value, 'vi_tri': sel_vi_tri_loi.value, 'bo_cuc': sel_bo_cuc_loi.value or 'cau', 'giong': sel_giong_loi.value or 'khong', 'lead': 0.15, 'lam_lai': bool(sw_lam_lai.value), 'tim_mang': bool(sw_tim_mang.value),
+                                    'vao': sel_vao_loi.value, 'vi_tri': sel_vi_tri_loi.value, 'bo_cuc': sel_bo_cuc_loi.value or 'cau', 'giong': sel_giong_loi.value or 'khong', 'lead': 0.15, 'lam_lai': bool(sw_lam_lai.value), 'cpu_nhanh': bool(sw_cpu_nhanh.value), 'tim_mang': bool(sw_tim_mang.value),
                                     'kieu_vien': sel_kieu_vien_loi.value, 'co_chu': float(bc_state.get('loi_size') or sel_co_chu_loi.value), 'mau': sel_mau_loi.value,
                                     'mau_vien': sel_mau_vien_loi.value, 'mau_bong': sel_mau_bong_loi.value,
                                     'font': sel_font_loi.value or 'Arial', 'dam': bool(sw_dam.value), 'nghieng': bool(sw_nghieng.value),
@@ -9242,6 +9622,8 @@ def main_page():
                     btn_start.disable()
                     btn_start.text = 'HỆ THỐNG ĐANG XỬ LÝ...'
                     
+                    try: await run.io_bound(bao_tinh_trang_card)
+                    except Exception: pass
                     max_w = sel_parallel.value
                     def thread_worker():
                         with concurrent.futures.ThreadPoolExecutor(max_workers=max_w) as executor:
