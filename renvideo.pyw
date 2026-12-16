@@ -963,7 +963,12 @@ def _nhan_dien_whisper(song_path, ngon_ngu, model_size, nhan, on_pct=None, task=
         try:
             # Thử GPU NVIDIA trước (large-v3 chạy trên CPU rất chậm); thử chạy 1 đoạn câm ngắn để chắc chắn CUDA/cuDNN dùng được
             import numpy as _np
-            for _kieu in ("float16", "int8_float16", "int8"):      # card ít bộ nhớ (4 GB) hoặc đời cũ: thử bản nén nhẹ hơn trước khi rơi về CPU
+            if not _ai_co_gpu() and not ep_gpu: raise _KhoiThuCard(_GPU_AI['ly_do'])      # đã biết card không dùng được (hoặc đang tải thư viện) -> khỏi thử lại
+            if ep_gpu and _CUDA_TAI['luong'] is not None and _CUDA_TAI['luong'].is_alive(): raise RuntimeError("đang tải thư viện CUDA, chờ tải xong rồi render lại")
+            _nv = (_xem_card()['nv'] or [('', '', 99999)])[0]; _cac = ("float16", "int8_float16", "int8")
+            if re.search(r'GTX 16\d\d|MX4\d\d', _nv[0]): _cac = ("int8_float32", "int8")      # dòng GTX 16xx hay ra kết quả hỏng khi tính float16
+            elif _nv[2] < 5500: _cac = ("int8_float16", "int8")                                  # 4 GB: float16 vừa đủ nạp nhưng hết bộ nhớ giữa bài
+            for _kieu in _cac:      # card ít bộ nhớ (4 GB) hoặc đời cũ: thử bản nén nhẹ hơn trước khi rơi về CPU
                 try:
                     m_gpu = _tao_model("cuda", _kieu)
                     list(m_gpu.transcribe(_np.zeros(16000, dtype=_np.float32), beam_size=1)[0])
@@ -975,7 +980,8 @@ def _nhan_dien_whisper(song_path, ngon_ngu, model_size, nhan, on_pct=None, task=
             print(f"🚀 [{nhan}] Whisper '{model_size}' đang chạy bằng GPU (CUDA, {_kieu})")
         except Exception as _e:
             loi_gpu = _e
-            _thay = _ai_co_gpu(); _GPU_AI['ok'] = False; _GPU_AI['ly_do'] = _ly_do_card(_e)
+            _thay = _ai_co_gpu(); _GPU_AI['ok'] = False
+            if not isinstance(_e, _KhoiThuCard): _GPU_AI['ly_do'] = _ly_do_card(_e)
             print(f"🖥️ [{nhan}] AI chưa chạy được bằng card: {_GPU_AI['ly_do']}")
             print(f"ℹ️ [{nhan}] Không dùng được GPU cho Whisper ({str(_e)[:120]})" + (" -> DỪNG vì đang bật 'Ép chạy GPU'" if ep_gpu else " -> chạy bằng CPU (large-v3 sẽ khá chậm)"))
             model = None
@@ -1324,6 +1330,12 @@ def _goi_whisper(song_path, cfg, ngon_ngu, nhan, on_pct, task, tt=None):
     ham = _nhan_dien_openai_whisper if cfg.get('engine') == 'openai' else _nhan_dien_whisper
     try: lines = ham(song_path, ngon_ngu, cfg.get('model', 'large-v3'), nhan, on_pct, task=task, ep_gpu=bool(cfg.get('ep_gpu')), tt=tt)
     except _DoiCachCPU: return _goi_whisper(song_path, cfg, ngon_ngu, nhan, on_pct, task, tt)      # lần này đã biết card không chạy được
+    except RuntimeError as e:
+        if not (re.search(r'out of memory|CUDA', str(e), re.I) and _GPU_AI['ok'] and not cfg.get('ep_gpu') and cfg.get('engine') != 'openai'): raise
+        _GPU_AI['ok'] = False; _GPU_AI['ly_do'] = _ly_do_card(e)      # hết bộ nhớ card giữa bài -> làm lại bài này bằng CPU chứ không bỏ lời
+        for k in [k for k in _WHISPER_MODELS if k.startswith('faster:')]: _WHISPER_MODELS.pop(k, None)
+        print(f"🖥️ [{nhan}] Card lỗi giữa bài: {_GPU_AI['ly_do']}. Làm lại bài này bằng CPU.")
+        return _goi_whisper(song_path, cfg, ngon_ngu, nhan, on_pct, task, tt)
     if task == 'transcribe':
         try:
             moi = _ap_loi_chuan(song_path, lines, nhan)
@@ -1754,6 +1766,7 @@ def _ten_de_tim(path, the):
     return ds[:5]
 
 _GPU_AI = {'ok': None, 'ly_do': '', 'card': None}
+class _KhoiThuCard(Exception): pass
 class _DoiCachCPU(Exception):
     """Card có mà không chạy được AI -> quay ra dùng cách nhanh cho CPU thay vì nghe bằng model nặng."""
 
@@ -1795,13 +1808,102 @@ def bao_tinh_trang_card():
     if _GPU_AI.get('da_bao'): return
     _GPU_AI['da_bao'] = True; c = _xem_card()
     print("🖥️ Card của máy: " + (', '.join([f"{n} {mb / 1024:.0f} GB, driver {d}" for n, d, mb in c['nv']] + c['khac']) or 'không tìm thấy'))
-    print("🖥️ Nén video: " + ("bằng card NVIDIA ✅" if _co_nvenc() else "bằng CPU") + " • AI nghe lời: " + ("thấy card NVIDIA, sẽ thử chạy bằng card" if _ai_co_gpu() else f"bằng CPU, vì {_ly_do_card()}"))
+    print("🖥️ Nén video: " + ("bằng card NVIDIA ✅" if _co_nvenc() else "bằng CPU") + " • AI nghe lời: " + ("thấy card NVIDIA, sẽ thử chạy bằng card" if _ai_co_gpu() else f"bằng CPU, vì {_GPU_AI['ly_do'] or _ly_do_card()}"))
+# ---------- Thư viện CUDA cho AI: thiếu thì tự tải 1 lần (chạy nền), khỏi phải cài lại app ----------
+_CUDA_TAI, _CUDA_DLL = {'luong': None, 'hong': ''}, ('cublas64_12.dll', 'cudnn64_9.dll')
+
+def _thu_dll_cuda():
+    """Nạp sẵn 2 thư viện vào bộ nhớ (tìm cạnh app, rồi trong Render_Workspace/CUDA). True = đủ."""
+    import ctypes
+    rieng = os.path.abspath(os.path.join(WORKSPACE_DIR, 'CUDA'))
+    if os.path.isdir(rieng):
+        try: os.add_dll_directory(rieng)
+        except Exception: pass
+        if rieng not in os.environ.get('PATH', ''): os.environ['PATH'] = rieng + os.pathsep + os.environ.get('PATH', '')
+    for ten in _CUDA_DLL:
+        for p in (ten, os.path.join(rieng, ten)):
+            try: ctypes.WinDLL(p); break
+            except Exception: pass
+        else: return False
+    return True
+
+def _tai_co_noi(url, dich, size, sha, bao):
+    """Tải file lớn, đứt mạng thì nối tiếp chỗ dở; xong kiểm tra sha256."""
+    import time
+    tam = dich + '.part'
+    for lan in range(8):
+        co = os.path.getsize(tam) if os.path.exists(tam) else 0
+        if co >= size: break
+        try:
+            req = urllib.request.Request(url, headers={'User-Agent': f'RenderStudioPro/{APP_VERSION}', **({'Range': f'bytes={co}-'} if co else {})})
+            with urllib.request.urlopen(req, timeout=60) as r:
+                noi = co and getattr(r, 'status', 200) == 206; co = co if noi else 0
+                with open(tam, 'ab' if noi else 'wb') as f:
+                    while True:
+                        b = r.read(1 << 20)
+                        if not b: break
+                        f.write(b); co += len(b); bao(co)
+        except Exception:
+            if lan == 7: raise
+            time.sleep(min(30, 3 * (lan + 1)))
+    h = hashlib.sha256()
+    with open(tam, 'rb') as f:
+        for b in iter(lambda: f.read(1 << 22), b''): h.update(b)
+    if h.hexdigest() != sha: os.remove(tam); raise RuntimeError('file tải về bị lỗi')
+    os.replace(tam, dich)
+
+def _tai_cuda():
+    import zipfile
+    d = os.path.abspath(os.path.join(WORKSPACE_DIR, 'CUDA')); ten_card = (_xem_card()['nv'] or [('card NVIDIA',)])[0][0]
+    def bao(p): _GPU_AI['ly_do'] = f"đang tải thư viện cho {ten_card} ({p:.0f}%, chỉ 1 lần), tạm nghe bằng CPU"
+    try:
+        os.makedirs(d, exist_ok=True); bao(0); goi = []
+        for ten, dau in (('nvidia-cublas-cu12', '12.'), ('nvidia-cudnn-cu12', '9.')):
+            with urllib.request.urlopen(urllib.request.Request(f'https://pypi.org/pypi/{ten}/json', headers={'User-Agent': f'RenderStudioPro/{APP_VERSION}'}), timeout=30) as r: j = json.loads(r.read().decode('utf-8'))
+            ban = [(tuple(int(x) for x in re.findall(r'\d+', v)), u) for v, us in (j.get('releases') or {}).items() if v.startswith(dau) for u in us if u['filename'].endswith('win_amd64.whl') and not u.get('yanked')]
+            goi.append(max(ban, key=lambda x: x[0])[1])
+        tong = sum(u['size'] for u in goi); trong = shutil.disk_usage(d).free
+        if trong < tong * 3.2: raise RuntimeError(f"ổ đĩa chỉ còn {trong / 2 ** 30:.1f} GB trống, cần khoảng {tong * 3.2 / 2 ** 30:.0f} GB")
+        print(f"📥 Máy có {ten_card} nhưng thiếu thư viện CUDA -> app tự tải về ({tong / 2 ** 30:.1f} GB, chỉ 1 lần). Vẫn render bình thường trong lúc tải, đừng tắt app.")
+        xong, moc = 0, [0]
+        for u in goi:
+            def tien(c, x=xong):
+                p = (x + c) * 98.0 / tong; bao(p)
+                if p >= moc[0] + 10: moc[0] = int(p // 10) * 10; print(f"📥 Thư viện CUDA: {moc[0]}%")
+            whl = os.path.join(d, u['filename'])
+            _tai_co_noi(u['url'], whl, u['size'], u['digests']['sha256'], tien); xong += u['size']
+            with zipfile.ZipFile(whl) as z:
+                for n in z.namelist():
+                    if n.lower().endswith('.dll'):
+                        p = os.path.join(d, os.path.basename(n))
+                        with z.open(n) as a, open(p + '.tam', 'wb') as b: shutil.copyfileobj(a, b, 1 << 22)
+                        os.replace(p + '.tam', p)
+            os.remove(whl)
+        if not _thu_dll_cuda(): raise RuntimeError('tải xong nhưng Windows không nạp được thư viện')
+        with _WHISPER_LOCK:
+            for k in [k for k in _WHISPER_MODELS if k.startswith('faster:')]: _WHISPER_MODELS.pop(k, None)      # bỏ model đang chạy CPU để nạp lại lên card
+            _GPU_AI.update(ok=None, ly_do='')
+        print(f"✅ Đã có đủ thư viện CUDA -> từ bài tiếp theo AI sẽ chạy bằng {ten_card}.")
+    except Exception as e:
+        _CUDA_TAI['hong'] = str(e)[:140]; _GPU_AI['ly_do'] = f"máy có {ten_card} nhưng thiếu thư viện CUDA, tự tải không được ({str(e)[:100]})"
+        print(f"⚠️ Không tải được thư viện CUDA: {str(e)[:160]}. Mở lại app để thử lại, hoặc cài lại bằng Setup.exe đầy đủ.")
+
+def _du_cuda():
+    """True = thư viện sẵn sàng. Thiếu -> bắt đầu tải nền (1 lần mỗi lần mở app) và trả về False."""
+    if os.name != 'nt' or _thu_dll_cuda(): return True
+    if _CUDA_TAI['luong'] is None:
+        _CUDA_TAI['luong'] = threading.Thread(target=_tai_cuda, daemon=True); _CUDA_TAI['luong'].start()
+    return False
+
 def _ai_co_gpu():
     """Máy có chạy AI nghe lời bằng card NVIDIA được không (chỉ dò 1 lần)."""
     if _GPU_AI['ok'] is None:
         try:
             import ctranslate2
             _GPU_AI['ok'] = ctranslate2.get_cuda_device_count() > 0
+            if _GPU_AI['ok'] and not _du_cuda():
+                _GPU_AI['ok'] = False
+                if not _GPU_AI['ly_do']: _GPU_AI['ly_do'] = 'đang tải thư viện cho card NVIDIA (chỉ 1 lần), tạm nghe bằng CPU'
         except Exception: _GPU_AI['ok'] = False
         if not _GPU_AI['ok'] and not _GPU_AI['ly_do']: _GPU_AI['ly_do'] = _ly_do_card()
     return _GPU_AI['ok']
@@ -7385,7 +7487,7 @@ import time, json, hashlib, asyncio, webbrowser, copy
 import urllib.request
 from urllib.parse import urljoin
 
-APP_VERSION = "9.3.1"
+APP_VERSION = "9.3.2"
 # Link tới file version.json trên mạng (xem hướng dẫn: GitHub raw / hosting bất kỳ, phải là HTTPS)
 UPDATE_URL = "https://raw.githubusercontent.com/duongcamphong/renstudio/main/version.json"
 LAUNCHER_VERSION = int(os.environ.get('RSP_LAUNCHER_VERSION', '999'))   # 999 = chạy từ mã nguồn
