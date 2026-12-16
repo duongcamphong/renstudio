@@ -580,9 +580,11 @@ def do_dai_chinh_xac(path):
     dur = 0.0
     try:
         flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
-        r = subprocess.run([FFMPEG_EXE, "-nostdin", "-i", path, "-vn", "-f", "null", "-"],
+        r = subprocess.run([FFMPEG_EXE, "-nostdin", "-progress", "pipe:1", "-i", path, "-vn", "-ac", "1", "-ar", "44100", "-f", "null", "-"],
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags)
-        ts = re.findall(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)", r.stderr.decode(errors='ignore'))
+        us = re.findall(rb"out_time_us=(\d+)", r.stdout or b"")      # tới micro giây: ghép mấy chục bài lời vẫn không trôi dần
+        if us: dur = int(us[-1]) / 1e6
+        ts = [] if dur > 0 else re.findall(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)", r.stderr.decode(errors='ignore'))
         if ts:
             h, m, s = ts[-1]
             dur = int(h) * 3600 + int(m) * 60 + float(s)
@@ -698,7 +700,8 @@ def parse_srt(text):
             g = m.groups()
             s, e = _sec(*g[0:4]), _sec(*g[4:8])
             tokens = re.sub(r'<[^>]+>|\{[^}]*\}', '', ' '.join(rows[k + 1:])).split()
-            words = _chia_thoi_gian(tokens, s, max(e - 0.05, s + 0.2))
+            tokens = [x[2] for x in _be_tu_cjk([[0, 1, t] for t in tokens])]
+            words = _chia_thoi_gian(tokens, s, max(e, s + 0.2))
             if words:
                 lines.append(words)
             break
@@ -731,12 +734,17 @@ def _tag_srt(t):
     sec, ms = divmod(ms, 1000)
     return f"{h:02d}:{m:02d}:{sec:02d},{ms:03d}"
 
+def noi_chu(words):
+    t = ''
+    for w in words: t += ('' if not t or (_la_cjk(t[-1]) and _la_cjk(w[2][0])) else ' ') + w[2]
+    return t
+
 def viet_srt(lines):
     """Mỗi dòng lời = 1 phụ đề SRT chuẩn (số thứ tự, mốc giờ, chữ). Mở bằng Notepad sửa chữ sai rồi lưu lại là xong."""
     out = []
     for i, words in enumerate(lines, 1):
         s0, e0 = words[0][0], max(words[-1][1], words[0][0] + 0.2)
-        out.append(f"{i}\n{_tag_srt(s0)} --> {_tag_srt(e0)}\n{' '.join(w[2] for w in words)}\n")
+        out.append(f"{i}\n{_tag_srt(s0)} --> {_tag_srt(e0)}\n{noi_chu(words)}\n")
     return "\n".join(out)
 
 def _khoa_cache(song_path):
@@ -762,7 +770,7 @@ def tim_file_loi(song_path, suffix=""):
 
 def doc_file_loi(path):
     text = _doc_text_file(path)
-    return parse_srt(text) if path.lower().endswith('.srt') else parse_lrc(text)
+    return _ap_moc_chu(path, parse_srt(text)) if path.lower().endswith('.srt') else parse_lrc(text)
 
 def luu_file_loi(song_path, lines, meta="", da_sua=False, suffix=""):
     """Lưu lời nhận diện được cạnh file nhạc (để bạn sửa chữ sai, lần sau dùng lại luôn). Không ghi được thì lưu vào Render_Workspace.
@@ -772,16 +780,19 @@ def luu_file_loi(song_path, lines, meta="", da_sua=False, suffix=""):
     if not da_sua:
         # Dòng đánh dấu ở khối đầu tiên (không có mốc giờ nên trình đọc phụ đề của app tự bỏ qua):
         # nhờ dấu này app biết file do CHÍNH APP tạo + phiên bản bộ lọc, để tự nhận diện lại khi bản cũ hay làm mất câu hát.
-        content = f"Render Studio Pro - tu nhan dien [rsp-auto v3 {meta}]\n\n" + content
+        # md5 = dấu vân tay của lời: bạn sửa chữ / giờ trong file là app biết ngay, từ đó giữ nguyên bản sửa, không nhận diện đè lên
+        content = f"Render Studio Pro - tu nhan dien [rsp-auto v4 {meta} md5={_md5_than('x' + chr(10) * 2 + content)}]\n\n" + content
     p = os.path.splitext(song_path)[0] + suffix + ext
     try:
         with open(p, 'w', encoding='utf-8') as f:
             f.write(content)
+        _ghi_moc_chu(p, lines)
         return p
     except Exception:
         p = os.path.join(LYRICS_CACHE_DIR, _khoa_cache(song_path + suffix) + ext)
         with open(p, 'w', encoding='utf-8') as f:
             f.write(content)
+        _ghi_moc_chu(p, lines)
         return p
 
 # ---------------------------- WHISPER (nhận diện lời) ----------------------------
@@ -874,7 +885,7 @@ def _siet_moc_theo_giong(lines, audio, nhan=""):
             print(f"⚠️ [{nhan}] Thiếu thư viện faster-whisper nên KHÔNG siết được mốc theo giọng hát (chữ có thể hiện sớm lúc nhạc dạo). Hãy chạy: pip install faster-whisper")
             return lines
         from faster_whisper.vad import get_speech_timestamps, VadOptions
-        ts = get_speech_timestamps(audio, VadOptions(threshold=0.5, min_speech_duration_ms=150,
+        ts = get_speech_timestamps(audio, VadOptions(threshold=0.35, min_speech_duration_ms=150,
                                                      min_silence_duration_ms=300, speech_pad_ms=60))
         sp = [(t['start'] / 16000.0, t['end'] / 16000.0) for t in ts]
     except Exception as _e:
@@ -883,21 +894,9 @@ def _siet_moc_theo_giong(lines, audio, nhan=""):
     _VAD_LAST['ok'] = True
     if not sp:
         return lines
-    out, da_sua = [], 0
-    for words in lines:
-        s0, e0 = words[0][0], words[-1][1]
-        trong = [(a, b) for a, b in sp if b > s0 and a < e0]
-        if not trong:
-            out.append(words)
-            continue
-        ns, ne = max(s0, trong[0][0]), min(e0, trong[-1][1])
-        if ne - ns < 0.4 or (abs(ns - s0) < 0.05 and abs(ne - e0) < 0.05):
-            out.append(words)          # kết quả quá ngắn / không đổi gì -> giữ nguyên
-            continue
-        out.append(_chia_thoi_gian([w[2] for w in words], ns, ne))
-        da_sua += 1
-    print(f"🎯 [{nhan}] Đã siết mốc thời gian theo giọng hát thật cho {da_sua}/{len(lines)} câu (chữ không còn hiện sớm lúc nhạc dạo).")
-    return out
+    n = _sua_chu_dau_cuoi(lines, sp)
+    print(f"🎯 [{nhan}] Đã canh lại đầu / cuối câu theo giọng hát thật ({n} chỗ), các chữ ở giữa giữ đúng mốc AI nghe được.")
+    return lines
 
 def _thu_muc_model():
     """Thư mục chứa model Whisper cạnh app (Render_Workspace/Models) - đường dẫn cố định, ghi được, không phụ thuộc user Windows của từng máy."""
@@ -983,7 +982,14 @@ def _nhan_dien_whisper(song_path, ngon_ngu, model_size, nhan, on_pct=None, task=
               word_timestamps=WHISPER_WORD_TS, condition_on_previous_text=False, beam_size=5,
               vad_filter=True, vad_parameters=dict(threshold=0.3, min_silence_duration_ms=250, speech_pad_ms=500),
               no_speech_threshold=None, log_prob_threshold=-1.2, compression_ratio_threshold=2.4)
+    try:      # bài có đoạn dạo dài / nói đầu bài: nghe nhiều đoạn rồi mới kết luận ngôn ngữ (bản faster-whisper cũ chưa có thì bỏ qua)
+        import inspect
+        if ngon_ngu == 'auto' and 'language_detection_segments' in inspect.signature(model.transcribe).parameters: kw['language_detection_segments'] = 4
+    except Exception: pass
     segs, info = model.transcribe(audio, **kw)
+    if ngon_ngu == 'auto' and getattr(info, 'language', '') != 'vi' and float(getattr(info, 'language_probability', 1) or 0) < .6 and re.search('[ăđơưĂĐƠƯ\u1ea0-\u1ef9]', os.path.basename(song_path)):
+        print(f"🇻🇳 [{nhan}] AI phân vân ngôn ngữ ({info.language}), tên bài là tiếng Việt -> nghe bằng tiếng Việt.")
+        kw['language'] = 'vi'; segs, info = model.transcribe(audio, **kw)
     if tt is not None:
         tt['lang'] = getattr(info, 'language', '') or ''
     print(f"🌐 [{nhan}] Ngôn ngữ nguồn: {getattr(info, 'language', '?')} (độ tin cậy {float(getattr(info, 'language_probability', 0) or 0):.0%}, bạn chọn: {ngon_ngu})"
@@ -991,6 +997,9 @@ def _nhan_dien_whisper(song_path, ngon_ngu, model_size, nhan, on_pct=None, task=
     total = float(getattr(info, 'duration', 0) or 0)
     # Khi dịch, lời ra là tiếng Anh nên không áp giới hạn chữ CJK theo ngôn ngữ nguồn
     lines = _segs_thanh_dong(segs, total, 'en' if task == 'translate' else ngon_ngu, 'en' if task == 'translate' else getattr(info, 'language', ''), on_pct)
+    if task == 'transcribe':
+        try: lines = _nghe_lai_cho_trong(model, audio, lines, kw, getattr(info, 'language', None), nhan)
+        except Exception as e: print(f"ℹ️ [{nhan}] Bỏ qua bước nghe lại quãng trống: {str(e)[:120]}")
     return _siet_moc_theo_giong(lines, audio, nhan)
 
 # True = Whisper căn mốc từng chữ rồi lấy chữ đầu/chữ cuối làm đầu/cuối câu (khớp giọng hát hơn, chậm hơn một chút). False = mốc theo đoạn như cũ.
@@ -998,8 +1007,7 @@ WHISPER_WORD_TS = True
 
 def _segs_thanh_dong(segs, total, ngon_ngu, ngon_ngu_that, on_pct=None):
     """Lọc đoạn 'ảo giác' rồi gom thành các dòng lời. Dùng chung cho faster-whisper và OpenAI Whisper gốc.
-    Mỗi ĐOẠN hát của Whisper = đúng 1 dòng lyric (không cắt nhỏ theo số từ, không karaoke)."""
-    max_words = 100000
+    Giữ nguyên mốc TỪNG CHỮ, cắt câu ở chỗ ca sĩ nghỉ / dấu câu."""
     lines = []
     for seg in segs:
         if on_pct and total > 0:
@@ -1016,15 +1024,14 @@ def _segs_thanh_dong(segs, total, ngon_ngu, ngon_ngu_that, on_pct=None):
         words = []
         for w in (getattr(seg, 'words', None) or []):
             tx = (w.word or '').strip()
-            if tx and w.start is not None and w.end is not None:
-                words.append([float(w.start), float(w.end), tx])
-        if words:
-            # mốc từng chữ chính xác hơn mốc cả đoạn: lấy chữ đầu/chữ cuối làm đầu/cuối câu, vẫn giữ 1 đoạn = 1 dòng (để dịch nguyên câu)
-            words = _chia_thoi_gian([x[2] for x in words], words[0][0], words[-1][1])
-        else:
+            if tx and words and w.word[:1] in "'’-" and w.end is not None:      # "don" + "'t" -> "don't"
+                words[-1][1], words[-1][2] = float(w.end), words[-1][2] + tx
+            elif tx and w.start is not None and w.end is not None:
+                words.append(_Tu([float(w.start), float(w.end), tx])); words[-1].p = float(getattr(w, 'probability', None) or 1.0)
+        if not words:
             words = _chia_thoi_gian((seg.text or '').split(), float(seg.start), float(seg.end))
         if words:
-            lines.extend(_chia_dong_hat(_lam_muot_thoi_gian(words), max_words=max_words))
+            lines.extend(_don_chu_cau(g) for g in _ngat_cau_hat(_lam_muot_thoi_gian(words)))
     return lines
 
 def _dam_bao_openai_whisper():
@@ -1088,7 +1095,7 @@ def _nhan_dien_openai_whisper(song_path, ngon_ngu, model_size, nhan, on_pct=None
           + (" -> ĐÃ DỊCH sang tiếng Anh (translate)" if task == 'translate' else ""))
     segs = []
     for sg in res.get('segments', []):
-        words = [NS(word=w.get('word', ''), start=w.get('start'), end=w.get('end')) for w in (sg.get('words') or [])]
+        words = [NS(word=w.get('word', ''), start=w.get('start'), end=w.get('end'), probability=w.get('probability')) for w in (sg.get('words') or [])]
         segs.append(NS(text=sg.get('text', ''), start=sg.get('start', 0.0), end=sg.get('end', 0.0), words=words,
                        no_speech_prob=sg.get('no_speech_prob', 0), avg_logprob=sg.get('avg_logprob', 0),
                        compression_ratio=sg.get('compression_ratio', 0)))
@@ -1199,6 +1206,8 @@ def _loi_can_lam_lai(path, cfg, ngon_ngu):
     File KHÔNG có dòng đánh dấu của app = file của bạn tự đặt/sửa -> KHÔNG bao giờ bị đụng tới."""
     if cfg.get('nguon') != 'auto' or not path.lower().endswith(('.lrc', '.srt')):
         return False
+    if trang_thai_file_loi(path)[0] != 'app':
+        return False          # file của bạn, hoặc file app tạo mà bạn ĐÃ SỬA -> không đụng tới
     try:
         head = _doc_text_file(path)[:600]
     except Exception:
@@ -1258,17 +1267,34 @@ def _xoa_loi_cu_cua_app(song_path, suffixes, cfg, nhan):
             if not os.path.exists(f):
                 continue
             try:
-                if 'Render Studio Pro - tu nhan dien' not in _doc_text_file(f)[:600]:
-                    continue      # file do bạn tự đặt/sửa -> giữ nguyên
-                os.remove(f)
-                print(f"♻️ [{nhan}] Đã xoá file lời cũ '{os.path.basename(f)}' -> nhận diện lại, chỉ giữ bản mới.")
+                tt, mt = trang_thai_file_loi(f)
+                if tt == 'ban':
+                    continue      # file do bạn tự đặt -> giữ nguyên
+                if tt == 'sua':
+                    print(f"✍️ [{nhan}] '{os.path.basename(f)}' đã được bạn sửa -> dùng đúng bản sửa, không nhận diện lại."); continue
+                can = dict(x.split('=', 1) for x in _meta_loi(song_path, cfg, cfg.get('ngon_ngu', 'auto')).split())
+                if not cfg.get('lam_lai') and mt['v'] >= 4 and not sfx and all(mt.get(k) == v for k, v in can.items()):
+                    continue      # cùng bài, cùng bộ nhận diện, cùng lời chuẩn -> kết quả y hệt, khỏi chờ nghe lại
+                if mt['v'] < 4: shutil.move(f, f + '.bak')      # file đời cũ không biết bạn có sửa hay chưa -> cất lại chứ không xoá
+                else: os.remove(f)
+                print(f"♻️ [{nhan}] Nhận diện lại lời '{os.path.basename(f)}'" + (" (bản cũ cất thành .bak)." if mt['v'] < 4 else "."))
             except Exception as e:
                 print(f"⚠️ [{nhan}] Không xoá được file lời cũ '{os.path.basename(f)}': {str(e)[:100]}")
 
 def _goi_whisper(song_path, cfg, ngon_ngu, nhan, on_pct, task, tt=None):
-    if cfg.get('engine') == 'openai':
-        return _nhan_dien_openai_whisper(song_path, ngon_ngu, cfg.get('model', 'large-v3'), nhan, on_pct, task=task, ep_gpu=bool(cfg.get('ep_gpu')), tt=tt)
-    return _nhan_dien_whisper(song_path, ngon_ngu, cfg.get('model', 'large-v3'), nhan, on_pct, task=task, ep_gpu=bool(cfg.get('ep_gpu')), tt=tt)
+    ham = _nhan_dien_openai_whisper if cfg.get('engine') == 'openai' else _nhan_dien_whisper
+    lines = ham(song_path, ngon_ngu, cfg.get('model', 'large-v3'), nhan, on_pct, task=task, ep_gpu=bool(cfg.get('ep_gpu')), tt=tt)
+    if task == 'transcribe':
+        try:
+            moi = _ap_loi_chuan(song_path, lines, nhan)
+            if moi is lines and lines:
+                moi = _tim_loi_that(song_path, lines, cfg, nhan)
+                if not moi:
+                    moi = lines; n = _bau_diep_khuc(lines)
+                    if n: print(f"🗳️ [{nhan}] Đối chiếu các lần hát điệp khúc: sửa {n} chữ nghe chưa rõ.")
+            lines = moi
+        except Exception as e: print(f"⚠️ [{nhan}] Không ghép được lời chuẩn, dùng lời AI nghe: {str(e)[:150]}")
+    return lines
 
 def lay_loi_cho_bai(song_path, cfg, nhan, on_pct=None):
     """Ưu tiên file .lrc/.srt cạnh bài nhạc; không có thì (nếu bật) nhận diện bằng Whisper rồi lưu lại.
@@ -1344,9 +1370,561 @@ def lay_loi_cho_bai(song_path, cfg, nhan, on_pct=None):
         lines = _goi_whisper(song_path, cfg, ngon_ngu, nhan, on_pct, task)
         if not lines:
             print(f"ℹ️ [{nhan}] Không nghe thấy giọng hát trong '{os.path.basename(song_path)}' (nhạc không lời?) -> không có lời. Xoá file {suffix + '.srt' if suffix else '.srt'} cạnh bài để làm lại.")
-        saved = luu_file_loi(song_path, lines or [], f"lang={ngon_ngu} model={cfg.get('model', 'large-v3')} task={task}", suffix=suffix)
+        saved = luu_file_loi(song_path, lines or [], _meta_loi(song_path, cfg, ngon_ngu, task, True), suffix=suffix)
         print(f"💾 [{nhan}] Đã lưu lời{' DỊCH' if suffix else ''} -> {saved} (file .srt: mở sửa chữ sai rồi lưu, lần sau app dùng luôn bản đã sửa)")
         return lines
+
+# =========================================================================
+# LỜI BÀI HÁT: GIỮ ĐÚNG MỐC TỪNG CHỮ + GHÉP LỜI CHUẨN + BỐ CỤC NHIỀU DÒNG
+# =========================================================================
+# 4 font có đủ dấu tiếng Việt gắn sẵn (giấy phép mở SIL OFL, đổi tên từ Montserrat / Lora / Anton) -> máy nào cũng ra chữ giống nhau
+_FONT_NHUNG = {
+    'RSPModernBold': 'c-q9h34BvU_cuN>X&bsXP1CeZnlwqXbkEW>-S;+Kpp=$UC~GNDc3Fx**%1(A6I2ip+;G7S6+u)4Ma2abANLja<?(S}9#LuXo|$`dbJG^|_xpd|_phJf-hO90bLPyMGiPRQ5Jm_^q18x&Cb_F?YTf&W&PM3yy$Injck}Spyqce45qjhpLMu<ZTiYs?@5dD*oVOaGpq0a0bL=CZO4UHx=}^j~t~s6adUpSND?-ulAS8|I?p!zz@E9oX06d3u&t5w1nXDhiA(Z?pLf0LeKDBd-Wz_F&5ce&Fyy*Z8IT5-9%1ed6Q>V}AS@PS0>&)=?^FU<G?8~}3KfmFm4x#w3q5QBpolE9Pu0;<)d>y1uncF#MYFW($IYNhle)875%NF){Z$fsce;tiSw5_2CZCK~|c4Bn#Zzx;><skIIf6=}4`Bm*hH+$1OUj)AxQ~`g6AcDC6AfM!UZ!ki^?|akwGJ{{_^7;RhtYc}`p)ruF9R;(R{Qm{P-$CRSd^N-%aupd3SR?nu6ObL(h!fw8&~SM8>PBrtD^k#tC?(|{j)tH%{4C_VhQ<*MInG)pA&tl)iS_>c|2mL9?itkR4-$-Oh43MYWKTH?qfhc4(qAk{f{>9t3sG(G`&^*!LTL2%`QC%#p<MRv{g(WW;)AC_`e|Gmax>KPe>3btT6kJWg7+;kF0n&9HX<1dS3sJzfYY$gds;%ET^9>V$hY15Cwota_iMf9B_=4(jfSu%7p$Up7H}(+{Wi*>Pu%ML0>Ybo*ahK72<N#t7XKVP<GFMwlwo^OIli2}dw;;wyyr<4@R9}_gdd^o{^5K6IT`qW8}}r05Mj>&!TY(ymu8{&Ysq6kvnT{Th019gf?EUIG$0tgr-OR=cQa}h@Fw8XUnrSAh2TcofWQAQ2awh9i^T<94)LEr+xZ}Q0!6YXjh_Q?p9B7ng7<fFB~tv;Ac;feWEp6i!9uU-{aX~}dzZvQU(k@?{Y7~Hp9cL!!eD8~pv3+d@qjKl;{BRFB|}gN`x`>g%_!z#fqdfi2;m6G?8U<SqIb$u-}{}&aLLevH2;4E$yfeB9sz!c!zpMleU3${i-y(w^D)SOsqhF=1wkD_AHw@w&|7OE&;RRC;QgKyp;){N1<^pB0_<WT-}?)Dz5*c+_;3vP@HGEC=6xQXChqC|4BiVk9F^b#WPw1Rg}A``6NFFrunEFn5dOoZ@jeF61U}6L9)mdVYh)?BmwRsw2y?uTklUe-+fgC89qQ%Yxo{6ErcYnJWVZJ=JRe1Ke|w*2&u>^<0sQ?oluz-maW{&=9p3kY6sSZTd~K1`z&JVP|63d+=Lf-W0ABsy3cLT8`SyX#nc>-Awz;4pN0ACY4*cMPhI@KH5@A^ovLVFcw^1}PpxA#LPC|al<C7q7&!GtR3<%yog!iYoCwUkZ{eKG2UL^dJydXEeAUO^;&?N$y1!KV%MEM4UyZilpx%W@@%tX3N1x{9(oW4fh0=}FD{@j9;_yH70wxeVWHW{R=#aUp>fgMEWWH!EOzut%R_&O9q+M%wo-V0#6s>nn%glvNOa0yaUnSl2gd_Ssz5D6g)LI^tHO$$mwHGGH)h&O;OOoIyKMTOM-QzhwuC(yv?X!HI-+E50r0$XVnglAD0%-u44llOfH|3VLg4gDOHu?|@=tW2nNPoFSWi}8G~2k!@bKgh{?XxDlaL3BX3PN+*w#zPy&qc~UvX(7bnS5O-I8KvP}-Uovsplv@w{L?6$D3M$uh4~)>@JvN{#rQ?_^l=o==5VT$4?_3}=BG~38C+-<y^BK@drn3<l)sWSC>~m}5JESEWe`U5?=SGr1_%=%ya?fC2=gJVfR<+RX?=mN=kDUeL<n8|LU+GF)6q3sBA=Irv;4a53n*U(&tjgA5Bc<Z2$LanKqwdG>*k+b{b(BfziZooGWxeuT%Wkz9e>m2>-)9&EZ@!-_`HpLyXYGD7@u|--~Mi%Mll_}I^Ke?nWvwIHGIA;+&j*Mb>l(^4G><0&<)`(2n%oqN+qLlCY3vW1u20L2mfOB3<~)Zp0z+#FpR1kRDf2Zd+`-`3%(ZLg73fw@uT=Rl0po`L0qJi43`8+A|-N(LZXtSNDP|2n*EwTQsPn)Q<78kDW;Tryk55Yw4y>-w%(67;B9ypJ^<z1i=V{jiJq9CoI+9|L6Q(jv``L$a&AtMrzE7P{pG;y7x16wVgI}LfbbfNWGDg+0s7IWQy`rD^jQdZeY*csH?*>r$<#NPkbB87@(he}L_Q$@l}wU6AOSyt<VDGAlJ6z|6|LNXBf;5$HIozMS@IcqiTotN<SX(yd6T?F&XC{8Q{-RdN%Ar|MV=;qkw3_v<T>&s)M`NK$bqWRROrVZkhvY`TC^8r=st8Dr2iWj1;1knj>cA;hf8od9!B0JuaNhMm%Jfaj@$5JyaIT)6F-O#;}iIK{2u-Ye}#X;e-J6jhQ4r;ax#pJCW}cgSxeTFo#buu9eIcJk(1;!`GNdGek8w=@5#R<%g8t6Ch`&SkpD<ll5Yv<Sn`Bqg#?kW$qSNI<Z*H{`ItNkym^c~588sDFr)>Js-PFM&`4B`>d^?a5v@XN(K=L#9z(C76X+EB7`*_i>~mOyV{jZ+;tKR{(uil`QFsDgh^OLtxCgJsx8ZB>_4sD|8h#PKjL+g7B$z145E4!-B$k{9X_!XFka1)p*+A?tJ0#*cNP^o@5}pg%c_nD(wV-LQK$)PW^YE20(_Dqx@g1P;uSG4OF+1=<(3sbu+4vDO6CXiy@uO%CK8BX!r_myqrMH76uo=IJR^u~h3w{f2z%QVc_+7LUe~5PDPx0qyAO0HMg1<vI;s2mp@%QLX(DR4zpXed%K@Z>y_%HN02|@3Gc0Wl%(OX1|J||h|JCcWfAo=Kf;zH+11?nTU=mM!hf08O3LYi?f8IFTU6V4(%*h1#vSkeKbbRjm8xj3CH!1-i3t|V9DD%?b_!6V2nJe*uhhT>(&1hd3)&<Hk|drCn=mf>w^9O^`4VN`#CF2gpo6>UR%@E7<S{BQ759VHU<6nd2;qOXY!H{b{|3P<4-G971N2X>P!cqG{aBVY=CfZR%MBe#$P$cZYz^K>J+9sh*xM~@H!EB^6l4SoqdNy4z4jKyj)1t*Y6IEhTgD$<4T1Dk3ZQs5adPhAdr<v5y!kD^`p6ZAewMIR6&>cWTc2PhZ(2iwsM{4hE~FwBSZ!9G}oJ|bqA!>51^JsUOSo6snHJGuhq#H;Wd=y@VTZ<7@CBPl??k`f$GCSWtU40(tf4<RjRA$|fa2Ak_q^aNNDa<J0eup)So$kAsc1Dzpp=p~}S^<*2;fZuFA+K)rgJp35g<udF<6Y$;W8hj4@hvcIFk}}*#u9k#K!X+`1c+fmB_ezLFD~XdtNo0}~uvHeIRJ;Uigr&%gd%>1m18alLs0eQX`(`V0;f*LCZ$e}6U1&7E6E)%+&?I~>s>8d{H2e^n54PtruqBq`)2J6egO=b^=yLodx*ETO*5g;vb@*d+J^l>cfWJhy;UCZe{3E&p|BP<N-=c%~zvyoKJGuv-M~AT&Jq*hF7zsiT;y&~VNkgBKbo3tBs_zm#`jX_JuZR`>L<-T*uul4g6r<lrDe{s!j7UBDgH)owNHxZ!0f&*1IGnWMNYaj_WCTtmoj8YFjum7)&L)d+8kvuC$x>`5OK>q+ja_6JE+8v#Az6uw$SPb$*5Oie1+FHWa5K3Mw~*bqm0XXXBduf&*^V#6zc4#TiD#j3JP~ZLPO!ly!<wcG?4wCw3ywx1xC2S?STqEWL&10qYQ?vrHhch0#P^^Eyax@#H=-uI4-E&KYAE=iHsRONmH1!iWfG6hk_7ZLi9pYiD0G@cqvuErdWJ-ze~~2gI#HuHNHThpXwYj!g_FrttR>x8M`mCHnT1oyY-}WRu%67swPZ7{Ay?r#vK0>{JD6IJgBh;~xxqi%jTWOT(Qb4bI)qNby!{dS0eNva=ruEpqB1-jkHy`f*H+=pcsFRZL-=)kj)W2g(UFm45}8eokf&fy(@93c%raZDSh7K~Q?g(3WsokYCTK)ZXV9FWB|+<gwg>GEx-;mLpzngt2dje3!LH!S;IYBo!3%>|1z#1sC;0Z@Bf(Dv|10>D;GaTpNMuN2h%v+#QW8=h(iYMgGCyQZ$kvcILcWvgq*c-;X@~R%>8;ZHr5{Ou9fF1!hKwIFW5}W*Yldtca{Z74Lw*d^g=U4$2|XP8a_D!Ve}n~xm4-EhjS8C_HaDy{?B=k0!;XbL6ZUG@2Vq}_oevKRj|o?YTf%e0%flPPXNIo`-xPjb_(S0*!at1&iin9&N0=iV5o05|BQB3v8?i0oK*XVl$0JThycTgT;`<0sWLTskGB>h3a%kk}$Q_XfBacKr75Q@HyOEzq{up^7YDiRGRBcpCR8Q2ZsC%Nmh|Y}8kFJhxjvgI7CAueiUG%ll2cjR2elq%{=nta5jy@j~6cZDpj+q<N8?zy1XUzVXgE2>9o{D)n=EIopWNulj>`K{A*)6hrWyfVN$v%jUiFL(R#SV|%68n&x$VbZ8$hXS($PdULkRO*nFMmh=x%|ht)VQf}^W)aUZH?O(cURoQaVO)>#JwH&mBOZ|RCFk&DdsCyC^jl?Rot(5OmR-}O?*UrdVF5|*!b@Fh4HK6H^=Xezb*c7{K@#U@gK$i5dW7_s+23W${b~xa=3D$a;~yhxk0&8d8_i1gro#hf-RvUVOYZCgqsrXNq9Tq(}eSh%0xqAPGV7_JFzu!V&a;_t%-XQ4=0{XJd^l#;%A9JB>t78OUg<rNSd0oA!$d_-APB2P9?pP^j^}JNk6M%Rn4lgs%ff4s&%SsRJW=gR2^46r+Q2Eh3Z$eL>;S6R$J6Ab)~vVJzhOsy->YUy-9tY`eyY#>Z9sY>X(yU$yLe2leZ-APQESqQ1UMtmu8w~zGk`RO3ihen>F`nzSo+xleKfTOSS8@JG3`y@6tZ3J)aT;c3o@Awv;_72T~5DJeKl&%IhhgrhK2$r;E_3bm=;$u3XosYu8QI&CxB<U7_2lyG8exzD(bsAElq5-=jaEe@EYE2sMl}Of<|iEHbP%Y&PsNJZpG0Ri8RF^{UjPsi#t3G0Kd|#x$eTSYaGy9AlhnoNruV++@7Yc#H8q;}gc0jqe)2F#crhGewvZOcqnIsm|18y3Dl9bg$_}(_5xbP2ZXRFe}Y&bE|oxd6xM`^C9zN=F{fa%;(JCnE$kdS&}VjmR!qRORr^vWvAt+<tfX{mUk?lTYj+onHG{JOVg#*rnRJvPrEwpRNBjF@1%W}_I+AkdPKS^Jw3f3y*hn(`h@fu=}XerrEgEaA^ofLpVK`Vp&4-*YcjTE?9R9~<H3w4Gh;K8GcB2UnH8DMnG-YTW<H#il+~U!IcrYV@vJ|yUD>O$Z^*tq`+@A^+0SLamVGY!yX^Bhi8+NiOLDHr*_pF1=iZ!0a!%#Eobyi3=Q+Pv3$5d<E3J20AF@7SeZl&M^&{&y*8kelZLPK?wkvGgY<p}6Y!BETx1F}VY5T<Xqs?oNvM1S%cB{SE-e@0dpJ`ue-)O(azTbY(e$4)i{jB{x`@ikKIfgjm99l=IqroxCG1)QK(d*dY*y(uCaoq8o<44C|xgoi-Ty?G`*OA+uyC8Q(?#A3>xliYQko#5c&$)fhA<j5winGkw=p5yo>|Een={)BAJdfms<;CY|@`mSa%X=d4OIL!+;%alPbKT;4Ek7yWmcKUth5U~Th7{x#j3}5`Ft1=u!Onuc1qTZ5WB)&0@JYdU1%DKV7Mcrd3Rf3CUih!V?~0T~1x0m5?L~8nt|;1Gw72NaqQgZm7kyQnT-;LJRoqj&x_C?R-Nnxrzft^g@sA~_B%&m#L|?ME<j2y8(uJjOmSvYsDw|WbrtFdO@bcF3{pBx||5OoFA*)EMXseiBv8-Zy#lecR6(3dnQt?-1TjjFKD=V+5ys7e@%2SoERDMwTb>(kWxGJ(rSCw5=Ue!`Hp=xQ>?N#qod8@;#mDPsooa*B0y6TbDld9KNZ>zqw`u^(YtG}orHDNWTnw*;anvpe2YxdRLQFFNFshU@7KB)P+=GR(O8&R83n_6qFEvT)nZLOVDJE!*Y+AC_e)b6Rhwf0c$@!Dr=U#We+_Uqc;+{7L3PH^ko+3q5Dox9CF!QJiN=HBbR%YDRs!hOd5j{6Ju_wGOIBy|yWadpXcrn;QE;<|>qF?I9mw$~l0d#Ucdy07Z~s1L6<)eo&7Q{P*EbNxg0&(xo5kTk?Jq&4I<ls42hG&PKBn9#7kVQa&|h7Z`v&;tJ$z~>-AQdm^WbTXq(rnBI`JZ*Ta=XP?uueug24&wb8R!Aw3PKv@|feMqOLE?~@T{>kHc0P^sUirD{XPpC&a?l)PY~Sr0ckc9hxm=R1Attu&luE+Uc(hBvcMG^2@SA;jP!x}wC703k5I-A@$95X;jTGfGga2gwg$MpY{#m~KEM7MtegVX5g!s$>@$(?Qc98bS0@~xpV??-3@|IBE9AA5IIr>v*&(;C$i3uooVE$RY{4D;L0r3m41pO$q$2cIKwx?_mx^)5d?htSy#)DKsc{2dN7UJhadBcQ!$Ao-RUq0GSa$JmGcwmt7W<vTs1IqK$7aBm{SpnCgVQ7nh?-FoBK>8j5R|#~*N%BQ>WrEd-g!CT^cpRh`<T)r;z!g5+^F=`WApM11NCM?Q2CELjMoo0!xCw^$DD1i$=O6B?z97rOUD=+;@#yKEyVww#-go`AD_6cJsk?AYpyztN{1C~=@v!|*(I7f@LtyP5OFe#2zQW+bE|*RrmFW~Pk`>sgQ$*pF&)&7zb1V+yDb>X2xe3qptOKj~_@3sztuRnG!kg#vJvi~&Yq`3D42<U~+?d7ld^`laN5EAS2Mq$A7Vsn-2j78#X%Kt7A}%Dv;IhZl7lYYh&vWLQ3<js~r4~=SYGXmSJFa1F$u(P#-r;aM9S`ra!+$`?)Rw#vIo7PUlCe{_8&XpZoAi3U4!lCF7A9E+UV=tYs!**rlGZN9VFXD~Byj9FP!$E#!nu!Dlc|(AfIIq-ka(s1A5dAJqK?R$+L)e|s2LI&dkLCxQ+iitvvpsB#hU1ud5IQy-2s%UfYP%-X&AKZXU4xolp*4v*`*<rG^5j@1j41t0VIy$iIM|RJGXjVdyS_~85iH_r)?8QO$N!r*+9><19QX1geRsO&FRZ^KosKqWUTiTtY#1yQ7w!!wPcKE7T4bQmv7y<jU3<ZnQSnorf!@zYvybyK@a=0uaXxL6j!6qCeB=7v^`!aHJJ?hC}@EO{>*bJLqhOvty{Yb3%j?rcJ6Vk)Q_-d)H#xq9d#M@5&D&mJyFid>zkX`Pj*(9FR-Mmoef!84Ni5sWkFdDaF5j@*&1X54;wd=EMWcLAD0Pu9HlCR!$Tw)3y=>LQky7xiLzn>@M8ilr8r2w5q7AD!Q2voz;9S#cIM{g(RPP~DDWj2L0-EpcjQ!?MQ%>?yxzKHdO^YTtu2%%x)yteJ6EmFb!XUHbifl*i)WO#T5#N&At6bLeN7i<5uMBR-p7DW0y1Sp;4X7u*Colg8*iNDS-SO-ol;8`Q2r&VW#eCx01_0&%MdrBxFJPFiH-Qio(H<R9_U%WqIitmKBjmDIX>#f*|YYI+Mm^4Trw&PaU(qVMRFXt?4Vr6!z8&#z*(<Q+|1#$rzKN44M6K>`pUseKm~_;ey4Qtc!(suik0Tg5}~w@t1i3(+N}>tN#k%CO+DoyB$RzjNG<i14fC0}6e*PA(>lL0t&>Q-{DWwn0lew2XZmxhzj_(SH?KQ@78THP7FzTz*Dpf*r`$qi1ZD~H08kh~d#h7#0-<#{oUo{q868fbQxO-BbFbXJam_29Wu(q?-CcJ%9FF-jx)v<o(O13wdW&A4$@j@{e_xTEZ~_Yn`0u{H;&9ei7B;UA!exF2S>m%T7m6mX+JMQ5pQ8AB$P(7)RlGLH^2q|=y9Hbh_|1c)m-*6zK3Kx&sp7N*&(SzhDJF_uqO2Hy-4e`fwJP4$%HnOk7;39g$rIJZ@=?iSGnl_TY6E8RHlV*vdj~0Zmakk!&o2Yw7ogXv4amha8!#|_9_*W!4bmQ6055k4I0?Xy3Aj|?Wn@76SUUzOKQy46vjVO~$<&79@m&IL2uR-};3_fBY<jMJ^L>0rDY)hm@w33cTf_JE)grnx@jQ0YQwv&uKg?@3I<J}NK*@6`*$b~wvk4v7Fktu*PT%;MZrNowj&Mz>3N9a$<r=rJ)V<k}mss1Bs(0zqvLARtpRKGLT7J2$*m+%4-sG~prVNv_CCkxZRVJ&iiHeVmN=Zu6?vQB|hP345o!V62I<3PuMmp(ug&=`II{IFLA#yWGJqq??%^rN!9?$q|5%#_X^p^qsT9^y;CbKJ^QfHQ!pc%gD0BDxSN0D{*aVZ7L^jK9E4#p+3YjQhM3gR<jV|0ojY^rRJN={xci`JNN=!ofd_8yU}_WWMn;Yy<WinTE7Y-6(yvvKLXV-}6!eR#txPwy%JNM=(??O@~idSM)n<j0{YK%z#1L=|urha?(WmdRTjP>asR=CxAzBbVzJshM^YHKC#i-qUi`6c;J-3@cY=m#3$fXC)*%YSXpuiiAbF$%{(cw$I4VpRy^+*|n)Pb#YEcwJj;hR+V8)cRSRvM%8kID}_yg8#<koE*WqZG%-x%w<F<iD&h2Rrd=XI!Z-<92z{m%NsvQoX5=aroU-*v%(%-oSCuUvn>XfV679Jn_T|x~h1L0abFwO&yP~RQmK0BL=ABu-$9-mXYD%g}qrO&`>eHOFpoU<2nwis_W?paJ5{0XP$$cOGxMvT~;aP0dPUS~u8nt1(r@eNvlFe9fy4&rFhiQow1GAKgc3)w(Dm$5^dTuT6UW#LJ)x#UZgEVS#WKZ9xbrZ4(KE7uUvpjx=T})~N8vo7;beUxie4uq37#-8Mw{_j<See@D$ZE(<PR^~*%p93<S@Hh&4jmGV!OGGFX0zH^pPkv@Oingz&d45<gohyBDtnLVmFfH(utc!d-ecN(IzI<2VS2lNdRahvKOW=5J-^d7@i^EIv;DOm6H-fQYLI;@lWm|=C<pBSga=}CQStW-xhA)5ip?BnO8Ohld@;dqFLr<yfL(2}0(u6{SS$pBf|$_}I6Q(Bicd9GmsM*l)@e$d^4;pGYpP4;jdf~mPMh|ATUEARV^(R>6tM<%i@nyMF6=0=R$0xa9Nj*FBRv8~R3eTf@-mV3cO0QoEB$-P7>XASzoc+{+}nF)5(YJdz308#$YtaO*y}-U=28i5xKwI(fr<!V0cVj(&3W`CiVPXIx2G&ICuMi!7JW{VOs`V4P020FSg@*W^gLJT^zzVQi>t>R_+r6rVTq}^hIsXmA%?vvLlhc?EGarxuiTlCq0ViwI$QIj&2hTXW$w$GvZ#*aS6LEXf6E-;X>-UV&}x!&x^LR)DA*pR%YF!0cHjWLDKG?-Yq^joIxv@!=1f1`*9|$-`d+0@3_f?*{{3I~_A>36!>>1c_;JvE;ay=Ry;Z<vunPufEs+)GL5{{G*i+SW^#uzv2U`@n98$(FvxxWyl5%5{B2!{jN<~7tsw>Kt*1p5no^K;U8$*V~L_|c+Ee^J-t@+;yEgXcB7)ptN?+|bjfFBcZsSg)?00Isc6kFTEzBp|W=thUE_B5>=v{epB>@L7#U?-4jW?u^-4Tu7U2d-<oI=9X?!&>J)-MZUz?dhmY<JDT-@K$`KXWi`UhT(R+(6g0q1K!Nqu!7S<-WAMSLeDzQVOog8<$zNU<(q)75T%##>HFg`JiZI?(IQ;O<39pEnem9j36Gx#d~T42$H7BKacT{DSKvyX-U!A+E}xXkM|ntjCB~VD?m3p;Uw<f{9@Y^!j#+OUuJz7k9yqSuy9C_8r-%6o*E21_;Y);i<8Yc#Z-`{No!VaI-e2$m<`Y3RHad0Et`X)+MgHWX(*{+fCdR05h)f^Xh|hb}sfN%YJEEiMtVrvc>-T9xcY>&nKJEDrp320}Ovi`!2T0Y$Yz~g1)j$zlqn!7e@NBlW@!=b&)#3ft`!oKINsZs0a>@)&I#+%)Y(?5^b+K;r&-mz7QBM2nRO2+9wZ~Jt=}Nj1qd6H5ckq4tC7XKzC&fNF98e}5UjgMli2D_doxQz?(=HOiTLG{FT}=0`rBsY{5*PkG9A~}fd1J2UyJv9h=WB5N-gCIh^Y}u~1;z{ARh~BAN|!JiujOac7GYH*#$`SnR@a2}+qK;6*n;?Vu^*))v4yRRX(?gkJopHhow3*~=jT3w%<m)rDw@-2Y>Us1@B0r==}jMEWtmB3T&@_R?0ZEZmtXUW>rp{HXL)Z{2jc|mcd&#`!%3UteV^>(sQWo+GV9sBG#A=I7Wr1Kq=U6_uYU}K9KlfxGSzQgIe3e91eDpg4{u@RQehIxAphpefHQ8Zcy9xxM<_W4rE+UNur2&Ja4*$ghLD=Pir0EC@cK<$iWEwrWAk&0voW=oUpc0-m7_`+TTV%@B$aQk8NW{^v;5uoJ;Zws0?JiEe(E{+nzJe?&Q|GD@A`t{t)vII5zTmk4cH;4zHA7x+S{;x6i&L093|S<N55+#$33a|1L&?hJ^S%w&lp~gdKi!I;^pfBLB4vJKDvu<+XI4!rH9cV;7q5NLm&166<}vpz(4_YV1R+cJp?Twyue#f?@4viqEVw4ClsY@7`<%k>1t;|-RaWY)ch1GQ3rH2LtBQ1G!EOj1>fuGs3@zf!#C1ra)}j=r-(eH;e5NHY-l@e^V(sjZu6`h2CdD;uR&{H^JH^U7A$8{b{{8Ya7!t0w!4q#fOuB(<1%4ZOXFv?`*_)zcHu={cKkTVPB#je8}GZw+<2dVZXBf6P-X>SwjTHbthQufHQ-Q~*^*HqGstqO;iO=TgTic>?VmJgd)t?9K3!8-)Koh4@}pOVhG>$=(T7rpHt)aIGac_7S~s-Cv(h~=n{e_N)WYQPK29Ea?@%{+NRUS{ttz0Ej_PJ_DWi$b);<ypBD#o%)_?j*LrU+c6`N0yk*ro&IdXLL-66F1dVy;ryV?55>tuZ^rDu0(?@FO(m4OyP6ro+64ITYj!F2tYxNN04`&4@U1lsN2&^|wtlDtkPcjS^Q`nC?8S&_`GhhQ)1MI=XNvE|FHM$L4Y%2uhI35@R?xot*a;f!q~+qO<GDw@8v%~C^sur(I`8I{+yZuszZU3u)eesbOc>VwU$cdDuFOMS6)7D)E~mz-ncGdaL#!CSay&V=Lq6!9(^>vV7nQ1$}z>WW$W+uQfgnoa+m-PqRFXsa`s>TF#*nx3vMDz18_X-8P$?1sA8MMbmg8fF(>U1+!EC+6t%)}#+}r?`8U+H!MkOMBf@a=BH3B$LV4abDV&`Bqzi?-p=5;5QGFUdE?~HMGP6tFRDq2SS6SixHJOoO#KP^IooHy!UMa^OEU7pZN1pUAc_+vWe*$n17a#pT_?(AbtVXF)tg7XI{3z_<3+Luxt>zbpiG65O5;K+0N*3ey4RAztg&m?u_#JjtTjs7s)ph@I3+fBB^AG^D%wUpT5ul`pyct7R`e5=e&eV#=*JO!hp3Mw^E?vhi)Fxk#tF+pSiQ$)uGp?MGTn}BcC@Rv)TA@W`%L^F|fXg%6_C)E7OFV6}c%RMur6^Yevl~5rzaE3ceu`(56@W$sm=5aRNS&2d`d)2e0~hAmG>YIOvpRgGp#qKq<Qf+z^2G2)HVsCv`$k&i6?)oOZ6cMEoo`M_I#qD30l%3{=Ln0aXSrHc^Vz5iEUahxlx3N&jwoy0*zs=M0NU2oo!*nnm@t;v}_7rj1C5EiCNUSKn6T8cOW3`IzKQUe6R3eYS6&m=J9+#>o>yLt4Tj@!I}MjN6~%dGWrV7cc{agQa|o+heTYwWz_TrF{g`HGCd+wQgnmX|SDTU!iZYWx6Rz?o3;YeuaGxdC})Os3{BF$||qs`tC8PpYS{lkxWbUqrM(BQFMStyI#m6k^;64<9cVF(0j|+I*f~V42Yi*5U&~#&&DzJu7Hc6iS64aQ?7Ih{zacFnt7!~epq~v+gQ3|e^H0s-chvQ4qiRpB|B>0EVidKs-(C*Yrn`f%Xt`|fO;ZPLcs2x!6kDFo93=sTs~>@(4m_ry*7IE>C%#t($k~K@zO=j!+Xj`d44%RHqUCy8_UnaPcTk?!H>uq!3KJQX|pf*5n020NOV7K5A#l{=}daj{j@-8`fsTXpsoL&T7OD~c0U0#xDwVYPVufdS7k8R2A}Pw<?X(WE8p|v>ACyztk%4JWj)Qq7nRK=PxMtG<_T+;G&5^JkMaiE14{Uts!4|(Mj-w><KXJ7rp6KWvxydSe4%wzz31kO8Vmf`+bd76bLJY;V{Ow$<Fdgl2ff!Oxret_T>rpc0qYNp2bbAQt?YOgzM^6EB$sQ_>V}5J?KwH^i%sb@cD2f0o1R{4SHY8H7hFEML>U`=Iw?JI0DU6O%{@I2#pBHJb^A`fe?^}=Avq+JU*p2f8@g{919wzJ=S-mM9cG8pC>F+oJ-4&|{?GldAM#ZAC35qU;R{PzJ-@&rpYLd1_RcVw{Fax=N<k*YxXg!x{e6a6so!$;cjaKE=mJVPCg4&Z4tBY}6ozwlImMX<{Fb*<D!DaXKzX}_d<LOBcR+cN9&G0z@9zP8(_Wf$Y|r%~+yn2)x<NSTnLvFI7%4zQF8~?J5_{C3*z9252o-jm;xxg`+AJP*lf5EmSxK5*nOWP`R-0LKRd>z$+!Fib>@<6Ph8v)anoUs|`kfkcbfPRl9UH68s?RT*R;txpqf*J#u}YN;_N?k%CEcaK0Y(Aqf#3OlR58vlJjll5X3)SYrb%bQeUFks^2q}7nT33Fg?uXPVDWLZ#e6*M9jnkFrN#J41E~?GP8X#<CZv`Mbw`R)Gn`2W!-e!_4)^8bR>yGv%eQAK^4!wdQLZ%k)=vDoK&g<L{VN3gMOLF$Eq5f?>~?FcAzJ_MX!A%%OWWy@w=T?_I6CFgp)tnz>dWiudZQvDc85loO-6HYa0`xHnW!2+%5w!?JN268Xia?2n=^ufoL%nPE+>_YAdtYtY>fr72d*ucmEM1wEQBjn`}XyHLRVq_6yg3fR2Eq}&nbL_ON+xfUkgi5d5k4|kHs>s1woH2relEN&?B)dHTYosDD9D0=7R}>9ucQbk7cyLZsz6ui9LZ9dRFh#b7aAXp11IZnVw#b9JZ0^r{|bZgH)g=GN5L_nGYih(OY=O>3X(PrsO6wDVy5p&Y%o8nwP0G(x})iI+({MyYUa63t6O8n~-Kps!5;RIl{V6+jokU?+z$m1?8V*ZOCT)jAZ^(rmdMnBtDOgaN;gnHMjb7TuMfK-}hwUJ#hVFViU>hI}@)C8xldP_U+>(={4R1+uySif;a8G|FpZbwD#%yqwc;Duk)<!Xlm-fD?Q6^yc_6Zd0GEN^CNL0^LPFNHccukQ!!|%)JoZW!~LggS;>7bOKby5r!G&ShTTF9a;V|vL28!Kng_vS1U!qjQj9a%=$~E}P|gkkCt{phdkm+mwTZm7H<4L$<=%{ddLZA0mxX*4LO#Oh1G;g;CCZ&8luP4P0rA`_aUxsom4gI|>y<*i4-C@2(17-x6>u$lfocnfORDIKiO0=wvunSAZx!lixUa{#`bGKt@gh0~%`c({;?E9<52Wk*e(_*~Peg;XGAf{zy9C@2fcFTvDxi1mLM`+8UI1>x{Z~3x;@DV8@3+qCFW><yEqu3o7_6)$5eX5#!8D`IRiad>W!mt>*h0F9Dt5#cU>rCGmS3w=m~=9J6$P~?0uSguA=t+i3In%`$*uA7TvUCrDVIAN0Sj}dq<l`Ay>P~smX@tE3hilg@VK(tWP42-n2+k(GID&MrN>>rbhOnvy0_lF(6Vo5%KYjqw>>e@?#`;2uiYu|>0^OUalj8h?(2<!UJ%Lfya8jw6d<D`K{n`q3qA83!Oa_;)Yl9;7$<w)eCxtWOrG()0nXc7$pqNX!``pGHrS~@&iUH713E4_oUWGe?k%ugVM|1=k+4~=Gk26jpX*Y*`i$qlkzmCp%VU#GxwbIR_iw!{w`OZ>BhQ-a9BEBMN2KF>`o2>Y6yzl+5)$GPT!l^rQG42qP0b_H91SM^Tszw}!&ZKLwK5G~!nEhR)KU%5b9C#Oty7_!fEc`ic6~`%O{~VOFcmK8E<YsFcqfulqJqOW#!J)2HNA4<-M(|_5sbrDj>D}ekW&@(d^z~$@y9sxt-e*BzNc{p+Zvt#+&T`F!R}Si)w~y90$i1|K)v{qUp{;3WcLe4Pjo%|#Ak2ZT5yo(Fyk_j^z}hsvD|D#<?(03Q`rdVkH-YyI|Q5r;Ku}9>chQ}LF_D+A7^@^fBB&_J+#~dGwJ7CYr3fKRxX8pcd|3~1lzIay^oGheDp2PdpPg&lVgwLgIn><o}Vy|@l4<1X$EQf40y`QU^JHSx|yv>dHk4wb8Ave&sCBaeER`P%=m|0vfr~k&;9GurJp_Nc|H?c7L#z#dc3Ufx5b`!xU-mW>z>kI&d-S1td9P8OaQ(^z)1jpOu(f+9Q6DPjBf(Yc8L0yA4=16ZIDRd9zU2o6?7L);sT?PYYWJxL{gNLE&DLzG&Jee&z3xCn%qsE-z<wzdp1LJe2uHButy`Ij<Z4?T3BUl5%3-XSFyV3d9fSWiiF-+Nb0|~7M9jZ5YGEvrb~~PUt{YLSY7|;!0WfK+~a~3_KjC9X<ksel1laz9O|Kq98teS2lfoLD`@XL{YK?m4?*vE^2v)hZZXk%*5FlrpDgx#i+^T2!W_ld^AyAA%0}#)4v3u=p#AN{N*%RQ%wQGb8xuTjWUOaO0)Bcq{&(%Z<sM}%+h=4s7}tmKy=`OC-5-}-1dj>8j|sTcheL1gV!iFd9c+{sz#bIiD!{2d=x;%EU>hiB0@~5{E`HnJ7Phwu`8Dw6xdOP$FQeypI-O?Uf`Z?E2@dc*iDtNsk*;EMv${NcP5HVVo<kKKIgXhlS5M0}nsi!6L{fD7)WpZKY>Dw}G`gj0Jg<jl4$ZOGo4YiLi5hK6ZGHjeC0F<F(55!lC*hHUp>jVeS;C_x$z_p<%`=hcMiv_($^&aB?}ZD8{wD7%Auo;H+%I+k#BLN~clC>%2eA(fLaS`h7Q_hXCz5iZq&a*Gene9)(E@+oWdrig67v2|+>-JAVi%yps6%MM_I|On1qTPARVQk}Ujj-*d|WS-G$Yc(?9oW{h!Cq6@<{nSv|VN%m2&MGq^y~dlKy3hs0tO;UnQVg5sC!VAZo!m0afv692p^^CKJBB;V+{}NWJ#$!O%ESeYXmzf<rxD1hg{_+PP~G>f$4*-T_qd5{$ZGf>kLVV9tO+sALc3&zHjBmhvau6wD87_nD(6vjfh;hRt0G!*Kaz7>0&StE(t&IE>KM<s+A<hnZG36i#o>#>6ubt1>ipttMBaE6FexCr`2T)R)d3tr{<Hm=ro`SdQB=MU#-EwOQt6+SvduD8hLqCU<v5bW->fl^KrX<(ZQ$g<568^o%ThV{v6eGS^aQ6YaAeUNau@@fPrN0<NMs%oQcTnH%BDI?*s!m<H}?8eyW4Dito@WeVQ&jd#{}S{;*X8kV}<OFf+@!tjz5hgR!IVgH5}FYlbVytsPBsP+{#q2x=?hldZ3-=--_ODoW53ewVwG?XG%Gn3TCoTPShXauE)N4eefLkxEZ;M~r2kk<pH+$qqX{?A)L74*JKwZd}{-~IP3!KbE7p=SvL`S{Q2kkCnDd(9-fv$Lw9*X{20Or~_`=$TBNp8A`IoxuMNEn3_$VM$R%Z)<CBrH_tHngWw4U#rbGnF=)cljX~)Osjy7W{~OR01EuBK|xw^OUKsc=B*v$HmI+W=j(KNT5X<AmoL9Yy&<%2RZGiCcayu(WPnzt7itWqMt2kR0#`bfF77N@INQDHkIHy7j#46^86wn|)<n^ZmJ{PgnVfK_G?C7j6g^3P1Fvhk?`D{tJL)UBWV1>0b=kwlW~as);yo8-0NxpVu(a7MUnLDmRQ5eRI6F8h9s!DHayvwq<~Q|lU4rMHuW|Bl&u155eK|SYNB5+t9$UerOgq?UHTM%PrIVh6mf^I9rFC^n8)`f4)=9b)heqQ_(b0de$6+TzYgV+6T2WoRd}8PF;@x7=-ZuX5VQlD2;<d*}i5&W10~>wO@U5YArf(TNJPsbdI!@PQiBM{7)iIwBrT(}G&xY?^y~N`ySPyfhNWb^ZS>jTpPzpC^xdU(&;GhYZMDz;0N&n~E0d0<r^>pmj*LFIrlk_4bKsn?|z+ayTtz0^?wYQ>Z@wo9z3U_D<%$EG*<a~>{K(mo&6PXDkkZVoQS@LBNPak|i>@lAP4tj>(++sM~+#-iK8x_9ANHwtx=pPE-eO7`sX%3VoZuctSj0rSAVm2zVs(DFe{<NB$wuGRO8(LP+J<u_9<LK;y+;j-5^!QGFXyHtERac%mF@O3P?Xa}1hr2qiY`8i%!(ycYx4WOJ^XZLl&>I7#icNQU1E)JYX43ZI!#1`xuWKUM(~9fraI!<Mcc^ux8I}U|6!U`6`c)%Fta4YZ><EJ?OKr^4Xk12N%JPlvZZ_g~a{5Fu7%CqWl_`Asq?>6O4$TmuzO*KaUbLJT0sV&Ac3h4*3eGP4gV}Z}kZ6A`RH7A3qE#TH{<7$9fr7Iag)-L-D07xjCeXp`MRDu`^f<E@x!CRfV&{Qh_uwFH(1}|1mw*yK%0?H5N_jLQphb-GK}rr4l~E<2S`mr_)F7hboPerCX*Ub)na}fg2s(7p*jX?V4l&teeGFf1<Lxw`we=6AG|(gXe9drIj!Kc8cxllMRfK0-W3@@qDc~n8`nJ-Q))c1<4!(pqhslR%ZDx7An)4ZQGebAb41;N+i_yxah`$|GuuTXv#pjnET-<~)NFT-Xy<rLH{dkmc;Z>pUEWoMzkzXrVMEc0ZZi4Z9kGwXO`fcM7T*4^F_jw+vS2M!(C5&)OZ&lgCj@+gVp_MD)ihTH#WFt&}u2hYsP@_}=$wv2#>Xwyt;3fDT&J3EU48oVe*+_qj(h>_k$QHuxO>q0?1Fw29s$5Di!QI7kM>{sHb&h%t|LNJII6bMruE|Z&)>Nr#4egW8std-JbuD&%w0uwXM=Q*!n$(!6B-u_yij3PU!-vTa+#bq8*vRwG=L&_A`8rw`%`sFfb0Rd+8eOpG7rcoiOkNZfwLuzcNHq`lOv1~zZR2*W@L>rZ2@mqCu1^p>Gp~a7tpj<Eg|^rO_7P!5a#BCG`ERB!T-&tOUZbCC9abHNkKFNS-O~E{rFAuv9gfKfdZ$+F)a$8jaVFKUUZt%nFTZ|Im#5~2Yrm>k)ZDzN+||?3(UZShZP)4O=>hmx&HA2FMMwT&P8VCzAgFv$R5mCY<3}Y00-7p9^#UrjQa|f2U{s~T*9cPr?^5~i5z(tuuP9QCDT)M(Qtwt=mprkjsCr35f-&8s%+9W`rl#l>%9NPY)Zz9jUFMi-OJTM-&2Gr{(|1m&Q)NZWZg9faOHIsMX5vnd4D1i5QDOYMKB*qI&03Q(HMhPN`sB8|@m5bqQ%^-j&#>yL1^LsWQ(?vCOij&$b=w)Eeq~ZhMP>O-v|o1bey9mIO)HsIQ!}$TclwCt>5lbqKPn|VF)=$OB`1-3VZ9Eb0*Qh9nC)inepSFtt3fVWfjW^+-#bc{n!Gr2p4udjRL2`HE6+7`&d#gvayUB*q~+bk>wkRthDfc=6r+les<x?z#3jk1lu@b4TjNX#SwpjJ4Yp{5T-#FAzPOtD+@W_?f`t{&oz?ekZ2L|v!@hUPiA?S6>auA?Cvws?b~P+i_Gc9p!D86+B32eURry&SdR>lremAm`k}g^n9cXnYGBtCcyuuUNv^>vweD|Pbl4e+iu~lL!r4V}f1ix#U%f3DEJf&Q6Sioi8c`y<QGQrHkwJ7VNbVvukpw+Lbiw54&8kEuj_q7D-?h&Yq0qPzG{4<6h5^%!d@GW7Aza`*O9;a((aqFefdf(bvjH>{LTL|>VGmep@0{#MbO5Drc%ckD=zd+OSx4KGB5KZ5wkRHyV;+1TCzrf$(n8)t(`~<jLgkR3%aP$DTi||Dk!Fzao6X1;^T*u>o0bWA>6!3*S{vW_QB^!C1-o%>6;%CG2UfMoygs6RHzI}{elrP@L=%<fG^@Vcf(sOt?o>@CD@HekS?PPN)hcD&v3xF3hz48Ko^NK6S0ynP`2GkEXuyj7^hlxsC%$N3>*MescLUp`%A)BKupsz;IGyVbbaMmBb70-GRJ;=(r)$8PIf1mH&CA4=LE`i>S^4*9Mc27;FnnY`oE>U};=S+0ul`(oFiSGNc>vCUd6B)1G=lgOA8Vv7YwMe{=0NyD{Ww((u18Sl-uO!^3G1!hok*PKzhpYJ}JpN#Ad3mn0ygYyieBYEQcu8SKMxiSstB888U=%zEW7l^l%LOA-N;ftfW*2@x_`^?r>-79~;?+AY$MI7>d%Lgcb@F9j(yKc?`#DJ_53&*Wks!$r^CR&=rYAn~>j^r7V4eFQ8$lm&>)be>ugZ_o@fHWxzmGD_|9~<WUz9S)3tw(0hsZB1ugaHK3HfxOkwkZULlo}?(Soj^rFa@oSgJ>6X0~ebBGTj4SzM{KM3SC2%o-mTyJ|>;+KhNzAf{ObG@lj5{FkCJ|0P@bvoX&&@|D0TuwlHvvAN(UW+j0`rj?#`g4;@FGbN51gi58vAcqy|?%Yvz$>*OwBu$GjYI7{*>W-`DK6+$98eU@|Kk1rkVE^<%#U!;_y;7O<L9b^jernXsZPd3yuNY5e6p8K_jyVByKr5vUr%$1)D4-jkWuA$zxLaXK>9ilcS$H06<ySt9%GPVpkF=Enp3aX{TFN(U&CYOgmhOU5P3w(-Z~yw!`!vVfpjkR4J9*s9;p|?RPZRsb=vM>BCd_|dd)@HOUs2nFp=~86Jm2Bzv~7=0n})bOS$vY(k7TIdeuUa#q~TQ@RqXay&fa&p9+bQXHiDUzs1UoY11B`mbbTaMGrhe2GI?q8qM>D71t&61s?3BF8D@1xBGK&5C@g9m9$DEa%wS2*bg*`PFC5>XPCEL3<Gsya`uHh%k6CxW@gsxBy%Cf~5q|E%A;GdR^Ol8TFw5eIA;7ZG+%RBj<?1Ee4D|<R!{#FHww)xL{19X!=U$@UJ^BN_^o<5dEz9L-v{G7ll&<x2F8qtv0e&2GK(0^*Ybl3HbCEC;`^yk!;(j%T@~NGYSDCc@!QUc0#^2hqa`Q3V&f>XKBkDyFpYW56D<^zRI)&f$Sw;e*h6t8`pDv#zz_kJibj9a#^*UL-I-gC<^!K0yz)6c+e6vR&DZZ%$4;etwJ216yp4?SXOLV|jJT7Kr4;ypU@ZndD8MC>mY4aH7#ME(n4xHoEy|SfcRo(9XdktJ2bVVuU<U%_bDjyV;4T{DH=r7d6!%*<jXqo+i3Gd;F5aprXAuZ<}67p^xkaw1l7wV(lp@7&0=vl!#w2FF%0%GR@2M-QHt4`E{zXX){QMv=jmo!7m?Ivp34j>n+7xG94%`;Og3CKfRZRTU8T&oA6DpXWfm4IrsNRWw>@P)73K$!@*{1n39P`S9EY#Ec3W{62njtrd>6K5M!pmM~o7%>6l2V|z7<OBs9;9OXkB|bOB-k25=)TZ4qroSi!v?7s{Bpnjke3D0Ln|1x#%%u+11-6+(wK~MS0u)88%|ri}t(NP#dpZWrAw&I24)DqRV_vkz8`KHmvN-s`gnTP|k5SO~{{fHii}D1yI<bCKY$7a%YTF0t`6yA(BLOvtr1YGCszhlw3lcY<8)sl!9=d4kELhVWVzLy+^b3FULVS8Kz$q7aNvoeU&4zDFxpSqF2@!(+>1uW4Db(s1<|8Z-sUkR6s4uZbWnhV*lg4h;fh`m(PvS0S^$yfeaeS*&16utEpyLEySVR2i??P(<rE;hqjHmG;?rjuu%;UMIWve7Ec3;2P83D2D`^B=c&i14J%hu1)aC^vlu^X}ccEz9<Vw=WqY;4##VdBPm_?O*vwdLpA+E&y&lVP!BK3%;ctaMRJ{j8#*S@kW8O1G8go1Dqz`T6C4*eBKOyvAX(Ij-3Wo2UHv35ww7k=nnXNrDIQ$qurqj~m)I4IjR#ee|lDnpJJ0UdI2LxUtT?dgSnR!(lfce$XRL<<J`($-43kW1+g+viRaN(r(^$yJAda;voAXY*)S%c9YE)+m(m4ghHy6$p`Gpg9p&sS<mlhAHiXliFf5omQCthR$Q}U)Tou!kCKna9e&vJ8E)1Trll2XxPO_2Kx?MbmCfn5GUP+qJiwvSGC!5SF^=c{J;x<La{on40LcqP)D8~|JCRmBG9!y$(`1JhEt@c@x2S6QsFBO7uhSG*ICffK>pPFOgna87W{Z#KS2_Z9UtWTTvcKoyiLguXP;!^&gMm!sWU&<XBF+DFpH?noen#IeWWyw@qf;ZQb~`u}L#tPg8nvRPcv<J9WhJ}C6?z`P$qyeM*O$W8oK61A*PQbY_CPrYXFL^k@Tp&t0=v;@X>X}CUz`#LCF5O#I%-XfG|t-O;w*c77o$h8>=nE(z2t~0VfL^{d3a$R(d^GEDY=K>GWQ?8_1GIs3Z0x3o@P6!fSwkiGKPX(PHW&%x~5~_9Pxg{YWAnro%WS{7n5WTm7eD9^?)*@-bHNw&I0@qrk9=kI&TrP;8ZLZJ-m37X<M!=!)a=}#KPK+Yq5M_o27J}=WqAF;WvatO{eQVe&zej#Y&*xr5eMP5EoWh2g~8{;v${^M=0GZ`JKSELi)91@hzqPSH*;zVx;B@OMz*c&1y6hRM!;fOD=CKSY#=%G^bk4dJb6}nv$?qsfv@uL=Op*8H%%WN8~7#Ym~D1m>5}TXsn?q+um#iu5fizzH?_h!#_qoRI-;xO_JFkQ$El1euM5DB#%s#XNQnyE}!RPw2#Hc(KZTsGW>Z&CB<;4=l6iL>7w%W0xIRv2vJ%p3m-FCV7QRl%;8)vwpRL`+zz`&wtlzs=&9R0-=4kyUKqPV;PPDyyG>K0h=UU;YO^vo$C;g%ZOO<zF>Gy9+mf<0cY9`L^P-B1g`uI+YeGU~I;Fw5ljN9FGaXh>7(Un0TT;+joYUx3H|LD4teKokC5U+rfEr$c0`{=LkK#~FynHs>!Ab^$(DTb-(f(E6H+1)k-EsOI_Q7^@-xCs@v1hX)Jw25(z2`(qqCO!fq1JN<Zwl?6j{oJcCF^ACW1{g5TepHXihwd6=gWv6v=r+2z<JXbp3o-g60C`}pv*RUR^qXNrLEt#?GDbvPpNuI5)HjDjP+TsmP6wxtpdu)0^Cc(9}6h;0)6bemllwkNrU$f+Fp8^nn%forF?ydncQ-ylt&{(CGaxB^Xv%u6|A8YzO{kVT_6LqyL(LKO=-p&RZh4jD#6r`nNwWgx{HarA|y1~<T>c)1n?E^rQs(p$=AVp$a4lyAJ9vEM?vXeROF?1^)!5GCh_-u9Nbrcu&#0jcwaKq*>rKQo*9~ZSsTvr{8*NkQ~;kf?fZ03MsX4FhAWAVz|q|JXD2=Sqw+yf*`R0)kJ4L)8Xon3-M4>gov4hz1eEwuW(kkxR=Zi8C7i`<-6C&hKn+A(1N9d3xk#4p3&#&%w9HvTnKX92D3)7aXR)<%5$F_gjr5DYhX!d=sEGP10o4lVo8*L0hMC?^7I0q~W)7$QVL*J%{#?G;Kne!S9cmED7AWz@YDKYVKy18Wu-=UlwG9cVLDY-q1XLwTd!xY9`B~hGB@5ldV&T_uMLf;Kmmz<yCZVjjLF<hlR8HpglM_oouf>Ch@KxAZ`Hg*LTf=<1+|3`!8y`LW(B#LDd`vW+BK$1fMf3g!oL|Cn`%buqF`qKa%_!l{!^Vfv-5UBm?~_pGAh(H5JoWINQ8(SXXXO4npE|ZSe*;$sR}Wt7*~EVh{3PRbFYljyNcc*)7>^0S{}ON_#@XE0%hSx`;LknD+9KerE&a<64JfBcz~d;+-!huZwX#btl{l1AmqX%|8_Y^6`6K9uw>C6yd*O%wzPqJ)D|XMuRVRa<_B=D)bM&R~rx1USXfC6AEjQM~1eDRtp;G!Y5WsyW>m#N&{a<Y^Bf!)s;sO@mkkPKHlx4+hQzH|jj~)3&T|Xx7ho>Jnql#Z2EmLdC<oLP1muiQnJWQOP2G*anMB3K%-1uTG?T^NY(7yzf_)$hFhe~<WCnxK9-agIANxzaqk*{4xK^~LXZktWquu{Ul12{<YWLK*@X60KGED`q(Y~{RqH`Z>9h)(v5>EBv5^10fzqIR7VP?e}%O#&Lnb_V|hbOql7N#Z_mxs*aDP%HN)5v3{j-~UZ={ph$Kjvw^gOC}3sV*I|)8F?qVx`bMhP-{H%p@WMJep67>|BjIkTT?ub;Lki~Q}Eb%ctXk6%RIM~ZlgMY%R%|fpH2LJFjO`u8skS<zwQ*BYt=!&Dp<erC-1yJGL5SP-@F)C0Z#80`6=&rw}|p6fPRk)@AJ3eQ?@_G?O<tyU1oj<3+z?cn-*~2o;2Hg7Nz#>In(?1_pu#{2iXqA3wR&@ox@1vyPv;<?yztto!}RBcd_5TQo?T?FJfn@=(lD1-)mAx`Cmr}yw%hfrZ*`avFVyNbNj?|<>d{-n~ReYm2vW9sVvlm?<kI%t5QWrHp}Dcn;r@-OwV$ZMn^@#DkKvesRVvA^A>y~vwcAdTQByFHmL61!qE=LnEb-gcKhf;jme}*Hk<J+8AGkM#*B<cn{{Z$B%@w$H0pIGDnZGxrk@Y~1hA;v!6Jg+a)6aH{I4)5=y!m=J_G-qp#Pl0+MTUCajfTicz8bHzPncnzrp$?96$e#{|;X%{*vxD(!XK9@jLhpbBY_mejLKSd;TnwTK+re{LYB@7>d)y<Unc`zAceC^m<oC_B>}%RYB>5*JYknME?AQym8CQDz`+X>aJC5Oz>gzRcGq<t~ldzPAD#!$-bP!fBg+wr3w6owExRAE}cdq(Pc~M*J<#9k=v)!uSbs@xs5)zjnoz97(zYQgzBw@JMdJg&RUqFE6UMvUlS95ghp=4gHvfHIS$v@405@_26~@6>8J6Z5E!(5w0VEjZ_BMrpO#%v<}4X?QtsJ@e|vPYbKQpWb!SY5EgGFYJvD8~dnMN`f6uviV%gjp-@aKdl%7a?te-v0f8Gi<x~<Hjy-O8lD^E$QP*_fpk3~l9b#ac8B%LPT^D5%M!oC@}_0RUI+B-HkH*fA3L;oF<VpFSaDJiz(WLwmzTYGwL9mV~7t7S}m!)S|TbVL0ZdLW1X+BW^7Dt*EoOZuhSjcsqkud6O<*~9K)(*soWR|nKo8yMLUF#nk1PJl^4J7{o-S{0g=WvWzMW4^X~L~l*3!~UucFI)awl0_G#H|g~)mCd=6D)d#2*-yf?N(^5@{h5?N&6-O}8xyvO`W<<7>D@L*vAv-6xZHCC{_}We-W69?Yyeri4rI-sHLf^Qy=VCu*P?O7AZmn;Mwp@K9cp?e!byL`fG+=BFp5;T@MX{03B=%eJLK^VYw!_Iqk7+l4f_^*rcsUz0lMl2p$iC;)8n5K{~%D-?R2^`rrPbL359tl4ETg+<5cC;z0+3~`Y1CS;DcRw&z^SAx9vq;rKNMK`F>r>zJ6vM>>da7rc!jmj_+uppQlaUF=FDKbBpGf>NFMl5uI3Kk1H5%tDIBWuzZX<Bf*)GoROH28P#;d{N8&yR0-P@(UT|0jPf+2J;~Ko1@7&w@fMZE3jZXTm9)k14;jmT@dtjUS*dfe?~F;dV42giZ^S`T{X1DWa_n<Bba~&CpnEky{Yoa4Dq)x7qFPTbdRO*KhnvQ395!rIN5`gNLpP1J78F=%FlFZ$joI18mKAm2%x+x)E^QdyRh8pyw(*s4wP160nk6U4l9r8g%=%Q5DOGQtm)%}c*5Pn;l$Eq+Q-1_d*zM!5c%<i=xsez^M!(&cp9^Q38Dl3&Y_Ww+cE;DCU6kjx<jjPGOpQ7{(HS)uUz_$U0FL7uIL^kK)fOvomnw&qaDyd+jv$AW4l+3T=TOwF(HCBQPT$jM#g)!Z&rWM6?F)KUa5MZaHT{06)0LMOIETg2(FV@BJ5(_$O;UP9r*cAFOQ+VhO8M*X?eWPGF_0wJVs{s63Nz+pcF}LsfR5h<wGXQE4B}DtV&1frEX`2(iL+!w#q#L$c-)G@)RFBO9ifSF6Jp~Ou`zMO7iM%0UudXx87eHmXR14Hg0lHB2IdruF)1Bmijbq*9x29kk4G&W+JdpiE9)9Mw5#lUYJG#=$Gf<%xYOUydmEqI?$Ohm-!LNquOx75C&*0T%q&iZdn=Eyv*A+mFqzHfEJzU)K4^-ge2OR`#gU7osKIVbPbf-R8E!x#0ohD`0OVmFiNd8oB~3$1adW5Bkr%x~ZMt^RVY02(%1SGQ&~lrjq{Lw>r@g55cCobd+v0MiC^ht-rBP)sudvz5gQB9#_Tiw}MfTj{5=WHUqT9*upMec!4l$D_p{U^~ggzPG)enD)$A6cUqIY0+f0Etwc@neV^CM4^GG-O=vpnz{EV{+8k`o_=YczgpYP6S^+wEm#Ui^fo%5%OnBeSR|GozHtI}P%hxxDSL8WiU>8F!oJ^LcN;k9yqrr{avvl9J2}daR6kxJWviIbfn$%pI=|m^$EewYa!9*g<QX*-{aAo%!0i@Vg9f%-WbR##RoT1?qGTi%y#&*T7uTTs0zNWQn;j)2L5X22z~i9Ye+e#jIBT>mfl-2d&J%-zusVJ6J_&ri6zA>R-w??9PnVVsl}JQI{H@VrK-Xbtc{Lsu9>DG#10&$GupNw^P|zEGqmKTSWz>{oXQ%qqNlFC_^kQ`~o}tVtO=78=#6#S}M%u3X7%EY_8m7tV&O>Fd8e;)2oa$Ul{y)`Qu;_g0^mTDd9Y}!b~4<D*+x(3MdasqL&n`U0bjuTCxCM3)ikKgjYO#eQ4dJT8(>BedvY_q4ks8n%YTqq3c1H%lL0B2){|OkPc$%D1|3=>Md{I*!~OI<#`95o(!^^j??SbthtVTy#0<fYhXOT@4XSfB59!G*$v~_h#L-ij!u!>f1!nr_J2X_GhA#9y>O!P96g8|xM)m&a{xVzpQn6l74faZVz*l$;5diHY`2>&4wkkNel=d+KW$e=ett$~em-u@&x8jANNYuJ;E{M5t#vW9!irPh*twJa*5()ZS3HX1i|D%M*DvPJM;tEs+K)@V_Tk>^@vrQ@9BO0fr%#_w@nW#37eZfv-fQPBsyNu>p?spWs;cy8MR9S(sg9pEZThLB=kw*uKks2)2gu{(^0=8^H#@k!U{YCBRC%<lva;+Hmzv8->#;(f9gv5+5##j#T%>;?!<32>>}T$Wt8nv-nF(^eUY;;>Mn#mts4mLMDN-8^QKzPj->Zz@sf^z{e%cPBVYS_r5EK`b;Igka7<bURBA~80TwU$HI`Ui!`g=^m*F1zD$D-95BBK4}M_1B%bvjz_sR89f-SNtu@k*$het{ioS^_mmsijQ6$L4^q6xw@wPD$?C(bv0!r=^rn;dHPcP>AU1!S+)-$c7ykMpLba=aXQzrumR*yAN>)(}rr?3phJ{$MAC$r`j9Or)MjvMsDR#Wq{Mi%&Bl&MQ~J9`C_J+@qDI>Q?Bt`m|f^_lu&Js;WKrx#-n*JuFWH(%W*GL=X4&3N;d20H<Yxffz;tQfu2toJ)fZ87@cu|moofQhJQ+N`WsWI0k`5e=`S8EHp6LL<=vY%AH4F)hSSeJdz!{WK3vboyWne&(zq+HJh){G7Z2s8;p_43^lSCxb5`!>=mS<R;D{UPs1@b_XT;5skTTWt0j$FxgwxY-2MHA86^Q$Os8#X}c^>7XIyAcfDvkRP7JpU6_fbgF|L1@HX0bv-=RUl;re@92%Vr%~SyR|m*4U0iZ%c}mt79A!)-^Y;o9M7lSleuyYBOf7zN~0!Y01>$iqV<rqmq&{laex%)me#&S+CZvxNGv{JD1m1UVhWqajPraN9ygj4)vVXCuyn+>Xx+U<W5-CICS-dT!nI0eA4r!^M?+dS6Xse)3Es^8<TR4Mn{s$ZcNQp@xSc#7CBAtI@Dlx+snVaVJCHjyIwx)(dAnTv3+e!=6NRRGZb+9wW2dGr?WBJm5^lB6;5_X?ulP`XLs|;dRuq1vp7+$PS%C%G<bdlUZ}~>PtF^WWf_{AJ+xdaH<=UT^zwqaP1)Tyv^zTTU8CxB%2b_9k)(-_Owy}7#}NB+@{RnRY#2K{r8?N@Gsr$KnOs;pzY#CFVd@lo65B=>m5i}oI7*)FD}s4Z?!AW4b-ocbGW(_9HZAQm-~O!Y|Frid@KqJp|99r*tyv(+%N}0#5RwoeBw-bZA_xIQHp33G$`Tb(DGDyNRs|7|A9bPBQi>~-+KT)vrPfkgL2)TXWYZ!DYGe&jw)g(ubMCyG`(746vHkV)`DZfc&7FNaXSOqES_TRF3^~3%n}1`!<kFl8`8nAcCFMOzGJ0G!E;%iuw7k4Dqr>zL<5JQx%DThc`L5wD`om}5;QV%ZX=Ocnl%{u|3Avy5C$>oO#KuKN#AbFX>@+OC(vcaDN9!UzSzTI}3~lGX(HZ#eTv#@wo!is={)E`%xaio($hcgb`VKRC=mp4$`V&jIz4qb~ZaXwBo8W<p`^J@)jk~|1;{LIvW#jLw=rW;itGw$bbnP;+Z(d%XiG8|{>)3Hz_wJ)SGa@tNJQ;Cu8J@Vz$QhndI(+x-d*Ar7(sB19^!T!V1r?LKbeYt*RerxoojXsi$nW2NM3*ij+IMKzCD9X`ot&H<>q+d=wj=Pjt_%q{IWIG$dIy(-5j><UxI}I|<eL>|N?NK{g0M03#=H|!iiv9njU0JH`+}6Tw3LE+8DF(z$*{V-PwYZ@A13Bk^yt}p>KiGENy)UP7L&z8z!Kh%7<>^Ff4|+}cI^fgw;u%9J}EaoJ~t_mpqN}Vu(;j8Hf;vBD;`)hA|W?1sbze8%fzHyUW=-|E22}hi_&Wy28HvL#@h}77mNyn>A@;?U$;&?EXMd&UD!a7Iq)8al!WD%A|=5=eEy9~Nmw<f5djIe=uzjfg=W{{{io#``4G2Z3iH6=ozzJot!Tr{3{Qk72<V)UTIxXdqf5v1&dckKCjpILU-iv1r%juAbCtNhYFd@=wY1_i{CkVN-r_UUs-~5<>NUEwbToOT-(IcyO|P0EDypW>ys&rXjH)|ZwDWq^e~XW1%$$xoi9?;t!aKXI>v0S;D$kee=F(*PF2Cy%rTR|OUp_wsPs(Bs;a2$vred+Ub)8SVE%i92Xuj2`428HLDHFaoWgp*;5K$ApXT-09#7+Ek>{#J#NaTdPe(YGHDp(`)3!(IW6K-YQ6&<`S!`CJ#?RhsmIiuT@mYvgjXZ9KB+asr4SS}qgV!^nFdMCs`8Pn|QYkarGJoS{wnKcV15G0$;rlfVnvV>SA{jfuHj(Yh`#1;8o_y=C}5`Xc%Sm;|QGcW9ynWA`(lq_}5H^;ZV-}v#5jvtS<?5y1?TjGue<H2314vOL6)4omO>s!TMU-qwgrrTM>K}h0rJl@l@kK$_)2M2^7sNExDz*WNGCv^~xSkY35mnZvHPo6AB;pd(yV)PW>uNc5rXDtuuE#oy{iV>T`G6%9QrjSZ)tBxI8Su~~kby-1vNlAV|nOIwvUr<s~kYC2-_!;8OQTVKwGZ2F>7I|H^WXXjkG!yKsjfAi9TvoakTWW)!4ZgnO>yb;J8S>214Nq&qz9!|so2}F)TT(>63i0a54Nq?%zg!j#{#FOx?Ym3eg%M^AQkZ?>Z@y0ZmMjr>FIa%MTWhCeiP%Q#u1O6uJTJ>EEy#&U^2$5p@N2V53$kOAyy6Zq{8Um}QclK%Y52*_m@u95c{8^PW^a@Dk!D=mT`Ru6dF>M4o5tF3p=^(P7*yI=<2|M}uPuLV@iT*-StwTfMu|Io3j!RH*lWhlJ-w!610DKCpN`R8M-L+^)P;8P+6%pjojK8j+aqHCVqfOK_JfLw2DJz0Rht`1k~1=r6SK0Uz2t_Xq8myK%cRWAB(kK%V0lqx*RBv3k2eP@i^dj}mKKrr-KeZ@>}s{9et5eaBM!-PXb046xuq9nS(oR_Gm45bpiiq`Ii?^htFSODt03@8^)W?`68q=`9p~}}KZM3-=Xb;YgvEY_vagh5@W3s2Ea*&>xhpj0u9zZ6!2eI!zri`7f%8~k<~&+Fu4hu8vF211(&7_Zj_y!c(4j*?VFx2OBULQZG~E(QUpZDRf|N#`WC*oS5cW-*AChCAe3HV9k(0#{4l~{DpfK14qA*+KSmH2aJjQZh>qDD2Q4oZ97qOinULh_O$uV~`ciU}<=^V#2qn2ZW{cEW2d5Eby$3${P5myGZxUt)d6Md_?zc`6vMOK6;l&Rn<`hs(b{Yp{zNRmu__g&<r5;16q!NGY+z^mtu$_G|IF#oZt$0+o?c_DsKM!LYfn|;iG0DkVd=Si;p$*6sB+Cc`pk#kKW8P!weFmW7VBe|Aoc^ts7!XY#9dRS|805MyiDTfWKNXyDfs~AT8=y`d)Sg#K-s8e}UJ-#rfYgSg*oZK!1lhQL16Eia8^_iWsvO8sEb;{1_oY^ZqDJdg8IVl~bN4zptU&ZmJH61gL;tj<<xAMNxjifLm^(Vbh=CQI;oIzDH4m3zz=BBjDOpWp+%F*(g&MEmBEh0ThVzlTfD}%2-P%oMwhl|t1U9TIrcyCty-LQYyw4dIH{fr>{pP2T69y~?P5ht*+R-?)k@u-|*+#Z}FXQDTPONRX#DZgaeFEH(=V}JHH4cO0sGzPkx_q^;Y*67#JNLk)eZGT%%n?#Q;Ej&q{7A;zOyR~T9HM6bk+c_$=c}%>gPh4zzSw=2N4#<{cwUs#k=Uldr%bqL8zWOS9N)j+;kBI^3of(9MH%@x7yKmLR7rPl4fV@ow)i|y%M&52Q`{xSopJQRKQU4rl%nY&&c?eVWnM0_D3XrJQQjV=a2lZxWdlBY6^yx?RPPAS#C<k4!ZK<e7o1*Y$?Iv|jDr!?Chvj%9Gm|QR-aRYL%lm!R2>ELjQf>Wbbue}x#C05UVyC3mZHn|x2$_)_2#Ne3LdcbnfnnEkaKTQ9Xt73oAvbeOrNIw6iRjG4jBr;~^Vo^Q#hN*M;fCH~8axW|boH0WR{pob9I{rEzBJgp4Nk<z{U6wgKSblZl>5Nlc(?zr6!+i`*1Zvj<Ez5BmU;O(Ir+}W9N#yObkFj7bCA`n#A~RX!4dFl+&Yf0cls9)c_17~rP0ZeX)NR*CwW3tQQok6@(lR(a1VC8Ta)~h8w2-kthZ}k?FG5qCA|yU$E6t8X9A+QTgPUm2jp&}Y&U@$;k^HSJ8@X)#9^h45cdn8I2h>dBgATP|AYzro~gD+9F*O7f3c-VxUYwp)P2uz;T}P~1UF_<<tSdkU<{rr#tifQs*n8j1%91mDvwBW%)Uh!w?d6z$1V2LmA%my7nt_503T)y9R&<sZrT%`u4mdhR_>sCet5CWi2pOb;YapW7W?TI`_6RpPub7X*6^J_rsH(yPuWxabldNCStAaCb~||FT+TT^DfU4gcuU54Lz=zDlECkV%ZVVD8Oo&+uUcr3li$*a#TbEELjDwa9AQ#a7(@2G#<K6<mZvZVZ#4RzO8JEHOBni;#cyAES}cMDUI+6lE$8v|yg0&sr(-<)xiP}B->vdAIIYQVxbpihLZ843BQ3dgj5k8u{I<w#h~*r|GQ(eM!~z$JWgcSb&ap(PSSn$ou}yP}O%)_*wB$Nnu3F)&a@i5&GQ;Ac;T^g<7qkSwKu0c}@q%5Q3$@+xpp>J{l+Pm;oE`CqYm`XiS5KzOTJ*1<*-3hd#&0fAdmayqg5O&#?ODuzsXeVOGnC5&xSS3vw75_%d#NzT@v2#!3wp4iyFbs%e_`DI)b3zTt)+&Ij14P+O&r+}2FkC+1^vk;M#p<n3NpRTVnNzv&#tNYS>7m&j$<%7ejS?>>rK3F1b$j1^d4@Ej>nM8_V$+Cn+=KoMt?M1ycU-kK`tp4mp~tzqDKLfXWQvsv+9q!j`}IKx8yM`5P!Mpl3{VdILNQQ)px;2$SzOHonpEEUKmLPIgU5_Xk0suac#L}Ts!^CU&3b+`s*HU?+lfbsjxW?>OgNH7&dAg!kCav`_Cd;_7q>>B?sc*)%fj)xA9{1<Ngm7Z6{hX0xu_DU}}#=JIV0ZDnv^eDSjECh!x^ZL#8xSM42QfSt#ODJ@!<J;^A<+6>qSt1*R*Cc&m7Owy%Tn+6r7ZV$S_6a#e3`O>#L(dUTf~Ofei(2YwIU$|<6gs~b(}Y;lSg{rRrfUDFM6Y7?Skq7u`pdz7^w3T~UWNuH$e>*HyzNb7-pkR#Fbnqz5tK|wlnby{IzT6$rj9F?D**{W4$dVb)Sa<UIIx4Xf8UoYQ*l}crPR(3%_b{6}dg1N&2x!0WgyH>qEO^(Hs8E!n2H{58B|L(Ncf5}dP+4RRjGwvU+`tiMwOnpR-ojVuX7Q&cK%TKK{?mg_|-XF`!@G_TYE*M4RCk@T42hXro>20#J+vrtcGv%n>T|G%jp02$qUpxymBrpYGUtQ?AEn0a~qGIDwfNMJDw#$i)O%S6*xg6d+u6dHDd#~h_<k;@LjPhf?C%0Q?jx)zI$HPuJR4mhVmR%n*<D=^A+uGASCMqt`8`~zSby<NN+A2KG8PP1FEFz+HZh9MP)dg5dzAMjOq*WhGD=0`y%g^7get9KXVAYhH+fbCl!E2n`rawD<-ffd_GuJp)KdQ#}vX6Pw;b-1FtfI90fo~sK)-uLDRIc$p<HarMsj2C=h;h7<$;siBj6m<K#46Uh7KqC#2~aznVcW%RiRj$!X3a)+EJ?~$CRyo8j%|^0{lM7d*p%e{11YA3n5Vx}H&0(Edhk4*^EFm{6g-DDRx$SrTtggZ<V?+A!KBFR!9HTG-mGptcz=xS^VVBD7vL3qnBpuBtZ&1ZOPEJiUb}`VF6F@LAxv@X2IheHF5ok&S)lfxH%aYhrRF9lL`6p-;m)04PK?5}5}1kFd%Q_~D^UljiM=Z+_H3NSIdBqam;0R>mm{!FL^+JPW~s@|Nb5CPxpk4((+VxUx3O9yJ_dC<X56x|NEQke)n~{VDkZrTNtsDrtI)pNpB9e<#0$Bsviqtg+$nqGj*W(yF!l;H5k~Ws^?V9PW=IX!)+@8b%4xeY>)>VHtIS~*KiCP<YL(e;@e?UBMT9a(X=S)qdyRIBcB}Ryq<S-6ik_;?M(K)iZr%<mT^j<MN%-v#UsZ6s9bdDc#<RbHFx{d}gWUxFF4ykB?^M{$g3oktUQm3q5&!Mj@oED#1*wpaJG7fXyC=ZsOxX6t_YAm9g4=j)D9qzw+fbUV@Jjt)q-*48BD+-K>uP+>!1o~7OyStZ!^QAx^%?LtjK6P3nzwNHcF0XzF73^n^Ij_Lbi{CrHW{Y7I7X@q!w2Pe0=}y_e-mMI2h2t~>0HK19J&vrDx~98qg&apHRgUnF_84ZhH^zZ-IBB5bOX5=uiXiKGne}&KytZD)it?Ny5-spY@Us_NUzs2x2POWR{0A~r-<8h%6AOKd=vENUqO;58~798i|_*@1@~@^--dsKR_eq7&8Okrcy2KYaEwO015**RK#KJC&1UTg;Fkii2wj8&Lf8S|Jn>_|pNPePOT}8i-w3Q##c#zQ05{75O~}@=FJM23b-nz#T&YRCNPb9zs4~pob-lUX3b3`_8nB%{0q|~pKJkX~ZO7)6Uk*jD;R!Jlzf@A1=Yx40x6>s($3iOs#MDxYL>%LB@+vf&o~O4$yf-0EtDhY9Gmc*NU~UvQ%KV@f*0Wc?AzJQ)AI+Mf<xZJ3X}Xp?WBlwYq!Gro>ZkfM%{p^?;kMrNNwcc7WQN%@$IqIs70#TFQ=qQg9#W+s*+gep2m!ib$7tqcdlym<*Aj17G3deZZ%yxb*N1Z#&fRi%*xmi^-oT}oT7-jR5g&5e2j%N>7b*K(l*g&ZG@`mTsJ;zSa|0&Z``<^|wR&o2kh0r%+GaK2s|gjBY?>EC&22E{8DU++`i527o7*yNZEXW=GmwhiHmAwlu4^>U-&xsq+G=cP8&Yt!+nd{q?EUQbLCuAJ6lyW*WG_jm#F&9wGE7Y|Z-)xQTiEZTe|!mL2bM+QzC~M6ti_5FQKH3*GSL<HE_#SQnpaeaep;RwDt@Bni=T?0Y9kr@Mgi|$(dLNP#p~K!u^HT6cZ+w$d)h<d1MvZP;dY1}+M{Bp*r_cLyTmSSq1Y{UYmbSq#8=uPaY`m?kIOXhGQKJ+aO$-aQh5hyyYQOkEbU{tST5Ff%U{T6vHJL%{2S)v+vGNFzuY7DXrIV^;0^ke@%mr#7)I~|@)Ts<eTJSs1$-?Vv`VB?2}y#LVlVVQ%%l&&-c4sc;$7T3*{&5Mp9$i9=pE4ig#HM6pB61U5$0n)n+r<tuGT^Bz^F$dTOnjALY5<B3PR=rOLT<JL})KU7a(M`)(k#N;IkM$yTWHKd=`rj{66@mw6ftlSM0?1N2t+{@w-oJjgYDGD*sU}4X=fz;1!b;v_lG7AqDc|QbY&nj?kT;J41JY?h4%ltyB(uHS{&mJ)y6K?giZ&`a0-7&=t`Aptm6>?`mz4t0LqkA2}&PPA(uPMaano&3SPjsNV$CZ-RK;e;jq3fI3b<9aGIEppFwjb8gil&>teuW|)`AU*L@KS?F!3#bSDMLqM*h_z^TMF6pTW$PyLA_X?g@K}ThOA*lt>e<djm(0_x5JVmh;dK)xEuOW{b>K79Gz`=zJ73ggm@~eq|kh}-ze?pV6=Z~OwL4OQQavbQ2JxL7(XO@6eRDn0F1tiLmbUgv-Zh~ZK;#61QHjN;b=3~&up-EyV*a9TRI$1%~7UlAyTwavR%e}4xYNZ2e1cDi%_d@SO-#G+(2alH<5W{Y*6G^v(s|Ht1(hJ(?X^{IVP{N;Uk+^9V2cCmC`BUhJp&x;M6nX*lLg>e!7ePM`y%>54_C~2q3K4%H+T>fLQHV4OkwziXC`1~Ch#fAR4;TEo;Kv0&F8Fc5j|+ZW<cCH-z%cfI9KC-b^0=7x2ochQkRF8eAfyK&JqYPRNDsTVhiiMdwuftbxVDFDd$_jO!sT6%?K21ZN6>Sj?}okydLGIAfxZ{|KIr?g??&lE>N(nwFpAbF+qDr|G-}6zw$DS`=b`Oez;-^`z7TES0d4O<+jm2l9JG5e+TDS$rD%5t+TDSiWCFiBaNIGVblcEp-i6=y5br;sKhl!m2jhSF5gPTb9@J|YW?aL9r!#cp)HHtyjo#xw7Ubi+f1fg))0+Cr@V`mE8+1zxwV>OlMkwt&{}G=8WX^hm?7r3hlYfo|a#>ryrY)}L8Vl(^qkjKM^;*|P{?CKz&uF!pKpOsIBqN+c8SNO_X7o~H<9TG0^n+@UOh`KOhv_WC1EAun&IyvNU(4?W)fxu?qeENC@MHeDLsHfK2aKHgYYmg>eyG8`9yUtrKLKg9ZsgVB-&NP@lv~u;2}+YB2y@<4-Kx9>>UCRCz1DC&)~flx+o)6j*MXd(-i_F{aT|O^Hb(9*(nn9I@T-y6kGVF!wYI%~dr0jB+)f4M^>9#LtEu(Pyw+htU0#h=qIUcozH8|X_KWq~x_nR{LF`eXy$A95EMI3E>_?6UOXF+2@70fkN*(Z9M~eb!tGK8J&N8g#daUK%Z*?>9Er-9|_40DYij&}U_cfU(pS1=l9Vkkzk=FO0Gx|2la)Mr(V)JMIef~rK-7tO3KF%3=hTiJm?LTPti8R{pVe?1a4|k(4fX~bSx_^uE;RepEWG^0yPx)SHXvU1w{vH1HY^Jw$wsZMQ*jwg*fGT<}!RFE^{s{}+`wUokih2k}sH31fwcK0W{%;KIKnnp60{sUe|7D3t@|YyK_Hr3}d}?*c<B@+S-F-s~pFz8jO*+dE*rU;1SugveRdX}+_9R6Y>rwYc@Ixax7V1wA>G$W%kdB7&$e=&<DXH1B-PUnEG*57kysX-;Q91rsi2Y|xjd|vHx8I;b4UcM#rn%ozAIGh;5VIZMrm+dQw4X2uU)7Kn{WW^QK?8^Iea8Q1*wy+!f$th4_uNz7hW|P$N4{;Kth@NriyLq!5D$%WJX`VqQA;ppKA`ku6OX=i%Kr)|ftTwsTD5^AP-c=lO*VD)9#n!_qc3ue)&|@xy}_(=71C(S0t*eQQ6m+P1qMY5_^<1A+-m38{|WTq8Z{Qw;QJK!frLhJOXZLIPOYlT(_BwF>O4142F5Ln)c!Bj9OFdLn58Hm=RXOUL^&~9z23}#ZMd9_iP5SrB`GQ$#dvq6|J;qveQJIP;)gakYZ<@vI_xwt#n%Y6xDZ4q9V(AfnWIfxcfD|Rbl@8cwXMTcgN8+2eCATG-pWGecC|r%624zsT+ZAdn0lD|;%Csifw?v4!Fyo)1^51gq~Yr@T#up`AMk$=SRaJUGQZ)u=WeF>e6tC@iFzDUWpkLLIhR)9(_5Gux>eg9Fndvcqve#Lvs&b8x5A-=bv1#sYd|><2F*^Y8?1p{4fo>j-CvKX)N4RTYq)$gANz*B%-K^l*Dv|FP=__31>qs}dchojspih0bTqs3gv`sU*~V?m{g`sdkhz|l)4mWoCv18xb9ru-mB5yZ`Z;aR^L%PuP{Zqj+Qw4=Wj>?Ib1X16!2e(T{Bi<G<J4TLuBp!7v()R^AUZ(jZ3!x-Fa0~&w=r{wQMHw7(&HF>#fIec2txUIWbidgvCg0u_>7owA9f$td^5D(H^4As<<rb8$9ey!DmUl2jcY?_RxYj3h+d)BT);T4vprKFNUF?LVZXo)i}O6I(lG)@gEo12h8>OGkceN0nr9un#9n;pJN12E@cjKULpQQNVvLJw3_q=Y&lqz&nD+W##XO`I{o?~whXFtTYnko(P-C&y`Lq9h#7okJ*76+RSiwj((^>U<ffit!KN%Q_R6g~;z~;5QE}-^l&HfS_q57d~vs&DAJ>B5!p|+v<J?QQ^V<j3qUIcawRGjtKvF<v1wyibRdX41kZDVE)brQYxbIKv+eQt~k2biMOpdR)bGcVNCvAP*8Lhd)yk7iRma#_u@5HHqOK7^=7-!uB_`*eRQ&|mSB2Or<~*RjdVbJQd*y_-0@+23m+_3^EL3+m(oa<dOHZ}tBP<JU>7){Y?`2blUCM|!WZc{l39g;olL-2z;!tE-P0S9Ys9@j~*!3E=iF{~<+Re}}wcM;5c-?QG*gUcd0K#JH8KMWX&A73H-B*7Zz-Xia&c>HbYKM6)GqjZ@c<Z<~o*)fc79%|gdLBW=!S#AWVhX&2wmGWTghauz&O_}(L{Nt3X0-D#|Fc$Gq<VlCDt*d5?~yIoA#YuL|0wCXnWJI&b7GH7^ktSFmQ^MPpU1Hr4Tz}%&dHe<}FMJpexn?>+WMz=<CeMC{CV|DmTJq0=QvHhvQJ{j*D0e95S7=?6))S_LrOteb(RD=6O$1Ifi0OAO&8=`sSAlxdwgz-H)uy+RiS7nzJLZhYG{<T=&)y;<^)IOAhOZ2|EXTWPb|5k*nHCHNoto<gi<De*+8!@$PXs(UePn%=rG5<ek$CAhBJ-p}Oz<jn=_17BZ-&n^U#~SoBDBQo`C#Ww_Z!z}<t-DnpfDWGHRyt&k9hRL|v!*Hi-CUYa)E?D=2G=B4?7W}}x3urI-l{g&U1_QZ{wuJrfO5H2i6eNF`8XtaNrQ2|74)_HN}my2!M|o#C?5NN^*PKB|0l25sBqRgQ&e=tt!P<7Q~d=q##*K<#=I~R)F@7!ro=;zf4;HX04kQn^z10zq&8Nb%(at_n04TAJian`9vIJ98HpL*p(grkT*Et7++%uPv_BTA-xj7#_eQIxtZw(K-e32N?I>XUJj;}>hQ~<$0!6i%6!iqVo;AN~%z0@I@7o)Hc?PWj&E3OmFSl_v#Pr*v=x)3k6_2uw7o%GZXoL%8H+BeIYG>A=DAO(;4Weo7ul|x7*qM*9m>b`<4}`p~9{n2DXqaNlN+R@cSfg!mv2~L>w8yBK)`f;gkDz&Ro|-vZ>YP_RRvWJwd$cm=@oe=xB*uN&IAwzC1tZ<MGat+BHAA^w2+p5c16WJc7BgkC8whT~b{ww{;d`odI-6m8a_?-1vAi1oy70@983>gGSuI6c`=EH+T?V0u2r1j~e;ci<Hx|?zH7~aBvd5ffecaF-_J{m4&VtPoHO(@Y{O*4VSK>6QK7C~x<guLR`MB?RRqdvkSU~eiH+)84d@XcE^Xj??)#Z6H@BAGMu4Aljg8N7Mcio@+&VP%LA8UPC&Hn>lV5@C#?-+ks>0DmVQhRmu;%3kZnX%u1vtOnwX*4!-`_h^q#ZvG3C7rJY*S7bH_18D)3<r=ne|F)Q_DT+z@q>d5>)1C<pI-kz{%x&&`F|-*_D1&)n6ln54}>zmuX5s6`%Y2D&V^+?e>5oMcD0XV>0!n$n1zc&^&8NbRCBGSV<hFZk>VGy?6vb;sixjK{Y3Ej1acE-c@Nupc&;<2-iUnBz8Jg%@4xQ{8X0^Rn&{w~ni%9EC&b^S;Jf3B;Z`H(1!`CKlR9b~dS1{(iN9=ghI!>{w>E^^p|QQ<CRUYA^qVV_$8+YML9MaVg?*QAgLl6|_oyym+>$>?g}Q^*+qI0<{jD4w!6$-^(X5McU|d;>Mzo3d^Nxn}?n9SE2Wo$q{)*k-(>%wg9jt#~<T@Of?<<N*-^LE*E;^44oL^i<U;LiCJdK?Bp0e&+^7-*$^jEiK{kl82&Kf>13yJ;8?PWAFe^qBW4bNYtTCMLk=dT{sBP3J)1hwmH^Z*afhF=Tx7uv~Yzb>XV3799Po3q|%;-Cns57$LY@ag}_-KNy0=L_Gdt=<Xx+J1#{n*HCjiHDPwx0w2G$DVZt?-U*M|IPnrV^l{k>lNTBRcEHr7e9aY-x>7v{P)V=nTE%1!g5|0MDU)S3}8usUm4gE-}t`$55F!5+A)wOze}x}tJH>!u@{;?b#8c<{|D(02h20)!vVe?^Bm@Qun)~R$J<pu4)#^w{%~XCn>l|zpmv@Phj1wE2%3$@;k@XWg<tO&pCI`H?P;;~S-7W<S$ACmemGAVxchoFe;o_Vc`;hIGULhNy}4E@R2Q{Rm%+S=8R&D?a<yuNHtA}NI%=K`R-5w^U5&G6F3w37vM%^ur?VI5MyK=qhR(3e6SE8d5t{Y2WhS`N#N#|wr}4b{I%AHcp5R$vBQtN$6{G_{^j~}vUzhtAeTCZOc*EyI#61!^9}l{X;BII~&T@;P`aAL2yD!3RANM_W`mRiU@i`as3w%@WOzYHTbL?HYeWaM6x=UtUI)w9ngMa)jlUf;^56@Y5UK*S8hnyW(YybbR{uq8sgYIAbM{;#ZdvE60eKaKWCk^w|Ub*>u&~B8}47mu>GSiYl?v1<sQ2P{(<$F8tU>)N%_us((c034UY}hHjz;h=bW(l~d5_0$K%S+&Pi2p(J{|%pO)CTtu)nktS2eGKOAqr&9QBDT;9PDrT{(XCZp?f@N;{%FsxmGJNxan2h<#S2y0DUyZL<jL+VqRk%yZT&wPxA`$!5^}4Iek=b#T0s4V19$gGO)MR{9^n3-;q9@GDc^=@4tY?pVTgQKGv}we~kU|Pf#=~x5IY{_5J5r4s)L6s5d)s)SG8H8ku>yFM(bsT~e-#n{20p|AD^o@uklf{~f7>{6%X29e+t??}%nOQ<`?Ccto3xHyPLBosr+jr^HK;{Pe6`E>}Z6EnkqY$Y=1@-ZuGb`L6s>{#NdgAIaC`$MRFWaPgU}mVbflnbUCl7HS9NuwJ0o>UAMM((l*rhipfwy~>iVoS=r8=($-~_eX$&7o*3whtk1?REpe`X(VsBI}}O8D#z`htD$sAavO<IqgY1PXsD5plr;`E<DqoOsF;A*CPFz_s!svSX=~21eL8BlL7G-`$n3fuen`TXfIKmha5x{zuHDO0M<0XA#CiWBaJoOPL8g|r1hQG}+7nQ@kkI=y^8E}{GGt`0fc?+4)iAHoo&$VdgY+$J9h4o?y{ViVppvwW8YFQ+h8Mj@^+zZ>WO;oC^Fb(wb_jC4va~Ot`mo#~UHb}ZtX8ejndmoyUh|Rya;R7yQL1PrnnPkow1|exoEVV?bGk^!J6RbbALas402xGuq7BR>xhN7MNZZ3q@{1xxsVId+8<JuaDXtRTA=ijx8MP37MPDV+sD<b+hCl+yP;onCj?5N!YBq5fWYUDOoUsJ)pm-26Mt%aRM+xE~@erh?knE!p^p;0pULY0$J`P!A;bMtcqFoP}NG~IXwUCSy#&XFzi1lK<Hkzd*wPGnr9mOBTA7Q^4Qf;L8JLH<U#8yZtaf$t6zZN4tfi#*7yn1~EHeZM@v^L^P@g?j@Vp55yhAbMFI0;EKE^$hnLf&fdhFuIKdD<bZ#Q}LrVUX17g*>4&SqO7$*;=#7B1o+XlO?i5%a^5)wv;G)KtftPWG+>}z8@qn70UjyzZNA2$N^dmWaHlm^He!gE0TA~`!%<GKt8B7lRtqJ8n;{ssW5HjV~{-KmP_SRknge*($ZWksp)FM9LQsSLB61s%NON~+F<#Td`TNFUzRUJ2Gd%(RvRSO$#vQd@;CA~+I4chT(8{-%=)c%6|n6Ugn9#SU*^a+<zFB_W{cbc^I!4$#X$KMUMK3tlAwmlzvBh7UU=PbD<sg6RH$O$;Jc80xE)fPI?4Cs``Weg1Nk9bcR+g62>DO>Pi+WZ0o$ov0}TF1>kJ(J7;v}Tt@UGxQl)Y)q_p;Cxl*NaKjdrnmY+bXYIorJr-<h>ytdYk<xRDccyC)vlZWMDtwJ7=NAND^7kE=)nEX<H1^a4Qt@US_R9)n8c^s0DPCzPcS9wyN)CRDWsveM#U89W$<p5_S(GEb+4$Y&}K%1?j>uWuUf&kYga1C<MK|!)u%3Ll~HaO*5(z|a^f~koPTGEByE`-VkA054H*A1$GY03c56p~&(5-OajNeiYX*E2N{7HZOhsYy7f3CZJ|0u{qFMQ55)$TUS~nljj=DFHg-Fe%6r*zH`#uRg4VD$srbiUFzc+Dm{hLpeY>0`wvVZx0013kT>0$+p}F)nD7Mk&O03+F|%P0+r3Q1CjwjHFQvo(=Zd&NMx$vW?6xeA_5XIvmr4s3TC1p4$zK#K%y4|nO+!@&Z3!KIGA2UTj)hJ(~D+IFOryE2&NZFOfTX=FYW{e-USI(Vd8FaH{^-kqo~GOU^QXBmofha#{5k2JMq7;C;TrIe-N8sCMwVgRA4hg{Ym@@F}wj<5GLLhZ-asmMF@kew0*#Bq6?it7e0f{K}f8(i9?_cVN4yem^w5EbvOwdq6nEx5t=hauz@1923;tU?O-luD$pKOK!OT%gH3nPg62#MJQiAz30iQY7Aq^|op^_q@IQj_KN<MHL`z|uPhbg&v5fQW8RrKv&bMNmzlL$Xf^oht<9s>ed=JL?R*ds~80XtE&R@+qpUya+%Q&CTINzOdz8&LyZ^rpD#`!45`L2xf`Hb_e8RttG=c5?s`!UX6%Q)YQBp8C05zb%5IA6p#pT{`gfpI>MalQlNd=%q+G2?s=<9rO`d>rF^7smOXjPutq&c`v%cVnDSW1LTAoNvQ8pT^iel(9XEu{{dd?$e?e+dDG0moT;uQ4$<U5@jaKU%VPJ>vXk~#_J~9VdIlSy#5TFdj?px68QD3_DgM*_A89e7@KtmBwUiTNWw~?lgw`k$&{^lha+Cm5i12TXoo>H3`$|p1%nD$@!Y_01GlYMZQ!$k$p)?(SjzZm;7>?CoJKh#AEa_dZjE{XbgUK6?#b0{?siJ!PG;b4kM-QyvVxVonp~%NJKX9fqA^#OR_RIxPjjg3r69>mmn?NDD2B!*dR>AnFYK69D`^sMb4gBWLm>xAV;*|r_A6d+H@M)LmthmHf^2+FbaP<u6eTAA?kjs2uioio?In~?Hno#!NF!4GP1Pi)1UD+&%&V~l<CnE%;#HYXse75|9cbSS^pzCz?2GPfL?T9y%A4dn1s)4uL>*5A?X0|}xP&i<8^YQzI$3TbT<WfqR5x{Z)ty(XSaMhbSpmDAQ)}Biv|tY1>Q?7V4({~{$YHwLS#hHdY^DU>*O<rUP4t+q=*L;8)8Em(agsfNTeJHZYhK0c*>5V`$q)3{Ite|9!Jsmat2+h8?)y-*NGC`MgDc`}qwW$&gM*Q7VB)^Ved@H)p=3-Q;9A}Sy`B5x!jK)9K>N0_+*4@ieB7b-j8l{hk7(5c9H^TN=I1$M-uQPJ_xywI_?tKUFZp(VgvpbMyV%BQZKzDTz+LOhynpSs+{`@?vPV_j6wWB=FpceBI=HvI-AD~K$jM~ckxdHl$AyHE!5lA^yv0~{%j;yW)rOSQ;2Ar>?E{Ej7lpcY(9KM=+EKO7?_k*&4wL7BsB(nar%AdV-=PnpJtr;Hys;a|vO(E^)y5eka#MYoJ8hS@*Of|px8{xgPp!LMj49Ot9wOe2^$@3*DJk$B9_QRY90xUc2i`)@-iEs0Mz?4Ee?#wC&m26)`Asx#&YxlF6E(z-<NqVK;rlE@;a7@h$DwZd7F+Jye_5ZJnLWy&W?B$6`zze@Ez~R??d(ys!N#HOio?3L0jWKKmUkO>&>CushIV{WvV9n7zu=y~zD~xJ!Bb(#6XA1}x4DNnxcB~9Q`{6R!zD;=i+07iR&nOA$?Prf(2JIqozhfOqM6sk(_N^&wwC^v0V?NhLUxd+-VSKA<vb`_-ES{e?G(?{*In;sq9Jq5(IoZ0_}*;NrJPZR$S1ha5T6Nd9G)|6c?Lw>k7!93&;Q~X+XB1<G&^#0tR6!SrzvmbuyGoJnN%vc#xAgrf7iW>T#Sa%m%!)hZh)68BS7cqMuYVpgXIo`d4u6nZZGh-<_T&mw`G^t-LSN#hHl<j&r<1B6O?5;ZrOY3><Z>R2#>pguqPP~r->?&v;|;jypbMU{$%0NYsP)xESE0kQqHnM`qGJpd;+V@-lO<QYOQ=HA(X^j|7^LD+xuRVQx5VKIUYB+;_d$VpobpD0C4x#oywVcbF=@me3s_md&h*K2?_@en&X{^<zJkHshDR(=3D~y(ZT!P9Jkl9_J}ucPD||IVW%4g>~v#K4?Er18^lgGR<YRW##)@#!FgB#S7Wt}{cfztX%*X%_pCb6emAWjvHBkl>XU(WWiF^v8dA+MUPW%=R7uAg(8;eeH^)3a!6K(E965|P@3dy3z9P7PrGT;|vW_-6DDAu+PR2?yn_o>xRi_d*%sX13r?hHxMH8p;?LrQ6k>6B~Kbylf{zrGCi3Zw`W;5h1mQzho`PPiLF92Jj9x^!BiO^1zfwWMkokqTCMV^MTOMV%H{=!fnk$}-Cw@|TZW~_p_l45vwfL72VX&K@cNvp6|FOdhqIj6TZTJYN%SMl2#Blv9%deLPb-to8>tN1xs#c$Fc#a`QP?RVH|JA#)0zQR7*Ufw}F#jkCgr(JL{jb7Ujw~@Smd}D7*JVmc<h^Mi8^|AQ1_(T?nKhv8Vcn=6~ZpcE~F_H7+d|Puvh4})e`d=a6VGP~S@vKUqQt{qGo~;O`9zm)z^fX&9sA;xJTR+<%{vBhRh~HbG?sSGI+da-{K{i2Owg+qv+sCnKk!_jdNvK@g(@-y)>RISDu!Y&-vFF=fad=FX+`#J(8%@(@+ZNkaHtl7#6Kb#RfO@&%2=q~Y)uDzUzvB?WD#o5@O~cT3FMiVr+OzFlmC9$>*8C2rwhfp9sx0X1YDZ5}_Ur5e?7LVEQILK|K#vPjlUYx8tTdE;hJB8G7Jld0=L0?u^&rFN@dkzQyIB1$SHD)1p;p*eDbqUp8}|M7-`iiu?;G}aO!b!i9hJ}hruxt{?P7S`R0r)}+K)S&hO*ZNO!dElzwPIhNkT`lGU`9wksG3lp*lJW)o(ZCtgmCB<E9Wb%rPqHJLt<9#=lb?3msL70}}^2<_4+R(4RZ*b36nXP`e$UIyQtV=VsHi1$rw?3t26NdJ=84n%$N;Uc~Qu^6lKrVKyPnHywXxwVmVNp;9q4sZXJ+ondv#ankx#XXEfeeap}n>cgVk&gQJ*ovF@Ds3KN*3es<hv$L~bkQ&5#P~t%R_F$V{Y)7`0&M_8jo*42wtzn#px>fz&<6P!^0D6(B9%i_V)f!VhZ81L!z0p)JJ6{3Z?A+qqnm7=<o{#wZV|4k2e-N2{^uog<{My4{eqU!EyAD_8-hhh@Gs9I3iDy}aJ;CN%{CNFX+^NhIwnCXH>@Dnb7~9;(a5($_hEt!WZ1CQac#6$K89qtzh+i0HhEMouZ}<hW*IuNs+8!Qf{=o1B_A{SD%~xhheI%O)a*6}lb)d2#*YRxLYe3HVBsM>-QpB#aSk30=IBZwL%yq@7;AE0))-bGMKUExaZ?@^pHr+V&tJtQSvLQc@vCRT@UEt4U*q<TBew@~@tMWtjb1%F8lx^<i)VV~`DA5Qbb;HbXEZdCbw8pYc9@}i>n$P2Q&tv;fjPj~d_h(3<u4S9q{=o#5xj#d4rI$m6zLViLb}eV0<?N?i+2E~Y!Dj~|m*FTb%XBu6^Ir?tgUvlSR41dBlud7Xr<2=v1;vbWe#6|G_w}g;+y>;Z)hf>Z3@L}>REpG&6>Q(%fNambRJLIABmSX)%h|k)q46fxFS)<{lFgeq-9NIchhYSlH$s^y<``w}&AoasL$a^sIv=ijJJm@U+wV6Z+m|ss#x^yEnPDp1q;j08ss<=mPcas(Ky2oWtNB8jaWy}P85GUlE;i%Zgc%pTX7(DtW_Ez*S7&K{1ryD$Zo~ZQF)@eu2=FE~&9Z*Xv#ek6EbCd!vJQ%u#OIi0eaN${M4n}p@ht17^mdtiST3~nv?bdL0ZI4dU+Y&-TRL>Eaw!Jv2;Ggp``QNDhS^5h{%*SodMb1k^g`Qg+gt_jvpodU2HR5GleU%k-C$d7dl7Iwn>X3sgnyrHyX{jbpMpLGN$s%h=I_q|tCihJ#|pr2Z9aRL-HlhP;_a#SOo!K=hxe<XU@Eb9w)e32a(Eqyr0r)(<87-N{BE{Sv#+s_VYS&l2)Yt_jC~^DE9`o!{Z9Km_J{2cKtF9?WM2kosLl3g5%y*L2GlF|jeuM5PS#fY`}A5CQaE5gg4B+}RKsa&4m<J@;fMho;<(Py7Rn1fgteivq4U|))=|d34ATI%>#BTpbzIGE1Jw5jXQ5-9v!i3OV}@gv^Crg}$9(5a_<a!iQ8M9og<~=Fa%cmtV*NVQ^9)~itaJQcnQ9&HINor4$f_3VErtR0p<@^OFigkUZa>3=jxUXGr_(vr>2#cTN|@4}QO;ba$C(UMuCvft?Cc2FZq9+up3c574TK)%9EDs?byhhaa?W<ng}M(WDAy6^O6NjAXj0Bi&KCh+R9`EdO97u$=GD#@o$J}W!MTC`zUlnCbGvi5a|iTp=eN$!ou4wScAj*88-CJM)dZbBSD34_E7j$8mEhOy$^-1IAlWx}#q)0_?25?Fy$+E4_HgxTmhFyl^>Yn!Rl3HwCc37%Zgt)1y2l;idI0)>>tWX-*D}}B?g)Hs4*%A*#<h{v8rQS<+Kk_q@%0K!8(o{-cGniyR@eJbJK=w?>i~y4!tki8#&woVN@;F8V2nG_o$vO#vjGRVuXeX}4{?{l)Rn)k0~`RG5$<*FN8RJx&$}1HM0y?DOa`2x%(L9P+;dpZcRz^l#qQ<G-*Wc~_bP-nzJBk1-Tj99E%!U_58->4`@H+0dq2Z30gt<D-RHw)cyhQCItn^D+yk9Xx><I3xA0tOLluS>19pU78a_L`XZXVKxoqkSxHNnqL;4;TJ}Ues)>Ff)@I5#DK6ZHsA?Wu_s3*hMhi?d98NNFFMK*1M-QUBvN3V~`jVX+-jXqB%=;Rnrj5B;kOcYvvclf8_pBsGu>RVFHvZHGeA~(iEqmI6m;Sz=$89v5v3&YtAw-S__*t{Gg)(SGq6%-bb{LG`Uaya{0%y1>gypm&E$uX}o><NY~F(A9nWH^~!XL3A!3^V%~0*)<$dngsQAI>ok=R6PRn1^!=!#U5xIX}~s&*cQ!{1n4Z24w%&vU#WhIiA%V^J;co%{ISa*M1CFbIeary4nj0Ze;ivL!_?#ihOE+VE6*1uDya20gTEVXAH+PpHrF7HuK3we^~jam*0P{%t%YO>tSSOo7Xw)UJkpL^R|~;VFK5ZQLZQ0bt(4c$-I#vrSc4?vY%oTPb;5PGfx=hV)z`_=W`tDIS%z4*XMIw>aNPqQic@vIZmDPFK*+W(4WoEGhD;4iv3q{Y*id{701?_?R&F*Z}!=nUAwW(RczDEuwnCK3>R<?7jW1G>~jI<Z~@1;R{7b=kaD<yZGOt|UbeZH^E{AqJCI@nr2aNg*;AaisS+(=NO>5+DUM*95z6K<hFcg?>Qx+SgaJ9N(Hv?t`y9=oMynq94~8FdKeVy=2%C%8ydSV5IC99QkZq{v?;$JzJi>4nx1fz%(91n}55pr2DTZs=^;&Y(|H<%e_EXNOmvidn?5CVVm2>Ll9JZX}FIWC4{vHe^+l*rKC=NA>V;iOHDeNe`>q?Mf&Q(4UoAw;|iZD|IpAew_62spx{D|#8WO#&airBoB;eNIuELd$oiW89RH&QBa{Vl_vab0=Yyqe~+oYqDoUHu8z?Bf_#kd27c|4cJ@GRqiBSH@6mFjJnZ8IJVR+qvVoEaS+JK8i7D9J`L=Qcq@c1=m9b*J=g(ui*OZ&$ZN_&E4651>00`UG?R9zK&zKPT3oNytFD{`{@dj>vWEJI+aT-WBdMG-jfsxkZSKF*U3q)^OIalC)sBd!w8Nif>Vj$JVY4w9O`xXGon{|1;hDFuc!`RA$w5Ke=z)z>FVPQsa)4{4A*na*DISn?DGgiN~MxZI-L9SaOLXdHX`$W_OqX3-p^&+&#wD9hW#9>O!+52W$dRN+a$A}WR549<4I=MWTPhlnky5%8?8+64*DYA+a^wO4LoAc;fweyn_(UD9(JF1V$U}doRyzphnl#rTZ2b3AMbk-Uu0kAh#UZJ=f&V>CNAX>%zHRdd=9R|o562*Qk%g%hIcT(@txo_F3=tZWgM#gkGv5)gDaUsaI^N7SOoPnt7Yo9PCYALR%(rDx^(plaZZYj48NP&0v^j?^*-LI-7AiW1JJ?hs70NHs$pnR*u1xYFBKyrpo3N7_fp<qh4FJIW7P(x&@VCE#A8Aw!;uV`x=S9b<wFb~V7QIKf)Dd^+GS!`!LhaH9-7B6i{VXd-;3dmDn+s%%w`Tnxr3P~r7h5Nwe64wiqi-5Ux{;(7(l$#3BR5AjKog;T6=}}5{ea%0EZKFx&rLua~0#=?vU`HXDYmiWLj7ZSeI@Dui#U0ijH@_^<2FrUh~E&3*ylYS>$pQ^f1_c$oLk<r<oM<UgY1-?}fYhTqc6^m<$fK;J3hS>U=#lNTcp}-=UC8LnlNr&{Qw&{iS5j`xk}0D^ZBuoIpyFQ_2LKi1%<CerFsvPGIZMU3$141(#?&R`=*}dc2;Zr|Ic>hMuKo>p6NSy_?=czgq95SLprqLHZEA67+vG;=mpy?d$y8^?>gfZp8mFJ;Y*W4twr9;~DD;74%}ysE5{zIqPo)e{H4KPa6bPiT$IA+BCL%1?nE{0nqb@`IgQizLWDTIB#Eu3&ldCMIny|g*<u{@>o*HqeUT)NrgPy7!Ph`vN^(VKie;1xRK#fhL17a%5XWu*$ipkKVG>;neW&aBDXrfWAEX2>^=N~y~ljD-r#1I6DG{ORg0Q&^OW(-@#A2O4pXnvyVwuEN)H-Pi_^xoSlNVutNTlRO;{NBdpqJRLQRc9jVw~P5e4u?Fi)~^E=qT4c3WI#nJ)CQa-IDMi@nwV)fW4m7W;gQ{Rf7<?5NzhbQTP3$rw1E`Kt|VrII!W$Nt;6P4<jjA!rt3Lry=yShEZ1Q|WNmiBINrrh=r6`qkMchVMoMY$WGn2vZ<yNR7F&1)qOw%o%Egd_aY?QAptX1pcne+bFF7ww?7ZdRP4_P=oHE2j!p$*XTX<Ynd+eW6CfXv|*?|OurEnVz@p+AIWrLj6PN$r;jHpr(drR&~MNO>euPL^}c!^;_x=>B?0x4q-SVxM0YeVXe>^~nG-w%G_tjpiCXIjx@FE|aHq@(n%NPp(hsdpJE_ay>PF7vwN#?$plm1;C>!bobPl(l^c14by3;hd*~GM8$EX5&7-_o2&^MdnC@xFfNgQ_qpwtsN?qm){oC;C6q2p!uRCaGc?v!Jb+D3!U#&fEHk~o=DpIU7f^-+|z&MgmT`~$%CKLXtLleHNr<s972dl0Aci?!w0hhGKm`gQOZ&9?+;Hb-{9hTUttTYOZU5a(oI)N79&cY@awluH@X4)rs*kpqbP5rF7(61)0jvzE-_A@T_bpW?85k09CW_lq+ypJ6}01qKm3Y-ynZ#H9}kP*-!MTr*`{XB`03(56z4xA<tsK8o2#d-hSnK7d8&C9&`ssIg>q3j%E?e@^vAB@~Cb9)GK8{|^fdL?H',
+    'RSPModern': 'c-q9h2Y6FQ);B&gvMqO8$dYVJF0!g6S+*oga__x2uuZc8W5CAr1Pp-yfrJ(yA!U=0Mtbj^-4L=VWRq-`^xYIf8c7yN&ytO$@66n*E6Fw_@B4qg@1H!wz5d;qGiT16Idi58VT4dD+K5D`zqYEnruO=#2814e5+NK}+t%7S^=(px&=Y?}=)$(z&Z!lOe<c(l>`p)^WJ7Cbw!Q11Rs?Yu0+s%GBXgFmy85e25sG^cA#v=2IV+a|9uM>$glG7I#iN70cdhsap_CsHy7HZc^XCj0n}4Z<Z~uniS_nY+V-b6So)-SrE*x34=HTrwt%JW`1}5VdFP%5%=lnOGMo4}F=tqvsS+h)Z1$r31*FpUBC38mR7iY}ekI*BpB1HbWZ0X8X-W!n}^509pBU;u7gq9Y!uIP&^`UypefDS?*{EY6U&o65pzQtSM`6cwhkYxBX3=zcr2kAsFdqWWleZ^ZaHZ}A?E}j2B(H0hG3+jbb-6)jh<o_=O{th9#@m~0X$PUs2SR?nuvymN_1xCIJp;mbK@<vme%G1#yl%9SM$3w_e`~sxgN52s{Imk*TB8|vMPI~|Q|2%xfJwpusK+d4qz96~}DcLgyO<~yU$a2>39m=IoQ30AA`U)55yAY~SnDBlIDY<vZ?=(_}wm|$AE)KZ?^7+3RE<$#AI`9wP4+C+L4a%?vsaRNta>#nXX}H{bToeN3I$MZ`bT!^%>|F=%%e~)=OhB&`MX)Cq3IpC*z@<R@C~AZ!1n>6{j`86(zz75}gdQ$<--oA(i-)E_XvNzBpN^sd8^c{FoWyy5U_l1qeV{!)9O0kcXm-d5dp43ekgl7<f&-Lc1OGn9J0^Mtcn%05M^FzfLuh_*nI;5__jt&B{yh^d67U9))0fCfpF(IxSwVmQUk;$F^0R#l8HVrgK-u{q+6nF89gc6&a`^Ty!2eM2ddPW5^GAb7gnGzyur`y0X#wx|gO2j=A{o>L4RY^)g!lhxNIy%MEN%}<7>|+np&ei8{f<7tR!n1mLkL-elxGX%F%%($E4{y*HT*f?oyyerel^NGXXt}^`u{12KJf>rtB#=X46DBmQjPRy4ZZyHf!_)DBYntW2rt0<Y@{Yj;Q9YLq<Bw~45Y@(Q4|g2alp<Nq!5=r4?##oapXRb!_y!S`n=D36rL9D>HQJj8#o+wU^Oa-K%d1}4fam${e}-$0~Q6(Gh7_+-{7g?;-C-+CGh?Wgbzs_d^dP+2?|raPl2uPfKW`<LB8BO7tTY?^y$l&Q~;fJ6vzGTJ<6VUux}0U_h&$#;wN!El4F<mR7eWy2n@cmkZ)PpIwlLEw<f{2f~@{;g>C=Kbi0r-B$Mf1$0R{d?m>EdE69TjS=<x)F7EGE2&H^T#s@(UL`e3B!@WR*%J@#G_j^z*dj^LP;r(vzN$x@||DVERX9<5KZ3WmuK8UUcdwq^Tioq88LWTGAS;Nk8e>Z_n(Psk4{v3hRRn{gxBv*i3_JMr<1a0?r=J%xHY_P9U;G4)%A@zf3pUm1ft=F581+NExp@s!a?m!u!^D$&4wAp@04>|$wiTHlh41qr75G3dkZ$U^LYUYDH=sS!=uoQgYACVD)iGLcwH!xBj7$4OjmuhJDDpZ79A>4%G$xBFqS9*^_cn@uZ^p^phO~{R5WJ0}r`ouF(7oG`utN?rkl7O#18-fHzBSr|myi7#FLMpBW|Ed<A*P}f20m{S6z4wPiLfH;OUve#^^P)siGT3wo_!eZKvSRY0cKRTcpZ4L@CSQh9$v>cfYC+|Em>2LK7+mbxiYlmlMKh5aO0oySW(Ze67=dshgwOfsAcWNrV0?x?hOiyN^-xj^A9o}m%@cfB17Y2`aN)S{7YNx9>;c$U5dI6{SD>E=&sv_3Zy`Ja!2w|u!dwV$p0_}n>&Edk^1mzF1RCSZ8JJ&SxrcwJ%#V*N^H+R1Kj+iV<jY0Ve!#z9!IytC&to7TzC1pGa65#H`S2$QmqWObd&d?SH|~Kj2;n^l7eaUh!VZjK%+Z6*RPXo^B#g~b0{n~FGb9Y^0@a{07>9-d@A+s0x))!Bci}7W&G>eF7k&!=MAC_dIEb5+kXBKMC`Kd|$wW#~x=53HUFr>~XVMeWlhRYtGt%|x_jtW*^qGSSVAy&;z8LSuSK(WM&b{~${tw9@dZ1H4%0);NCW;g2AfR(ox->m8UFD}kMuW%Ho=5%f-dly&DPRwxQ8@6Ajt@Y1_V^1B?mT|O@meTl4b!KuF(LPoC&^#QKY{KC<Y!U8=s^+86Np|B9TlAt{TwiI2Z@AQgL5W-Auo_m$*bf$5hh=f&&b>49r8Ew6M2sOgB&8Sk;CM90;62=D|v~00l8|x7C2BPnvWKuRcJlfk}J@4=uUJWItbeEHOy}Of<-tE=U^8u#$~vfyiZ;y|0G`WmgoXJ6|ctYL3Wqphwvl#FZgBrPy8|d690tH5HYbrT{uY@X(l~nHCanGlda@(@-8_^-Xmk=S@I$|O@1KXk{`(_@|9>E`I_8FJ|-UWjc5b;H~EbmB!3pI7a?+j91&eeo*_4pW8^82&C}#%BnKUdL}?&VCDdXT>Oxhh9<_r#ybv^W3#vd*qt~HrA4bQ}5%LTA2&dwBoPZU$9DPL^@erPdXXBN4K3;}b;f?qfybu2g--M6iSMY22@AxtjN)#lVL=hvILjD8VFi3jIOwva#CU)=~lJE!;;cn=`mmo9VfU@ysl!Gq<>v$n@;Y(0H-hsNIXQ{?lK#zShnvU;6HTX)j7(aoA@MCBRehQ7?C($T=9-W7uMSJkOXeWLfZNz^=yYM^cVtfQ`!0)5W@rUSYd>ns<uE!_P&G;m`5r2aY;8W-hu=5Y#U(v(ZgC4}c;s2s%NEoy#HF}mrpm#_b`ix|ulf;EilRR{axY2(|IU0lB>o>64zmiHEM%r*FX~iL=1!s{}*hrS)DP%gd(v=vzTWlgLa2~k;SCC6^C2k@6a67pQw~{MJ6JCe(C=*|RK14RW1(l#8@Mm^|-I#-BpatY}v=rOWrD!+027ivf#$UlK)#Kp5Jcr&ON$3Qz;RYN{rr}teP8LF|ci>vG3wM!gpal%z2gw0)3%Qxxik#rJ?nV32ZTLHMKYD@?6oF@<P54!Gh(uy3nSoVg04I`uoJ{6oC7FlsgZY6$B*TkP20kCH0RL(jKaQ@#pP+vcE&71y&^-JA{s85oGQ0;Z!jGcI2u3RK-PQO!^f57@csv08^J3J7Z$#7ZZRjHWI@qVT(91-E-X-biTau4{B*j=xW@7_ciaewihm#Jp68{;k#?PUr(4UC~N$~<yi?2ej5GneUn9<+B19_Fma6Q?LQeoa~E4l$kpk?@J=#M4X3BBpvXdnIveM555&!iMLlD(n`QIsfNBnQhQ6^TVelqO0L#fl^_Hcf#(U5nQs9Ug_gcrCI*|6hQ2g3quEe1%J)&))`p_;%C_{$CIH>5ceW)Q|5)b@*yDh#yAF@iS;0%*9=RUqoy1U(p(T7@dy~p}qJ$v=zUBuEfXCpYW&XTKomN1)oN@;&0LI_<M8{{x`Y{|BUX&zo2{Yf6yb~7d#5a`biRk9>Qbj6OxIJ6BGI;(V+KXT=WIWMqiQ~^c^Wc-;+Z011Um3krL!3br_L)bcR%*|B@<<Ndt}~T{wzN#WAECi%C09B6DyyIUmc&ENms`;Y_j|=aNxuCu?vK*@)d_9nL4~aRJ$Y3(1AJlx)Ez<RV-}w&ON(CGH?s<4*D?{1WLTo5&u#6#sw{V76C*hr#dbLos*`_|J1;OfwJWk@~@J?m=NNrz8g7DI9#KP~3|;@c}dy{PaHXwHxp?;JfWdE#M=y;u}yCz7B22Z=y@^KhSGLj{Xi~y5~tWdV$2E7fBp?iNvG7k{I+4l8oLYD)bgfL2r{(bd)G@3Ym}7$O5b;i?D_aV=Y;Xbz}r*kRe<{cH(NX1J{vDaTEAci1mLt(8B6a4_N6nVB`LTZbc8m%<3Cp-M+;LN8?0n#JOOf+we@hkXf`{V9##F58}7+F%nG@iI#Med1NW=TR@jIqG_VJq9vkH(KgW)qMJlthGc})gmi?=4OtR08nQKHZ^-_TJ423#oC-M;stPrR=7m;<&J0}`x+-*I=+4k<LvIg#JoIqr(a__e--nT~*s$a<eV9G0B&;E9TG-sM6=9phc89$kc1oNft`fJ3XNa#8-y(iMd`$dvI0@H=&ki37KR<kP`0ns)!fy-zE+Qks8nGnev53D%oR0W!q&TuHvMI7Bav*Y9<OPujBJYoUI`YNHqmds)ejWL1R9MuMsMIJ^lq;$tsyS+L)P+$yqpps6H0n^)XVGENQ=(I&Gozi+v!jQiN29k!Ulx5w^dr&FM!ypMPW18U?_)?zY)n#2eoS>td(5nut77htc{=9Bn4>Wt#e5a>Q!I{+i7kw6jO~scjolLaQ0zBxj=0je#<=ddzPRDIb#Xi6u8X@T?wPok;@*t=H12eqH$Ey}5wD3qFMd<}rSaFq-xmL1{K5E_<KK$^EdEDHi)6ZFx8xehosvf+&r9Bvd^$xjrDRIOlxb7;O?gThA)PM0M7mFUqx5d+<I=;@*QFmxzn1=-U`iNHSe<Z5!oGxC67ElUI^l(ce<XaEa8l-$)yev0i)E{27s+<Z?vy<$J0$x|_N{!1JV#z6pCccUkIJ{oFOy#{zf1m<`~~^j^3UZzDX=0&k)+TmoQi72RK<M7D#b>{F2$b|cPhS2Oi#2Vx)W;?I};Zr-k$hy;zx;JC84DBBui3WQdLr0(#)iVNjs9RN;;7A=cFS^Zzp|{bTa8oa%i$S*_~XOyfpc;<o(HyB|n$^TJrnJpC^BpJf=)h&QK02mn%0a_b6{r-m82@`J(b4%45pYN{=c=rBWGGc2&8mN!6oTpjx3?uiB>Cr@B#fx9Ty~A=Rs@cT*}-T2iK`T%B?t<^GhXQ#`2^smoI@NWCQW^3<DB?@4_;^-P*AZ6s|pZA;qTwEby!q&<@MY`Q2tE<G)McKS8xx28Xk{&e~a>2IcglzuY(j5=JcQ0vuBb(y+RJxx7VJ)&NtzDT`WeZBhLjIfM`jHwxOG8Sdrn(;u!r<!n0f~HS1q&ZKsQL|HXmF8y68=8M<v$V^!S85MwU)8>+Q|b&lhptrDsO#3v(=FAl(_Nz5r@K*ikM0TGOS*S;pXyHQ{;L=3<@yZ0U0<W`(2wXx^;`9i>)+OYqCctsk0HdMF?1RF4T}wH40jn08eTHIY53Uijo}xg*r+gO8lA>6<67gz#><U27!Mm?Grnj1)OgzXYi4MsBvX}X$!yP@mANqUy3E%y-^=_o^Hk;;Q@BZC(wm&7DpRXzx@nPVmFXhW9@Dj^+f3h^#>^4s1aq2sm-%Y*0rP$4gXX_kQY=P`!%}W(vdpjySw=0-X6dr#W{qU6$$H5eYOS#Du-;~U(E5z^CF@b^ht{vG|H&3*YqP7fFUsDXeSP+w*-vC2&VDWXz3fl3PiK2_s&f|PY|nW(=g&DW=e(8kan3h6zt}`Jx2@l{)wb7mo$YqpL$*KLUbekyJ8nB=8?#5-m3D*OZZEdi+k5N_?W^q<+po0WWWUG$xcvqDKkOgazqJ4CAP$*B?XWl+9o>$3j-`%uj!PW-95*`t;yB`X%Q2Q4o-55w&CSep=9cBI%DpgmNA8umFXX<F`&I6bxn5_aQ|44Vvz$%N9_KvgQs;%voz54X-@D>ni7u_n;+o~!@A{kTN4MVXau2xoxgT&J%QNPc=IzaUFYk1IVt#G@-27$voANKuza{_P{KxYD!v23N|GWILf{22o0#`v-!R~@11s@muw@_DDSJ+)RSa?C<<%KsC-d*^3;o-s$3V$xL6wN7GQFKw!o}%lDo+^5`=+mOpMc(4LVr6k=v90*-VsDAEWOK=9r6r}yO4pZOR{Bzzs%)U_{<8PWNx7^%qr9Meuza+9SNTolPnUmE{#`|AMNGwlic2f5skp7;p^86Oyj5|m;#9@2mEuZiWm=`9vaGVBa-ecq<<80{D!;ChRHam9RynK6t6Hk2R}EIJsJf!+rm9D)4psfL>X+(-YE^Y!b$N9|^<eeR>IbTytbU>T&FbUTr>cLg39XUTq|{{AIBUvl8fv<025OeqY^b@U=8Br@YwoUjq~=h~Yc=oGd|dPInlrUwwbEKuZDy^#wzRgXwzqb$c4_UJ+8b-{t$nKY#oE8ueo*^W?a#H|x~RH@x|BLyowd$gS60_tH=}N-Zd2V&buZR^Soclcf9fOaRrT)rS@lEpJL?~+f4=_h`qK>w4eEx1hT4YKhVF*Gh6N2v8?I>B-|%F^H*92Rgnu+J=O992gjPz_5}jJ2Hsb$!rs5f%+sMJOsv7V(h!@81<a>xGMo|cyJ_pu7aJ$utP+YhX7j5%=m+SdHN`u#GXd1G5Z2N)1L9drfC)yCEXCqIsC<-;8s|0+TfJ*_tNx;A5af4_njSt@!gU6tv-@W#LbOw<aHT?F{A4os!OV7T0CwyN4-y?kAL&7I~Uk2Z8laxmiR31MbAB4Xs&>QiU2Zy5Xh4O5eP@dmQKkQ4-zJD~~`wH|fIw5@jZNhh29^E8-tAp|#6>t)SpBCsX0(=jAUk>yf!uLHwI<YSuEhjk`i2wG|B=m+L{?!xc`T2_o;^R>PPlGY)E&<;v;F_TLeFCl&_)>`?0{F7vpJ0~37yoYpo&fQ$5cESX;4&ZX`6Z})5dXK^kqGENO-_OIXuF9U-*OxnTF(Wz=pxT)yXV_DHC~_LS%VkM_FT&v(fYBA?wB>}q^Rz<CnuCFOw<M2GeRgT`Vrb?7>wViz&M`fAk(;M1~RckErZr9!|)!8uiCu4)w8!C1b11m*K-lx=^4U!COJ5gH#Q1w^#HtiQb(|Lc$hE0=tm~^bgtcEL5_g;3AmEtU`J*Hcdr5;5|{&_cEm21C4_}(+;%yA(HI<dmorzd(KvlCvvJ*qExFx}DTTA$JGTAvXnjjd{RfAu>g%hXBnRhp=Czu&=8od&1A{rvT-*Gd99s^|4Y6F9c4>GmYNcGE*`QsoGU*FAv?3AAW+2f<;3^ilh1t1Iy}pDvKt35^VRD7^4{$k8t0ktX6~)DAnsBLNDz4>tE}BJoezU&0x&A|rXS`V3Grh^WB-NIe<mos^3A|lFoGO9ScYxC=P_mDi{F0D)G70LO4h3*7R!rb=1t-Z|Y2j?wj!QgMyOUpjIk}TD_rY^j4Gp|NTQarg&Z6lHZk!1dNcpy0r*p0qcmi$m)t!vx3n~+k1<QLjv3k0=8ajR9wp|yKgM*%Uo7-udKX>861wg^#{TW6=FVb1(>I^G!=7N~*a)ns0*JQ*JSwbrO>2fQ=!tjB%?ep{U2Di0O+imO8&vv_KRO)n<Gu-ak`Yzk<Navg_EiGH-I139}Gc&an(_OCV71~TwTYeG9j^!fS5Tb`!Hm)yO#%g~&E)j4Q<tmKB!$js~$cGBC^%Ok^t@t2(kARCQ4tk&K{aI8e>V%m{m^&;t(2_&3!@^|voN^$CR%X>rx2P34>7H-ew-4m!&)?oYbx#fziEBocPFFR<MMaXchqROS{3auj%!!Q9q>Oc)T|&T(1+2}JU~NQ5hhV}C?94g2xEpWm_iVcQoK;do%}>!ea|Qho#e)7s@*2cxEZ3Z<BC*zPUvY1L|Gg_7yt`#pY3Zt#yUD?x{X>hc?^#l`xUPP<2yv}D^g(hEWK35C#JE{xM*`03gyIGcr}ZqF&b5A;KeJU1zWy6|tHAi;@i398g;De72B5TtTYh^RaF|CHC31KqjXiKT5oqrbVv7aZ_8=-^pyIPQhndAmLfT0!&IH+vw=p)Kq*_;&mac5Qd%S6xC^v6c5HCvL<sIHu2bO=}Mgp}3ZItW<4x?#p&B@R^b6pMxc=_P^Ih??!EJ2R#7hb-7%W=<KlIpqt=+WlpmX!<U4&SwStZMLsJe#A8uahi)U6IRS4;B*e6TZ6Qa8_5z?E55A=6jD}pLe;^*KIk~ve|rBHOzV{fB(d#V0B)}+XA~!7XaTT;8MVEnk2r&7ay#_Fyp6^vk`XWLj@{&ik^d3d_dmMGheNe_qFW2@A_}*t5MAh$cv?8nn!ytKRxOL+Ib%^uuK!_4*Te`?;lP0z5+c<eL(*EZxg;RgPBv^B;`>D<vS|iBnaOl;9^0R_Mq~ya!f)$B8bkT0-gr8b(er|6>v>Z{5}C!2I3(^DBp5H?%CLSj_<=Lm-`O2y*Yqy3#>xWy`FZk`4^KHkd5|gdfHH24h4JR4XTyUb`1@NZ{hTf@8^~bURv*-=?cwlvsl~a=apaN(xucjYfV*|<;Az%n^mQqKD%yhmMQ1*NLOD`UaLu+)0%Cs%T}bR7Q`pUBxLE#mO;5yZ7<ZM&(mhoks7ooSpDJK$Q;^UA&4N5vauiVF3)D{UG2FA&l<tUM?A}i5%zuv{7ax$PJ_N6LvL`)DR%~u9*W`X4uEH=JeI67wWSyoR)yAyL$G5;p}9q+S7ghiCRGU57u7~8lV?tmWM<>inqG@CdDaw3tWN8BuB6Q(p(~5Cq1PE^y$<tnX}@C#Xv4elx>=r!cl%p1>r!eaYtLJScG$(YLwAryb%93Ja{h)W6iQ~{{SC-P?PmR23H*`E)r;6bt0@&ayjX&-X}x%^i_9PU!IV)l&FP$0lCCT7aTr>vl`ZNSBZckT23)RrTOwU^FK$a8EX<oxrpYMlamPD)%C%Fpsvfm18M?sc){Ex2C|@d&Y!mPmMs7pG-&Dit-^{v*LBn7b7Vti(v$OyWa)=F#U4@J@wmyw%pSQ83c+GT!>m&S~XL<BTwNpE~n=4istXY>w77r8_&2;Ebbq~8w_2uU{3iRoNS~KD;=Pbw}l<sHdET_n4H={6o85w&BM=x38lkqIpZs+suGn@J_-s4^;8DV`Ec%ij!Idn{n5Xemmv{EyYbJ8h2TU+1Tc-B*MBf>T5<R2qr*A=v768tU@C(J)O#5_RV@A-gkgT#Sv>)1Y+m$zU?NADh6M`mBXdp31?X6EJ2u{5|ZdwJbD!4)jXYs)lHm%}-|QmZ!1v1Ij1a2Vo!vO~<SEadxu6@ssJh*|H2d>^oa+3oT1B|-81c)WlkS|%O`|6$0V>mDJtn8pU(xA2}Im4N+^$RNO3l>NRuhM2#Yn4SJRf;rvl_ZC~gig}MgtrtMeWPpA^jv>tH2yPxBGTC9RyEIR0Z#Eek%M^p^zLmuVLsM;<{E|HFE%xectu{L&(~&H*WK?CBq^t6}@@-W%gVC<JPLN2SAQ5GNL=?PEWd5E+XrmDSzGhV7;r??f$NT;L8zopwOa8rgA1R0YVQ)sQp+rOrE*2ZyU?PG<z<Fe1gNwezlJKxacdafp)>!t2ugR)2C)thZ)8;ucvqzS@+85YLhAKi^*3?YB?%k2au{uYES!;-lR1c}5)3eoynMqT0$^9v&M0=~n)!~j;NmJTODu&t|%u4d3ED>+PB@UQvbFkJ*8a9tzzBvkC$cFt8ux05|dRhS5w8$l-i3?7pqba*KkL`n$8^-PtWeKUxBO^!p`+57xjW$>DEn(4b9}DB?4FWDfi=f6rP$Be$9FNJcuA0H+7b^4}Y*6TSh?&F;0nGm`Ia{iTS4&e8lT_y9>R4A+!)jl7K8uPh3=dC;kDD@>7n+@JaeO9}a1u`9DJKFxD&Qmt-y`5+A1=%Q2srpqY;22;u@ZrGbVz1zrkR7iY6P8K3wS)N22$JXD<Q-IWx(*jwT+u{Y*~w((`IaL-tKvHb7ZD^ero!>LFjAOE!tC$tMMk!g|rNfpltJ58P;=l$h(rwm3$9)6SG4cE(M&<Q68hGJp$rO`1s@Tcpis71zQ7fHHXuEJ-CR;h{FkwQ{``9{?2-Cj*jBgAM&nb{ti8L@&%J2mrl&5>+#xQjrm|8&gSUehrfOZ$UlOQPe;OI%zxwXH1A?I2gj9rtAK0x_*3YfC1xi$d<~DcdR4Gb$Cq!IXkjAtzIwbr<2`If1XbH;=SizZ=q=;2yK*;MQYE@6nv{x2Lq{2j8T-X(h>Glwm(qSQ8c4MG=e0RiUA*}?Y`>t|=kDvHvs_~kt2}_yjldDD(QvODR*UKA#)og9euwu5;OPmbHGYrEDbav0mJs&0%H`UIl<LfpGkD!-WUj5(XxxN{Mm#wetc9Ft%BPqNFXQX>b=LO+4m)FbJ)A(3G95(s8oVNyG%kmd@Ydxc-Vca@?QaHf!a%dYT3|OmD#lAM_x!!?r_FfK^W!w!a@)0dz2{)7=Upa@(mu~zUt9c$@puK_pEe6^E)bXaa4*Y~$Dx00Mtn>3qqHS9vyt&^HpBHJ%n~p^12}ZKXh#qx#yp#Eh_Twx-K8l~<R^Kw0<YKOxjE^Ql&R9tw6U86hWWX)z?_tj(>wfpRtu8_t9kH-Hsd9b@L|pi^8OqmV|9BSO@%Il-R^uVCM~R#*ZEs9Xi_-fJ$?_%!F#ofHsK{>58{=KF0W5~&YuW0;^@9Te&pA}IK7Uya%O(yhXQbrpxIAFh)v$WySyG=vVl~@K!vu??<vmO)ph*%(agq=O1^zTFCZ!wh43Xd;D5nc9GZRs?62YH4}$0_A^kgC>!2m4I2)_afALdJx*`~i)7}WAL1(k28WDR+W)EX~9?lxZ>u|Cc6?lG2B?mnid!fqcg3>*nP<}>bCX@4>yp}yA%;L;sR_RW@bPowLEi)Mx0?sTu*oP20X8`_YIW!kA3L0oW+(WPx!VA2G3~!Jq*L3x)k!e#do;JE`^YqHb{>@V>>@8NRRlB7nwXGGR%En#W@k5@j?)I)ed^3IO+Dc%{S-?DL6kl?n&6oNK=cZv#y%WfMPL$9IE5|<PHSH6oY4>rO2IrN6`@H*j2?X|Seq18-Z5e#ub|0@j3x9i_*B(C(+Or4+^^o_SrH8!F-$PE4YXtKJFdG%T3EoqRFeY%w3~cBqlV~Kl)Pa)GAwsGeh6n4_>WgNq-@SQ8bLT=^>+GlIL_}!P$kBUboz2(m^~}S6>YFupfv1lS82E8rh?Z&OeVj&$N;r)qcM2LA$g2`~r7e4rw}iX_JkdVe$ATt+FVZrzsdM4x4H+4fo5N%}%l15SkYi-*W}&=W1*vr{V&f>zQ-WGb;%ZlngFGLqN3n!fbsAJO4t4cslqia{xvov=h0|!g-%Kn0h)z2*Ikmi;Ts5|~qQ5j1aU&y9D)1~thCm;f8<!gBfR&9`IcFH(-mwF`-@zU2%nKge-r<~Hq0?1NcRG73=`+$b=c1Mt7>2UvmVVa?ZDp^^)my2hPwEBJ-oOfb#-CzsG$m;Eg7<X|oGZu8SjeUHtJA>^McE7VuPf$W-qv>c-1+q1ff<Vy%`EK6&h9CkwWVfrcWZ0Urkbr01&ixzVB&awP5t76p@!1Z26c(aRGfiR9djxc3>H^c7Y{C|nB(BbOrlh#V+VPSAN7sA0N*CyQowJTB))`?p9OdtjL5>s?PxN(@j-N7<Z(LVHOjBL=CT<x3)mEYI%+XT`5Cu!rymy5)9)Wm_`U)LrYD5&zfJhQ40fpMCgEEhl<%m3lOX)GKyMM?+^Xv+T_xqe?-A08&ysEk@T-H;*{N;@reii?Jbw{E^d1%PG#Kga^69v!8+Nf41da2!F#~NwbQy`Zrn9L1ZS7R;7wqaRm~Jp-M~64X#`jHC*QDKOYcK`10`3W|U`sO{|HW!DrliHFq&do}#_$lSYWm6w3a{|R^)-s1GQBZQ2dOS}3;0ACym1y8yy2IDfN$k-uq&gJX=rQ^m8}A<3BvmXTp5TnpZ*{}hskR+?2@&f<NGk|O0}{YQZXxJMy1RiP;=mBon@dwf?+VN5TBPV8edJ16j!B`JHw-;5$)R-Kz(gzW~yei!CIzPCri?!Wm0?QxVrkRFejzJk&uP4Z_rMky}M@1Vzib-MRJ6=I5Gw|X)C8Y1I-w>Qpd~UUw&CYFCYh>`2e@tSkBu~jn7j17^dTS7q)OqTie_Cr7hP?y0kUZ#Vu`-7kwNR<xg1FV);J}`TJxVCK{CbQD2SfDLTQTZ57f4XhA^jEE8&PG@$mx6TUAB{2tJbecxF-rZX)tS>R?XxG7XBbA-7@-?TKFp$?dn#dmXyOb7NipI2IXUh{r6_VClQvwE&yIK<YM>g$G!mIO@Ga<h$hLOwAlF=(Yv<CZvu#dG&;oIY!7UES7M?-djroz~qw?PvixShTFUd0A1h=ggVX`ijarehrD-$t3wX-y%x|Kj=<o%|7Q_WGS0ZQu3Z>EK<?F^sH-Z!Q6~rUP}{rdvj`c_tZBF#;>o9=QN<)Qlx;9i!*S2oXav4{DbEoqh)>U8IHc^*yc4$X!<2ZOIv{68aDC3X2lkW%9%fqfm{<k0tNg{&7{K)EfD{nd$3PeU0G+|p>pITS38PoJa<ntl)SspzlFIAdnATZt5%nlkXP4<@%To^@s}$)!22uiKj5*1(fN0`!9X2txf@^IymhYIJ$Gw!)5h5j$Lx(Iu3o<xhWv=#+Sg)>kHeeOY)LTRzPY7&i=Vv}<2mwtG(}`=$-not7q1?(rfDJ~_>ttJYy~r(>V$u<1XR4*;85rSRWWVXjjXnD-9tMc_E`K1x#hg(rG<r_Gak>Gl7;|{e3WVAzj=+U6f`mrm-uim<Ale-1FuAr#8wAU*(2a$fr>qV3d1?ioZ`&>{hRkvD!Fl85WTHJI*mZDD~KM%2k$w=>j{!u+PNjits<O7ddKn9Nd)Mr@9(GMBn{Z-4$z>iz?n55YYpX{P+{#UAvKhFo9>RQELo-t%H37z*81MwdTa6e{?ZGqnb`wYS7lmO{q)}Ytl|xk*}C~^OJZhnx<QekG}q<j_vNRj&Q~duP0DnGT$XIAbLaKtg9I1{tOkDJ>oJi@hT$QhJZ=E{o5<|w5S(wxoFttjFrDZZA>9%oT_RSp?<!hi{yVH9C!$HH#S7F>P;65`>^(wku@KuH5S!slI~Xp+H*mNw9XCFP(`qmB{(ry>F6|qo3cYXi#E%OUGO@uwLcs4B>e3Pv`Ke`f^`){*iQ+_@VMgx2g3ZnQ1}(kqsV}=E23gh8ii(wy(J_l6qx0PEys*$h9MP>(4G(zE!@K);HN~YWIzDL#4YBvtRQ1`ZW`uwSPGh4i&^?&qf<EcrCrHN$(z0a9*u!+R<c|^Mk3)Mb7SD4EAK>C*8|WHHfyJjX#v;DPFq2vc)W|g21{e-Cf>~^shw-DdMlhR)3Gt$!*e1+)fpyIee(#>Z3*EJM@+;EvmB&NZHMer?uq91DKYN56!~#F|pqv3`vluFf4|`$gh<1)d!F6R~*0IqwLJ2NQ-lBm`UrE!n8l2ftg5UCZlgNNvom-HUr|Io&v@Vg4?Pv76g6J!O{yVG;EMMrc={#y!m~S3c?s8M9lGN;>*@c^v3^s))mUP^qjLzsNC!=FKRT(i6vE*u4+v7Cp&-_g6__>uZymRj@n`cd(I&<SKkq52;4`S`&xpNoei#_LEbAZh$Lt0ipaePbcXY-!_0gony(UeU}mHH?<_5kIssk1ITF!qs1H-S2x`V?~5CgdQ69B!H<X9>-D5<FhOb7?69ai$yN<Ew+{j0!jj#Hp{xa5`4&=Y73?ZuZ?<8k7$S%qJvSNJsc|z&Ey^gYK|Em-2Hu=sPz?>}O*=nB5P`R}A^SG)eg)g39-(fTzK_!7dIL=|$57+yE#1ZWr(kLjDZ*)i{@bKsx{T06r#7AHWZMe{{n4V7|7F`wkvBvlHV>85>l}tpctI!uteV8C1JsA(!QREi9t7z}kw6wH1?plqH*FN-}tyg>PfyswjDsuPqI9<rgc|$?<ABqM{?He1{B1P{B=L-QHALreO*{grfE}0b~G6fYduKmua~5Om2kda#Qogx?FCT1PsfaqN+W)1$5_MD~#p}9eZ$1YnQg1j)KayU9IHc66>b6rVD4<?K3ZIYTIO8GHATG&DC3)kx|;~YQNYpD9Gt=f}9dS9#>3|Yfvo&=<u=$ZNnX;qg|jIblv5@{OShu8*}&_)HuuY`lVRXjuSR}{tmwNC1ACx=&J8`UI(1{KFH0sahrAAQU{I|@e^F&yTam#G*!g<xkgi^G1X#@{$aD{>qwJ1HAOB<QR?;4o-Z!_E?Q?uHdMW)Ej4D;*H<RvlVh(dTzR>2X>zhu>d4PeBsPyUv7(_N!&s{0_qen52%N*Wurg-jr!o8aHuY75EFE2jX5&<-C}0L}<LzCt$&skH4)>Sb8esE|rR$=j<7cPDrFYhTea!*i9`%oyjB_{{m!V);l`~0cFr31-U+OvC?)hdDwy{;>QIOX`sxiP*$SiI)e~t)d@}(@mfkuZ2i%wkf_sVzI{G<G>3r_5KR(qJ2GLtkZ9D9M*C`-@Um5bjeE@ACtJRTo}j|w;m!uJTc*oS-Vl)pfnS&Q-XBWQdm53JFU`}oxfEQ5L$L)|+uEl&hCc)r~CkD|X{>iG(1UiCrY`}nH4c$?=Vj5VGMXL}alT+getOpFHOv6#2e*^Czs-y`7M{u%5A|BKwftqVXOj+q28^xcsuo;P;>*z)s6&l{;&)`ow9(e;&{h&InRwDwpkR)R9VXG~+Oz2outAbeE7Nf5qAz{NfswDATeIRR&@MdRs5(D-~Q#>h`}ZLXZI%8A_I9CD=r4JBi4MWOuL)Xl6+&Hq&Q%p|W&PYBm}mOy!Yr5nyO$NJ0msE|h*jGK1}c%OhPS>AL9*?u-Mp(hxU$B(du0d^=T=xuM(5y+eGv2h8Ev2oqQJ0ICL+)z<bzl04)wo&~az~P?%fS2K~nYeLvL;VX{Kij^q{9!%Rk7t<Nf#IZclxI4=ee9<;j~D;QJWQVFtvt`r%F<}Np<D7c@M}R%tWZ;W2DK~`|258&OUgY(@%WQ&Vze#k9(&Km)*V?2CiiB(zKu+)#^aK+;PFBD9sw8oaH#JMtiFA?g|(DS@C*ZSCE(OE^p_wmxC~S_LFE`bgP-=7g{^h68O1ZOyHEul98j9$H28)V{8CJ4&>U1iUw56jqB5&H)n;B@w(3I9@uKNA^W669E-$mVa;)|7vMI9`EB@>*Rwd0)tCz0wyd=)7w`SFuIx|x<jHb-S>|Aa>jpls<$~2YLNz~Y6sML>&rt_#?v~&!yy%1yQV)oS*kOoFk-d}!u@psY=3u)=sML}P~L@UNt3g1?YOSueEUN;G+l1cfG7tlST9D&jZ$3J=!%{&MH{<QW9X@`Zhl*hVpUss?Vs6+TVIPNPg!JbKYRR@&dQvoFbQtTBdEgCyR{ZgQGy^!XNkVed>q2*HXsF*9)B(#Rc@B~_Zt|9{RHwtK40I#P7R1<(65m4or@61SM05=vaLw?F`A@=4sCqokgxY#V9G7g1vV}a#NfO6h0@bQfhTTZvCP*n5`w7F)%y9{hz&Y&i!U=KE{FNUTqcJXsAY&O`=PyXv+#T<6Wh77KNMtJRIrCDxUX-!3im9@{(8Ost1)$3Xc<~3wu;;F)`tk_ax(AQ>JTAf)nsa3kARV5=GiH)(1^TadjP1UB3OqJGHp1YcFzf~0>#npzofuiVy@D62el~!BhOvq_4s#2TH7F|mTu4+!>$_k~TwYG}4jCc5?3-}QMS5h2$iw=;@cDQc`ZUBQ7rwOZ@I_N6I3Ypt?z=EFv$7`#Gic5#fTSseaM?KruM~2*zRckWUW`T7v)rpHnXU$$yShcpZb8WSleBpU?_wEe?#wJH@qtV!y>u54kj<}quuCC^EwT(k<lph|YmbZ=RY6n=}KwJqp%)`N${0zBL;NSGeOF#|uB~`;kCBqdhYinxOdUil54lw?+SXn$z;Vr*k68vp@JKbFvEXP02hlq9(Yb%GTG+Wlz)^dFC(zMclm#)XpiVH_)&Z2yDbgZrN@iEWXWOp=XW;QzPuuE0L%@^u{4>M?WN)QMBNkTziac$Q{4GkA{wX9C-Ppmdt8%(AKtFbz<KW(+R_JY>7bv32Md3r6B63VL8=M|MhEpXJSc5%DQqN33xsDwvVloJ6p2cW*VdWxQvPJ94*MnJ{Uw8y0A9pqb>e>DZ46%(Da)Wp2pT+^AEtgxnhcGmLao5<bnS}lp69ubz2GWNja;^4S=2zZ;%trVSG-gK_(95VO(h*gcA&(0$HI`ZgP6SP)Z>X}T-(k5%IhH=WJaMHce5}ez-uBK*PbLCJ;(U2>v)@+7`O8@<PXygUrYO35-g==Qd8Z8<QRPBKcyLaQJv1G0e;I^MAsDq2Sy;yLMl!@Vp^26gW*XQDD%n^W6Z_D-DTYODE5P)0ZMxvK^d?u@5j*2*pqhbr9A_giiGQ2AYR{~BgL9lF0e_T3X&wUcA7%DAZ<PI<bZ-hjy_mtyj*NeHfSGZ=@%+bOjXnDB}nVAi_(DLT-Vj>rFv#7vF$N}<22+tqfEA{~L;rr=nE{4NtF1Uq~`KV+Ev&3reuW*0YzrnlL_{ZCvHgT(1LAy<$03w4<fs-4T7v~LDyJsgx^unpb#Rqz-H?)*AHk1@MH1wz7O(|jd3#%*Vxy;(~(M8%k+tp9Zh1wpdDJZC|E-0+U+ln77_Sua(up1M#>TDezZtmS$U%S2ytS82vO1#d7jn!G!YJ;UMH>*xnsU6{!x$1(h@PvrYWNVGlSewK5S*9#s+pc3R{&LQqL`{ZDCq*SuK6_HftPF>m15jUFJw?w-Ctg6WXWku`VkC<53}0m49o1-mE>xqVc#XCN(4y-GQJlx<&uIe9VSy(7S~u?N3b;Y3L-;y4?&~rbVeFZt4C;WAeJY?N06in1;wU6=?k^GJd=knL0VOdCXj%Z}(*mjqK#vHhGJwKjp*+iZ`9`2Wo%QQ5tWN)l=_adVxXX?A)O`NdAJEd^xxuH4sxwV`g+qC6)eTRGvg9NPQ-;NMU9(Ce4nK!FM@|XXI4x2oKYhsc40X^mOlFDB#w+V0ez#S5ehBO-&eFKJ4nwGoZ-m;A^R?j$s(m?%{_R~Mb_z)9e&n|bDFOD#%}$5$tB|}k75ly8Fr3@6t{P)}&~vfPP@R=kW3aTkvT9POe_Ot|)m*zlT)n=Nv7A+FG}dJ&*y=f!jr9Y?ZR=`bmf$4JTq3H2<PNT-|Aq3R2A+%IHnR-hI{L)pUyLg^b;9$U18vr=8?~-?@Q0plvNu~h8%))in)<rb-1Mn^uOz#s7S1`}_-prw?bqJITyw4>K26q_q?1C;f$HJQ$w_WCWhE@>`TKL3Ou_cP&zm<>U6_y&tCbpzA#dXWlG`;uHg0xQl-XRA=c&N=4-8N#GfJXoK*|sC<E}U1)<@clyU76P^AsqHJ!nM{dL$>E(Kh@}*M+MZF3rl*47+<eB12YRvA=0uZSA_Is>S8yi*4DoW6I8^j^Po5Zgz^My}fUAbhD@MvhAOguWD&tRpwgJ+q=>|M60J-r=$NGSlv^uXv=?uv&9-T2`Zfwl}w7p`%zJbfNBHco)J*7hR(O1gnzz+n+(%~&sX`+7SZEXFD2^D`oxR^jiooGKecCpqikt)lEGp~Qrc=AdW|7D&5~#^lxF5B&C@E3g%*P)-=Os8c|^!lsX@$daFd5vZBWnMHF<qFbu!)W)k$T;E~t~CJXR<Bw&O*f%`I!ItJk(vj#N~PWardpX4dEA(At4|nU$h#Z|`4A>t*kbs~d6C!s4ZMbtA>OLtR}Xj(NIrv$;&CD>IwRb)frk-XeSoZs>!(N!<qS%vI3ot4R)D!Q!WQ#r}>Ymt`n=QI=gM(WjXg=WC4J-KL^myRD~yxCY8b-}&pj1Z#PAl1Un^nxl%*ni3K+<i?a)iCU??&StC3ic`cZn~PhP!_CsD16<yI@UZ0E-hJN^w{HhCtbli{SE`0<%H|iWuPm}u>0qF8lf~h-FKG9?jx%a&w6!kJ_r8_s#f(z&S!vOR*0)}%TwGl~P_VwD*ixx`4{w>2B<X5zXJf=H${*D4U-;F_EV>%#Jxci&-7Vk}?|f*7Y#$$Ao~*NSA)fre*0_S!Dzm4^CF#<Xq-2#TxhmFWZJd<R3Fo&2?yeQMiwEu=2K+~cUn$^(!{Lq`ir*vPVjia>=fKj7q4d6yb0Dq+98M&la(XMWC<O2$+<tNId}i~Zmf^-ox$l%$$9f_k`x@d?H?f<w?j!t}j`_%U?nf7ZpU>lPCl=g<>BrAI3%-iSuLe9l09SK3v!V)eT)<cI@z1amTZ?&|p3LG-;x2|K^(o4|wt(^(`0_D%QMq{kMsJl4$S;D=kKQHoGxK$h@F%eX%XwPBNBQ`m%Q%%;l_UH~EDkU6s?c{6@`n>yVtytZn_0iirCQDB@}bv-t0&=F4qU&>O64Zubhm%dci8oh)m$yY9%4%87Oxx5rBOQn;%j$^)-J=}hT4twosbe%QI(ofxi-a;p<h4eNL>6Znb|}%W5;?H@YLXD(-Q)<^C-1R@Kr1qk@qRUYv7l6=;@@?2|3Z0E#fZAU@H<f$XTb#%FwOv-;9f|(O9h-O_n8y3H(rdJHFVGmTt~WQ)kh6D`*Alq3!z4Xt}W?j?e=|1~-0EgcVnvtoU+0mOtN$qgP*#$tm}D<cqQ7?*=^gAWoObde-JX7IgVxzAdh2mf~Z-rC@D{<;LSM&W-cURryic;^M&j_wgqGpYR4vjPVAkVLp<qA*WbsC6`((RzOlUSfzjyzhSaRD6LZ!_dVZ&V>}(}GxBQm<}Rfx-kzkk@q{T+;<nXT5|ZTIaT09~;w?fT-%8;79iioa5zz9#V55K5@|je=6r=@y3|r0Vf!~Ruo)Vn&=%hQJV0F-7pzKknP@xcMq%caoB&)t835RTYIm9S2XXF~~%9fiOUmR^s#cNZ@>6GfCu?O&5aWf1V+8K)ES7&(g@b`_EHh_hO)f6~n_(kx^!=d%>VFzUmJ7MmPmIq>8%w{LPWVI9bi;32y*8yu#UkF@-U1ei7s7qQ(0XOmOl~TE#joTSc{*F@_-T-#wy@2>W`|+9AhD${2c-+9@?4+2_9{XDAmlInktf!syPK8^81Ii|bvURLK4i`>C+3sm*02<KK;_ImgNt*l~B;<Vx@LG;1cA6~viGOnSC;B^K`*~Li2YD2ebZP+|_G+1OK}F-zDYoP_t!4A_)|V7ymTI_viF~&y*VWJ{DXR1LVl^($cft!NHOP}%fS>sJ<}ZBG1pJJEi+#A)MtKatKLe@xd<zxtTgWE!Emq5dd<*&B3EeA~FVLa<oZ-A!I?urR(gWmVh@O1(3ZVE*1)3zTB#YzFNjc$BI@Y(c{*u}NKMpn^%TMEsfQqw_&=>n@2z~Lm93%MHZn)`~YRVb@OyPa}39dx0M~0JHylkoi>M%e`_){j6^*#|D#-I6IBSB2jf-m6b%jXMle0?MECC}pWb+dfcKA)Ib@JShf9T&GVD-QifFe|>!1ZPj+=&#VZa5K4mkV{<9%^qiSvMV|^HZ*MP=-gCazp2w&mzi0|&64xO;hMGWtrye|k6&xx@}MJ1F{c%>$x!K}sAN(!UO?}lGdv81SsEEPtMLXu!($6bLuZF%-0YB_;)JxrLR$K@Zrs-u=zuUg)JJEBg1#;TJG^HSUey65_*6hi02jRirA0Efo(Pn#7t)*&(ugNbGbF=7X=tfc{8uqo>PfhY2%u#Y&@>qmbmAen^(!}6CxQ+^h4Cj<&aNn%I+OL91f4oMqA6yIu_0HgOK54C4VnW}yqR^@tN_gsh3HlM@h5XxMu?~|b?fx;suWa;Bu<m$NGS6|JW9(fA6I5Bc7!~*%p95~NBrD=ANhurx#@pdYH0>{UPr@C$k2Hu2h7R*VOb0-GEx$w6BM`z=bGgjc$X%EgO~e1kP-f`RGE;jDyd6IPDoW2)K60Lu>tycT0k`c=n(-`258A*LF1P5?My1n9!~r^412f##B@o;><fPaBjB`F@T6SuVXbl6)L&esDsx1{Cq)bPXGW8=K+fg}6Q<bnnJMCg_*tPfwIEk&z#`rzt!wMqqL!PD(nS7%R^3GVq~c4h4J!3RfOZJ7$npBo6GCYLrFtm!OYa*Yg?v)!E#svp3y|LOabFh&eeE6hm9=%yStFc{9bjuND)=3Mvz(3Pmn$Yc8e84Hv8Hn4^y!<bYBzP)cj{_$>f77vJ64r!tSKq2-B@~FM9K1|`bC9>Lv@WSN(Q^Cva0l5l~rB1(B4<Mc0+MRMe&BUm9Qb6wV#j>z8|Ui{hlQB53X|X9S*GhzzR@6E#n`1H&s`yX>DZ_wKaIT85^ptS=B~Mo6}OKs?seH3)MfqjSQcAVMN4w{OznPldj6c1}>RcA(2j4l`kJIEgq`kSLIiSL|#Ans{FdDXUKc7Y~?wO_2cXtmowEaD`(%zkbs^MP;nU&xID!qp8NX}7Xi!ThcH1b&kEpnS!5&(XlivZpmD}KU_c`-TsxCvzhhn1P$n$EF|O@Rnb=87Le2z^as=+aIEM@+zc0h}k>`-1=uXeW6NSjx@)B5!RQ=I)TB(H1Gx}B`s}~iQ4&?@{LcRhMisGtuXIZE9{1cbJc7QQH=Un(LA};6b-_P02O>oMos>7W6IXNgdC+g}e9I0pLB$2Z5s#Oy|JBB2fDziAh9$&)v5&U`?e_W<xb!_5-=I~f?Z5NU6GrRIu6WrP18RN%d4>K)va$0zZY9Vz>?+HL9hdAA2Iq)bQ&vA1T-?N<kvDJrsqr6L)CUdBmp{+2M3#1|T4zd2b6!2@9U3T(gydmbnDOoBw{R>}D3$!$csPB>t<2tUy(urkeV?2MkAH&X|qQj_<ANAgNHVSmbV`z1(VqtSc3{ZFv7Y9-J1ct;I$>4W4zXA&8z}pHZ9vbtV8T+Mjoi;~1U@vrP3u<c%v;~XmTuZb$`euE;8<3hpZQ)|ECaF)6ny!>9q9Y~hJS*%xNtE{~BpJzxiLnt=((<zG4VhFbT;5df+#b)UqXH^g%A<PG;-gf~L*5V2zDd$Z0@BP8(k$WA97S8%R~0Rzkj8v;vfSf&6a~dK1;jlgpkf}i1;nMgaFpo+hx=k1IGjtx#!6?%C9rB_8+T5R?z?sQ*6jT!#Mog1x9@=1-qbRMB*Bzw%ujDAb5}H#6_nMluU_5Iw75W9Sglc)Ehs8oDvl5@5Qin%G`a2txZIUpP*>xL!e32WRp6RgV6C$$9oC+*3VJq-aPtPh4X;5#YgjOc;*gEZo0VQD)5L0|I>TF61*~6<z0Ovz=sFlkXCM4}B)efKV6Q#v73uCNWl#TlgT|!N$je|1J|Ldai$C^g^(J}mlqvWrAR<DsK;tT&hI~>gp_Ec;FeT6RI6s)$V*>*(b8|h6D-niTXl8Y`*2|$P%Bz5y-{w#UJ|v)Y2Iy@z0~7_?5E$F^Hg}$lQtlOE6YqKGd?ClB0xlMCTL2Y`zYY4p$?Zz$6;*T<i<LOI%L^7_;?(|hSEWW>qR__br7G(<f$p%?nqj%1H#|yf^IYJU2E88??96TFl<j1-<T;INC)Cu~Ens&rY5^VYhIval-){um_v7Gh1;V*i3k%kl7g@^b0AIOK>{!%>ZJuLwwc0u-jvf1YuO-(Fvf(JvR@lSY06m%nl}?IECPm|U)ImAqQ93uHXEi!LwmN{urvgg+DD#GUxDl_O^M>`z-)-@h1?2$a2R1{(rP?B-B6@CrxgPC5E6rhnCjHtQ@Rb{5>)Cj@1;&nnIf^027bhuGL;&|j0ZkLo2g!p14Ffub{J4*Xfx~His1TpCKb7xmFb9*Rj!+4-1y1~5)BIoANF?~HTs2wk#s<{aX#v#)phpB$86bz{f=rj|xlxNx;wtz(F~3YL@XKlbRBnM*LO>4R2&jBgJy|wRPh3H@CP#+f-sMjW)j%7fbGqCaAkneUH@{H!>YC4q+>?plrE6($y2(akL27=NtM?~1r_81PhR1=EpZJr$qJ2O!PM|5AD|-2_=iiz4;G%on_bq*4&3@gDTpnCLaN|}Vw>|}_sjS!XGql(H)~$l@_#pgK0VhHD837mjaG25E$I2q$Onb)Dj|im0>R>H@%I$hK%SlfJIrvga#Uh6S7F$Jbsm7oXM|?w$?Y!Q3!zIV@*O%UwdjQ)jvEk@Z&-<00*FP4&=R0TQU|etJ+WPl?^o)Rt>FTrhG|X$#I%0Oy?;n*C5Na%OgNQd6T9WP3oTLoXl(fiK*8G}O+*tnI=D!|ER?L(nWEgAW@Oxv=7S*U8Cz&3)hRac;W!=iPuM=nzG(G_RR6t1pdPYFSJnGYvt-NfvF+CYiIpTz`Tvw4ccHb!Kwgnc9+Z`*Oq<B&HD5`txhQzEXuO^i=j4S0ncWFfG%$S%=kFlsaC8)Hl<#V~G1(e{3fGYhct8ETVI6>D3e+0CVuYu&iI&ixcLM6~USuYCUH1?&{za|$0iyNQ!yiQC4o1ysMP#GM1X$R>}0G^j`gk0q(*ls5H=Lg7j+&LpXu2*<&$A9rWk%Wg^@ow`#t7nCo?cm{3P&xDa6OT=XN+w0)1JE-9Dn7=~7gA1ml(zrReS2Gja3$dMe375?ap#MujDq<04B*B7GMr%hBDfVSxv<vEuV8U2)B^5XnPw}{0kM56&mc9@$yO;IVyhHK@JfC?>s{YEJ>02&lK(D--`ZWyeiaLT#T@R=ru(VrN!syen`C1CR};paY>E!c%uLBkNLRKSnmhhnT2|3GuUn_iNKG|G#zYq4yUU`NYt&QX@)8tPHBW`OGflY;nKVHrPsow8o8nZE>kj4t!y0Pm+3swE4Bv8f<m7bbx;nD6J6sm0(_)6Zj&3(Kz<wRGxjrYm!Bp!one2{ClY{C|Dva!>!>j`M)!pC|!LK~P_!<6}X=L<Pps|nPzxBu9zr#3h(fLDgO!EDq^A~wu=5FFEf#2Nx0(POF<ZtFH!S~V?NBTFcIG&_;GXY)*dmH}6ZbW~9Sw{Ybbbfs#a65|A%``!55bl~Vw_a|w8qP0koz_0B>VqiHGW`8N3k)+>7nf{|G;0Ub^#zWc{F$d*BR!`Kj+sS;1I2XKfWHe4N|hRXyR`qF8n-%CBvM;N^sX9wd;7SX^>W(FOyQp7a8p^wbNJ&hQ(3#!3J|+njNVD(yBunT%H5Qc)8tlRtEt+dQaP&Wt}nLVPww9-FlqT{@lG{uw^(%}g$->@Q!D-v>)C<dJ5p`fy18idh($kNV=BwD7j^&FI^1(cw`x}Lf)d~A*-W6GL~CrEN6TM!1xwu(%%?psAug{f!`UKFK1|*VaBKIZS#lL7qZ#Uvzn}d)kk%htv1;qw+SIhQvx^F%%SI;<ZP|1ySY+4DD_7p!#r?b7xuk3Ah|@VTwQGr!avjcgmC)a!g7KSz-e9{w|26n!-yMY`a5S5JCkEg_#q0sw2<C59+&(Zd*ar=kYcirL${d}kGctEhYg%4B#h!CoiLdF#;cB~Cn&Z^!YTU)P=_MJJ4c1TLbS2QnP(FH}MCv*9jj3CB!=*WS`o)DcEp=^WFH1bz@P{u~88&SyS{G^7&rj3m+j8=HPuWJgPZ?KEr^-g?{!Ox<ovEgKBb@XH4uGQ54eclc_wMxETTaZshOE7DI)2_$oUr7^8<$+_83e9kfUC?&xB|AMbQ7q^-v|<bE4O~6u)0;<S$CHfU+1~9N?CR3!V3$1d==Q#_GG+%q{Q=Sv3pKQ@n8vGuQS+PXgQOe=78E%1njfpD_W@M8GYO8y04q>oRg80QmLD_ii8=bly*C+7nfD7YBiQ<n#xS2x{UJ3_G_1~xqX^kF;^P5cD2-zY{_)1oO8;n2lEC~Tv~TonoE=JN=N*CCPnPGfZ+VKLhY8(YX{&r<<%LUl_jGj-SaKkR#5u*=iOu1fmdY&?gyAwDuuO<vsyiAz`J5xJT@s`wXqlGw_#GguB)rAuA`%_q^_Z;sIIoSeN}1s`OPioSCpO~ncG)Z)?>BymX`J94i-6ci;8lcMYz<Nm7SZLo#kvZcNP?N=j3!36?B?GzKOtLtxvu|E#1Ji#2_}tt-*Zj?APR^RB4%DC1ulct47MI&a3Ueq^|qgTvM4gqb!>WIdXzv;a*Kn<oJR#cZS-Tp5oNG>FIvD(*~apzoi{b+mJ&{n;Gl@bjX@-$T3{{T+ZIwT)fy&>sggsOJmcEv^T=<rqer3oo<&axF1X4+MDGOIPaU4;fgO!>M3sTNy)hyjz;J0Pu0XL(&X|i@K&6ud8RGtjG`Q73bsQ2zi;=BxaKM~$xSAEPF7CtmKe`}as8Iel=i8nPO(Z>DV3)sD^m-$t84SNB~`gKMLKGw;D#A|HBjf<8Msxxb|#ZNKko$-Zaom*HnRXncz%hgojJ3%`CGa_4DOu7qud?u^!N2%#2?M^WYA;a&@X|!MDz|`1A+as7<Pq|C)hr5F`PG_!+I_n<3E$ec$|+R7h*himKe>r7M~Bjq?plw{orsfR4v{}P6F~MkI3Qoq_?s-lnVV76C?DQuc8~N7t$TDwQOxhPEG~{akf^Um8I8aQ@NYGi&$KG^SE0P5F6^yRv^)2XJ=@vArX;|t3PZo>-1SxU8EvaaVg}>a)G%)1A(btIFA-apA26#4u6iv&yZ))jnKm%VrPC1A-3;=9D-l`rgg;k^dN2U>sG^fP8`6^^u#M*wvTRxvsg~RWkr_L*7WqOtn_p%OF0NBRb0w$7!d|;sH;evm(;+gycWOg$s?*P*fy7?PRru%Vmd>@S>FLm2CKPk)<K;I?6MAI<RiA>x+>q@uAF1qHmiO~3Egg;SgOg&V!Y|{EO1&a$&_o<mFAb5+Y5|ESq8l&HIUz8?@aIxRa~C@T_Pb)2hGaA>Kc$Iwl^#(PBNGcNf)x*D+}Bm$^Dtz7G_wj8Cr|wR&$%%SOEE&Q?zcgPHRlm*)z3}J<$tA#qi7I&!b~_h-$^^0OGr;R%or(=dF63)vD855sP~lmg3E<CdQefJ5=_R6uT<bmXcz-OJz$>v#C_Jv~-(_ri;gecrSQ_aGPPLTLHVWWd{0yvkCBUQb2Jxj@f9u<PzgXxSJElY%*MYv0+mT#)Esrja3cuhU%v9y?eu(s^PV&QM?CiInaXHlYrl<SV@~Noi2qZOzSDOchBg4jjZu_rp=h<X@}pUr%m+k88hx?ce+0@V+LZkPVdM2MGdqq*FsxP#SP0mj}M6M|BWt!c;ADsmvdjM>A{l>&*RH*1NRxO?7~{K4c|*8*BKzWsuY7E1p?L@RrFP5WN|ytW%$JSxb<l!Q(9VPChjn&t4$_#x*6iS(Q({>S+1+0JZ>yKzHlM?70#3RM_fwr^Jp*k<H-)nCB;Q2{J7|Z5BENbe`M$8&{P(`si}$LUEot!Lv4V~>*fxuI9T_gc)hT+v~YECetz-c8K-yb_^x-!=bJWtzJ#;GC0NX-VRqf%;MRoYCHeU!tBXoXiVkzJd%xSU<202mazmOqkcK-M<MjWEq<=8O42lyxXzoX?aCX<UM44JGOPtnam+5o~=8Oz;f=(wp+|~Mel43A1@%6UO0i*UWMvE*oK16OY{zYpXpm|9kuOcq5ZeJd76%xHGQn=Sc_~9&?twti#>trUi+9cEIW%jAl5)(2q5)!9PJ<QRUhs1}<IQpG!uO}uBDw1Ar?V`7`Lr%?*lbHF+GP=cU_URQX4vX#_7)$r@g1meTC-tEn63O!Arw$L0V*|hSFq?-T#5b@}&4<j^eTd#-w$Oy1fP=Mc4<5rmqBynO_(AjvP>lC!4@?3;<KfJ=)+&mOaJCi1gEhksTD8%#RK@O(8Z9~<+o1+D!S0@9Y0qlOMG=v?_z5nNRU4&9QS4^?z^~$-!LI>7pD=ztp?3`fo(lL$h9776adrnWX7MxeYxI{8RvUmr#gn^tFW<Sd;km<ypJO9K_@2Ulcf<XU;?$ixm+#)qeFwUE_zpau-e6BYV{|`5&oR1yqg%Niw-b7Rvhc+b5L4#)2FBv|!#-*_iv*_eBILVI^kWzm=Ak<J%Olm}E*z#;WAR5;eAh&h@jngpJHr(cHgx}ns;Ubg9A0qm`fBUc;*$E1h^1*VrC#b@aOu?U-Ggq|{9WDFL95cbroDP`X~{@+<v^ZmAje!`FjSZ=^itqgt1h@>-n`q_R+XQ3Q~$K}6%94{`I}dG?$xK6Ittph^f}xE+uJ*L%yY{WZHmMf%U3owtSl>B*3q$|aE`9dX0O)iYjSKg26{J)_b0G~e?|G!O0iR4{s9i#u_K)M^7)T$-(ZNH@x^4=vkYdB>@$n=JF`u_4em0Prp#Qns4jlKY{6Bt>Q_}*`Wp)?l_t0=J0>F?uZY4M)p<^ptua$qonxvk(<pOtQc^5Q`765A^Dk@3>2llK>UHpY_3~6*rdpD2O!HjNwT%6wi0wCkw!?F(h7~`J<kR9l7o5Vy)eCkG;CHdLGcUh0>$k_rzsC}oS9~S@f;<nuz0k;fmvPIr|EIk#fsd-l_O7a%UeXCk2%SCYtU!PyKnObsVUvA{h=>fk%9sEOs2~Wgh={lh`W$5t9p!V}260>l9r5w0BMzb>A|g>IE+9rRfEgA|fB$oC_3hi84xqx!d%xe8N}aA-`>k8&)Tyddr|6>v_G!De4pIFXwvGF3Va34Ymbue9ly=YS)*pOepR%F(#d+Na^zWY6Wk#>z1todi`@`LB*0Ais{gYd^tSIW;D;Hkf^7>RJWH$dzT5hY{w5-JV7J1!^x{pXa$JI7BJ-bD`7mpoB6g8aVYKP~<1aEG)qE5q$Vv-XsO2Mh9l&t3QNiBO8cN%H-(4W+I;CV>n?Z8uOyzP2&9R(|gT{oq3mnqi|8+QHV&RwQnH@t7vn4+Rlm3{lp8dY30x@u_eDNuLYyZZ$xLz;K+<#fu<?v&%}(0oYB1qNb6ZU-w5Q<ft2)Gl31#?0>1r)qR@aYYq=D~czTP3+ZcVp;pb4(X|w6141`m6~4CrUURd_zo%9LGNN}`3`*#M)0tA!C`Xqir@SsOZ97`H^`ngZrXo`y~Wr^Mvfmpa-<yEwxp!(&_*?1^I!jUad_n~mMez#DIdJxrIxw51;o>}mRHI}z!P4RIPVll{$7U>#l<5!v>#bqGQ2}pae8`jR%S^?Mv1(#cz8+s;l(EGmr<OR)jmDF#Ftf)F3iz^)~|?C(Mrmsc^DT!^ZCYyKnTW#^GHsg!{^PD%jKkohktsWAj{${hrWbWr=u^y#n(nPsV`yam?l&uTwyqWJdV{&teTxr531|<D`v1X3>NS%4*QM{aAyXrgl!ovl|%lMx=tO^w(XFqUAvjT4R4=2_gwtXl{W%3Y%UqzzWwl$5^A%b;N7!u@Z>ICCetbp{}%QgcEvC`{)%B&{8S4tq1}*n#Y5Y*8(Iv9EI=5wUOrl-!YG4$OUKjI^2@DrdYXQhjyX+Tzq5@ee;kV|XYrM;COr)-J&=!auOx!>6y2HDq&|hD5RDU%&B|-|DopJ}!)CcUMD@fC0|$N^N&AGFFmNFH6)o!Ch&c=0?Sz^5)y+efW>~O>O1@>tZPR;CDQuH_Ui)$5zfog<dQ$FBkdL0XsDDc8Wy#G)k8GHbFl(0VOkAXSf@P1^+tosAH8by&Z{AYh3MUJ*8aA$wEub9n#)gf)h8I-APv5Hq*>NoP(65p!8gj=ryfbsqpcR7#(YGuY*Qz+x$HauI(HxY=p~{9Y<lEQEEe+@V8GH8<$^?s4oV=6Ae1w<Fw`GwjbunGsBfnLx&GZ*{m97@DwUmzyZ1`*c{_@;`4KLj@L=G9!@B#zGDi_01-sL<G%rJAaPu=WODwMJ>tFSQ3S6JxNzf|gHZL)J(x6a9KBkyUGon2T6mYv_@S>zk7F<J|1AcuxdsOzIMW*jo#LtKei=kmMK5!ucT#90ruZ*N~Yb8U~cGoP&zp|LJ*iD-__4i!fkk$$)<pRIb9;_|x)#9J7+)sI@wp+BqHf|TZU`Im;_ug{nvXHB1uyu0AGvsC#q&6vs~3qP+c=u+G|*_WqAtC775x)v2CW#`LLa->w51)0UICydW3fY`-^@n%gI<Gb8NJlw^6jkEk?!&>?F;%8<w(6L3)PpneSAOlJ7+k)?EGWtDx$;N4GJFi_O*ELMRO<*?$<R!7@j1_#kXUT!H>&J|q7~>7}GNMF1X+^J-G)}TYCr=W#N`5k}A+NCG@V0G-ckDE*ZQEg;+7uVJY2CiPJY@GQEGa33C(jA{cNo{B$G8q1&hH60s87$Hefsw3(YN7p?agoyc~KDc#5>ewa;y3rUxM2<*pKq<)AZZZ^7GSRKi0qMvfPY}yu6Hz+`uoj#|`Qd`8w^TV~5_9j1atwz8d}?+Wf1u|16aK4M|&I_t})Q5G-f0R85v2kt7A;n=%vvyT=meI4f~`*fHug_L|Bf>d(G5ZB%8U*|k~Pda1ft=W>~lwp=bj?$=>E)*y{Sol>Ot>EGR=Cf|B1rMX&7m+x_!%9tqDl6I8S>_(bHW}5RbDcF6>@1CY4NbxB`J|wvzek;;%?qONCTanY}oKsaj=LG*hpuPV9$?aC06KNYoUb(RH!qL}OHq?x{wu*8^RU{}!Chqe4C)X0Ima=Gig35gTb<|}RO8f>nxVSDUxEI|uYuVgomoA^OoKnx57Z#^A@3FfMbBs%uA<o>nw{q*xK<h*9&X}!hF2v19yHt&rA0cfsZe^Mz2XL%t$W)_3m4S(p6~<IGeq_J=!ovK1BdH&~pvK5`Mpu(Qm7lD~x6AG9%Pz~!>+JJ&&dV$)$V_ippvHi!%juk*-8m<_EW1-dMrO-`tc(J@J>~m@aRcX@ee#^U(nuaD_j!G;=-WgIS0>Fb#XB!Rdwqse8BNod`Khh5GvkudRe#mJV`^b`X0xOW*<bchlS2<eP%m1frpRiNTESTzQ(ndF@1}p1<zLx^e^rS8g_eJy2QO7i@P)Pp#+9XVf?6_cnAzvALZ7FSuLvpG^sln~E0H#me-&;#AYCl4sA2LhqmV|+^45A0+_vi^ySK?o%SiEMWh9rS=XA<!r-qfpWw-FAw&;?OkXD@Cx)<_jk6Qw7G-AzKc1mhLR!w^PY4ns*wDn6C2B3G+H45^=s%ytI)Kp$O+Qa~^+ceZ|8tOL3>YvN_?Li%I9u@ubJd-=fH?<=yHKq=s9xB1+mnk*5|A-O&^V_t^N1CtEr{@@XG;1>{M{w~$7UkweN4FVRoRE{Br^fqIV$!`6R~2Wbre@JtZ~`f>*D3V|K)zmskmuy)xjlu0IHi&2OO8!Tns^6Nrex8#IF6LpK_iCKXo<5MQl`qk$t`LF=hQj$nkSi>l${+DJt8h)^dR}S3kxz6b7C_SJ7f+VjeO4ak5^v*%TX>>FPsfU@c9yQ1@ruyog^tD_*~`pkae8tf1dIVT_JI~P82lD%*oBj%yD{h{9<8oR!XWbJ0&J7k#s#g3yDhHZlz@bBdI`;@fju7MYY)(1LBI>4Q-^~06BF+PF~DzlL9OAJX;U0`u+v_y8D%NZPzI^Oh<Ri76k=ft&kh<wh(d&|MYKhlB|^^St~J3u9WrilR$5uCRfXq=IUTqaTsf|sl3XF^T(BCvQ?+UgFfY5mrHPdCP`KBECyrnC34c3hKEO~hklwYtiCnD>RW_y%Odz!hWP(h`$J=?n8)}z4fr|NicMJh08`e<>MlC-hg;0d+&A%QKk_fL`B&Qf<LMNj_Ma<m=ktF|#p(Q?_NV;m<lh~JkXxbG*u~@Ky*%>%C|`$`@Yam+rjC2T`oUKt<in7VDjhNlxqJid`K`@d%<-4?<}X!0;B61;G^R#;!5Z<uG^CsdO}gCkxa6hkgpN!2`CqoUmmrtxppBPg!pyi=t78~lDQ+dk@cYg2mE-P4+(R5UM#udWJ|E)Vk=Fce%$q|zeB%gCs9<EJT&n!_W-bV!T>hYbP^~zZIGxKZ<nj&sBm{l%4c>6J<~F@oe}zLj<gSpAs$d9m`Oy|~IcbT|Y2tCKT`+{c-Tsi0n_DFxhtI#9t$DmP-$?LXC`;8*wBd3m=`s;~6NBmVJ>t%>eb3B@AyqnL5kjh?+_n&^Wk)NG-xe|#A<+nVL4Ao)`yWn{&l9YLo_v0YN`_Ao`2dqD)%U3P%_kWf7iD1CKOs3?4w1dfGTEJm&AguK`{az|R_VRRBxNSGOzSnq92@IVOP8}X_h$1R0JA@uA<7m~We?#m9ta8av89F=Z#LOUXPk9^G-BmPoc|SJ`I{li7J^Z*i4cr~9P+&SP~K|%C5rTe9L0%#8r6QlsCKh$RQuu1I}x)K-}@#0-nkZL5Ek9+q#F`UA3X|TL@1y&XqgHgaSQHuAW2@qH$r^rF9l_PRa17-nplao;cxugoTS-bkY;}|QI^Rc<>~-EoG91HGE*xk(ZknOZ<8L%l&a41!p?^WN(V`jEW*t!PXN<3JzONW&1mRs-ob*<y=t~x3{4)5IBVYgD=t#AEu|d1E0QS=-~?;)0IfGyFHM>B^`*T_JGX6_nwHo+p+))^-P^aT$S=t4lA4_1>ER_#k!Az0tB+1G<G3v~FE2GEKYu6vrsd|UOLEgvb92e5f2k(lgNL1|_BO6}V4gA~*PNqp>>EH&uTeWK&OiOWWpmZ!E3c$5=HtyU;_yG6yX-y=3h>fzh49<ATz<>UWs|^5S5}^XKF0wst=_To+ebLY%v;n9M5$!H1!D+Gh`?75p6ncLV2!2B810y%ruFKQl97?pr5DwUc|i3cjnE<37fgL+dh48wxa1@`Kz8qt+rD*+Bpi#D-PDwX<b?F(E<H2S)04_r`y+FEdJjVLjaSinh7|u)<KzwCFA^K`d(@nLbG$9Q2}vo*32nTsiwo4aJWonYT=UqrF`l-$S-ji49&@ve*hM+{S6!$--!uAGRp#L{<)x?R27akFXji!-bcVBR_T{su%^5exn&H^v1X`S9Oq-23^X6d=CGG>hy=t4um}gSC#ruqvBU<I=wi+SF@;nA?BF$r@xEuMt5i%1<$}bC0JM3gTWo1f!MsjRILcb2}QuDNnX93w+<pVJb$WHG=w`zz7!KME-$fZ9h)0s=>dQC>XLO57+4s)Lz+b2*nJO7H=;262Wkipp?j^2&guz`31bN(LXq*0tlU7p?IIhvpK%oWcu!sL8-?tteEe%2fyp4;(0)e2Di?IF}Y<o(fhmFWd(Db3;&&Mj@9QIL_+EH2?(Sqf60m6VrVJ|ZbAInUQ;By#S6UArCF33RGYoW%dO!#h08Geo?D$z^u7<QX#yT4v<a>`aa6oS&YV-#Mp@=4mAFtar!ElQuRTL*Xj>OpQaW^7|&Sej~f`zNz!&jDVt{a=Q}0ZsRXiSJRRl{-SX!DOjQ?;#M~BJ{-AmLkylwx56o$*R<OJuI$k6C|eu{F!c-VcG}`JlX>E}cE^b>kdf#w<_Nl#axQL<zEsQ<^YMPAkeTWTlOx8$=VJVhK&;san}?^lFjG0+Xt?Hx%iuSipRx9a-<j|OXNu=S&Tl^QpNIQp+rwOnQYgliVj5O@rz7Sp_zuN$6+$jX*i>;o+*9EjsmwMwQ+XcBHET43LuSM8V&r@!r<<!|*u%&1?>v-1Ip*NaO7MpCZolPv4$>v%Amto!30zlmPW0wx465C9JkRFZ%z)38aGUw(@EcvssfR$DLXH@PH@=ul3g$dKB!?pSM5-0p99zvo%MH|Ks<;aFxBR}-04d~Z-Le!)<(7*v?4FO7&uR1>=I9z;qU#r0P6>a(OMhW1gZr`YuOWSt5&lT#(+~WU+>-_04*x3LY4FK{&4%t(Df)_ud~-WVW6ngr66L*2YXV|F-~owTq#<Jfo5^bcua!3f-i&o_Desm~0sdM38SokT65uNe@*t{M;p7>lo7VvTL9G=^eW|__(oo>k4I{y516XX}OuW(2m=3teSi;h;3OfM_R9{X-XJn)tCYTPAGyqA=<4iiZ8qP@|r`Dnw@|Y?}pQ6JkG}<8FX~@$arzOXk!aCqc_QZpCzDYz47&LsWXf=J|T%7*7bneBKBE4$r{MjfYid)rB?Ps|Smh3V_ROQ8UXNz=(1+%8ktrSJGDrZ$f&WI?8(j_Q%(S8+DfJQhmZn@b%8l~f|#W8CtZkqZ=<+ueC7bPqjylDBNcNh2Iw^t(8#kt5GT=o}gliE$jc@5sjZ6r2fdPOuxL(DY+m*d@EW1OOq*%e}(&RveV5n`RhU|t$<-wAU~#FDF`dPNP58t+VS<T*MxMmnlciqo;+q_usz$vXdH<Jjdm;y513Ak^thaF#fSJFkPe26hF^ooJK2eBL9S&c!edmB8@J@rB=oae%u%0R2^ljKc|w4zg6V0MB0rdB`rZmq>wB<PhPL&?XA0n)Bt&kdL_qn%Xa7?3)O@+b9;uO>&dCM!q876pOHx^Nv_1-;?i&Tjfr<Q>>7?<SucW+%0#Dm2!{VBW{=9$Zy0doIXhfN0E)4t><uZXSmpfdo(M+L(Elk#YgH+b*I>a-PU!GN&LI|yQo(GQ2!90sE^gh;Ge4@1N0f=^*_}?a5pvTusSS0M^C>L6!&>C4&{u42ElQ1FKo3KhnV9qbN>hI+rlfii&E6nBj1JH3Ht%;hp^QmMs<e-rBvGqAJp5T7+iEAr%Xl4LZlpqlwPFF2bM%5bsMDiA+=9+2Y$sPX0eVr2r<(TvrxY0uS0AvVkaSXn%sqFq>vxsw_4;QWxVR`-zTzhS6Ca_5w;Yz47LkwSJ-Z_-C=vc_Jr*P+ZQF3!}f#i4?6&MAnYL6b72R=4uKs8I~?{OsL9)?_d6(O2Yx@m?=JsA)Fc}<IVjwxj)C?~Li;AkO;}CYgWr!~_rg|-B(!l7XwKzGw+Zj`chEdTJtzwC4GZz@3en~`gD4k}JTNTI>dD2hq>7njTuJ0<3+(@eeGL{TRpcA6e}}~(2?;f8sGpGAVBdz_4*QO9pnU~;n~-#9{(V@;fT7+3y-uLs0{u?Nk6@vhP<{pr*(?b;EcrPsZm^cnB1ii4Bpv9YEjirED@kiGX~a7SOG3<buyoLmj=~QkYK!;s;k|r#FCX{1_Gp#%Xp#14k@jej_GppzXp#0DDiA6V+KIGUB2*w$D7rrzJ<b0)DDImW#hc-5S(I7^dkgGx*jr&&z}^PC683i3Rj`og1b#%RyMV>?O>&WcF22bjl#z=va#2Pu%E(0-xyT(MT#t0bOGlh^#7Re-bi_$VoOFtVT@Q+Rj3MslLWu&U2u|rmN-t7+k<yElUZnIQrI$nV5SoY3JcQ;UG!LP92+adNT@8&s3t$(*UIV)bb}{U=uuEW<!d?e^J@(G2<a(j-4H={Gyj@HX&CxoN`{p)5@^YE*U4U<&i*Mf^-=4;+a-_+|ckhVrE|In;zPrSCm#B#o_*Kkr=mMqt2k`H0<o}L^_wf`*sPg?Z>h-G_v>N=@xKMTmwF<h?Q~V!?`r+vaG%1>{I&rc;uYWVeju;jf?m_2w%~awS|M_dVP9ZsvE|dS@pNvpT-J0NcBE7@mrczqz-l2B2eE0dk2x&j~z#a^w@z+wTP%7O%C&F_5DPk?^Z7v7rcz}1~$>%7;8uRPx+-n0*`nO(}Rs-k>|4L!~#uHYm$6urSS-t79!oP`F*E-T?%)ieeZ5_*JAGbnLTmK$}p-lhRx)f>ezgD|`6w<DT_^ktRJ!Vg`wd+2e+eiEjz9t_%<2`vF)n)o0LR~-R);Mm*0sr>MSf$%JP}fgF>RQVw>w|qpV?wa5W@<<eL-%See2$&E-v;YJeG<7F;k^g>*q+UP(WoEEh;MVE>Au%E55kl{++dnO**Y(3frIp3c)w%12kQFq^HJS)*&Nr?s4hoB+V?~_o`lz*XrsLyVCqBj4U1o|W7g4nAiKZBdEr`rwWhHr%sBk6+Ys`VRl8hT-C_3!+z+b}kM!$q^1r5Ic+i&~(loc)D)S-JGG-k1@A7Y8_a^FNT+gl?E#*Hz6}_k7b9xlN&PMmX1Qs6UHvSy`HQbutVy)|#i5+NP;DP@KE9IxQjEJ)3g3^&+zNV8*?daqHwK;tQ+-3SNU^)5FEY|_*<b%JD<B?B1-#1`l_`e#}H8Oq#DSjBuM~x3#DP?3lLfC7OD5=$VLTGE~IL_fetKFFbQa-!F{NFm+m}lYC*CrJT3-zC(%&%?j@ui&$vA*M0{{e(m`#&R0!c#4t4>Hx;r>Udg{~E`^m<782sWmQaMf^JZxQVZ~&%c`=eIgC95Arydt1-uCVi#hPPa3eU-v1n^i;vsUqrZU+ytDtGdOWlG0%@NPy6Mi2;FmGq&ej`*?s<WfX8s**G^I|rz~%szYs`~@?$v4PNd3PaZ&Vu?HFZDtHHljRnq~DJwB={qP7?e;LNE+@VWb9sZ@x)j<oP!E{Q*7PzVA~_^;eH+G{(gQ+L7Peqx(|4rqTvu*_r<HG|BtaoekoL);ek%zhtlv1V^7Hsf9Nj&%lv5tQ9vA;<Bgn*m-&@mmsE^eZV+1=hCR%(!+SWP#P2c>%PU$;r)TB`%Egq)Zid6okoEgli%bpqW^>gG#=KNcuw3`7?(-h!cUsw*Kl7y%+w?BeXw3>VMD#enQg_F@aWVvRxc`U@;x1)oE_s^wdUOR1zQ4T*J+#!QqtOpEwH<(dEBq;ueHQCa{c_~c*}47Jv~|66UX5g^)`xHOS^F)?drGQmU$h#9dUPF?GtOI)AW?*FZIFJvUoiYx7EMwbf#&1`(<G^I{4Zt;~Wn1je1_deJ+U85z-trwN_aa@(@$T4cvZ`+sUQ*!4tvxmL9w8bil=YpPAD^|NGp|CjxYn-Dy_4#^b4ZfOFC{rP1;jW5tOkDONpVF;9$GyZj$;jpI?LqnK-bXO5hDj!5&ik9BS8>{QL7IQcX~<8hH@B1hOyniL3MHD9L%Z-ua2Zi{{B0XWCN^A_;BICXjgzICDV-cx*`Z+=nVKNiZr|IE})wdc3CG5oNVKl6BS?Ez15f=BA@`r8NMykO&YY20?(`Dc82#vA{7=JCxLjDy|a^!@Jzz5x4}9K(L5l;*r(J<kiIH7{s>I_oF=b>qW%7CZM4&flZYoX`|5WW3;hUK`{$8qH%pw(+qxFt>|L37Hx*XU(P>b6%Rkeo9osq|JCMiFOX~F7?5=08)NtmG5C!nqEU8PT$M1X+$ym>sEvw4)j<26mpCw*yUp$HJ;zz6KDbdGhyv<2)t<xzV#lO*J0+j8RORx;8;ECQN!V1qP$J)u12|SsaFJefB%QJw)&WBT&>&0hw|%ywYxPn75L6+{yn_Tv7LRqsB5kNA&gu3aMe?9;<yfL-u#iCQ~vAZ{hMgG^(7olQ`fL(i>5dJijA->K78B@&iVth<I`Tx5~p6zves$BY8J{V{OXbQo8T-5+I*=UzvEfTVWzkrV;);gl#=Z}e9gW3cRN-B^xP;oKeCP22k6Z-jjf|Mwa>Bwyh{-KKsoBU2UuJL(O16ZEK;ox=&$yJEeGns`xqmS5p^@y$*BJm?gZ9KkkS*@iqcy1+a0mTSmUEbiEDTS2y%;(ajVy9jPEJ7_0hj*zuYhy?XdADX*Pa1Uav!W`HkKW_Fu-!4+v+>{IpMPI7h508TQTSp2WtyHjjkCG4p*|v1D#yH*o6{w9`Rai49pn{4_9&1iknIPtyNmNRIF8@{a{ukA1dtulUyb4qnc!rqP&3<yX@jmiym}k$eA{+%GsuSlq9gZ`E4!u3X&%Kc&?IO*K6>Zi&}qL;ku(9$zBO(a+o-!5RE>ouPc1|F7PMIs1Q(Gd3z5wR4IA`lzug>ty{!uW=i6qXgqq8tv#a)~4YkezDGnZUcztFVxq<%VLu+N9=vr9W5qJLwHUzIT~<ywI}JXQH@s#tsc{_Q6<CIn{)MVqUF=O$);%+A-_|l^4K`iqk0A29IuY@S94etwJxwWqn{62V^5uJR$FM&3XIW26&uXah+`bqeAfHmv+DIo<7G~a=<WN!#CVQ-!r!1*W~HV~yLmM5(E6GFYZ;-X5>C>JA|xe5Lm_Eq{<XD2<~Et8)Hag{|C`(7w>Z_j$rIjVG^bU65<bssYvmwcS7^<6>^?p#caL@#GPimJr_=W}O_>m?XA;3ZA8XV<VevurVSHn4BOEB!oa<=f^*LXfbCv6Ix>{+=xrKck+lRO%{GOxnex;BjDG15e_cI7Z*jlK4b^I*<H5v>2Z~n}6mw#F<j+CK%%h~=j_kyh*wO_sR7~#8l#TnuUn3j5N`*|mLN6M#LH`glJ!?eX4x}x5M?8TX^tLqe0*Ad{|?Q5DQ-xbzB@_*_2+%NvS$TpJ*?*S97@x&9McO;(0HSGW&Q5Dt(dVNff@wqfM^ISJR<QsY#t^NB?gLe4NSbyD2@*aRB`Li3pv{q7M<?o}lJiYcrF@0ftbiMeW^p|wf-l)!E$<dKzAcFHcu8BvFG={a`=GUWET}aC9Ve_^$JxASblj6|*1~-YPSv;W!^uuGyq}aHq-4?HOu+codE^J4m-um)h_VaT31&!rePSqDfSK$2%&(g?n%tjL>x73VCbvuRhjOPr_?&PWW3-mflZIBv=?-!ipjSn_nWjkx*Zhe@vLsM(TCz(~Aq~DyGI-am&60e*c4Bd&vit5qRdDpWuH*8{NQ>(ey8l04IH?<?!)JSwH35+vb*E*Ywfc)8Xp#JRiS6Xvr9)BONhVJH_Vw=PrKbw?qH|<A;&M!`@FM5CNF6>F$gV!y2Pjnypr^hybtqxm_+jkndpSiV+Ciqu91B=YRI`qCswZ*@Bb&qf`<@f11pV<Sv%nfg_Xmh=ubGw+<K#E86Iu!1s72J^aIOXctuUy+ZTYqV1Mrz_DYnt27P)+;(Z(78|-q=>nGePQK@8NG}?!&_pV1w*3ujqB2rdAr7;#PQX@R!%m9~qN*?~wQ8xo0>6SYnOup0FPCZ=M%~tS>n%$(DM}tJH^$vGqS+^6Ko&9ZV@wYuBhob1{yfEMG8&F!%9xH_n4&HTK`v)LU5mbB$hk+7~9F^l3=^W}36A3$9sNy)@Cjl4X}-2uhdQSG%~~y<!U8WTShOPmkK^Rz5!NXX!dsp&o@zs_PBNW$3^3CivgLe4{QX2@pEhrhTu|;0HFHx!u_&R!hQSMCzH=j@f@?{%Xpd1;<#8$A!90(|Gpfw?<NL=xEVIoxNv}4*Yw^!n89f3;K({$#;?0b;9I`JmFH>?D95oTH?gdp7nT}cq{KI_GHfHKH|ydhDRFDt*vt#KSyHk%;8~tNZVzaD;fT6nx1a8q;O67>OX~12YDKNR;~E|e~rJ}l#`x~`#0C>bk^RiF|_V<B!<Gc0neFOv#_X)!`#)hI4ws=c++8LYn`I0dT%ExiS-oXthPY@?Yj_+arnP6rBe9Z!U;avcglHe*or{fS*`yu+c~r2zm|VJD_CS}PitlCNNCT&`qqhm-x^@}8c%?;B}r*>$J9C<TFh@UTc02Gvb5p}l2o*%AARa`3TIFbUQ6rwzt^WI%)dMldAGoNh7?~w&aX&_Uv)a7Df-l4p2GO|?xX&~+Wz#jqQ^9rApyUeAb$1^im*#N{E}3^p3jmNpCub{2eJ{LC7a;9Jf}ggPY;Jne~Ik+S?wEdo_5S{{~e`-{k8aC!bZhgJCw~?&y)~X$y>#Id7FF+cZ&R3{a!u+%}?ua-}NIf_p3jtjp_mQD)i1gs@_&R)H7<Q`cS=~K2o2lm(=H~R{dY-p7{Y`M`3oVAJtFl0|RP4)rZFQ#`VxTsl;=v>B<e=TzTlP`B*=Qh2#;*w{(IbiL}nBO&93GG9Zc8hc#lA1H1dd7|_~w5mHTL9a+DDxd@uFrod+^i~$`L(~;W@7#C~xX~#O*5?HrSH*p0dloFt^YaZf|elH1aV%GvLfpLnZtY7qYm^`rxrWG{rLZ_CvOWcjn-@&wkKGyqD?+0Mg#TpnV^npJD_j>Vv03Q?3z9pW9af(0ldp-}7CSDZK#04E*r1|l0Fiz<5`W)^rU|ix$==I7MU&9Pxy+elh24=FT6|{cxFX;QqkV--i73(9)l<_hF8atZH=AxBMl-Y3S$Q;~?l`GrA-A=ZH4x%F29&XZH)C|f-JHbu*i<-&KvNJT=kQSq6vN!H~Yr(pVviPnzQ=?Iqgi1ze7dapIPAfTIUIlG3S3@UF6zdsFkvGYkL=m)&K|`TjCYM3m59vNCLvOhi?%U)lz&oIeEJogi8y-eMC(@J1;VEcFiekNFU2$*O2Jsu#lGKK^Bz1#c?!UqR6==0l@=fS9iI#6cOG&i+1X`yP<)_d_lZ$(<_rvFF`8Bkg9FPa#Pa2cTWG!^jM9V|aL=!C!<G#lt+;4XTp+6{SFHtV&Q;Je)$_JfA*{TTcVpS|0ssvhVqEwkG6Kz#zXj@9ft%*ZLGITBtga2@7UMf-})Cdu$Myin_QH@d;z&%sV5+&+tb-nPY8`MqEPjoZ1(0J5JXocyZZinU>kGfm^9{OF@LR(riYijC8m?I_ubN(dC)#K`Mah`fYJs~bsPpT)yc=eQeN>r$))ze}OZiD%=7>s+kHi!#=S<i^xz_yJ@^(yYUY^k>3W{XbhHQYYbQoWAb$wsR;a8t`UtO@FT^`?4L;9hv>N%gW;s8ZnI+t72k9a@{Zt9R79VxW3YLEjRva;KP}K2RTsv1*svCHez{KNLNH!yf_eQG0OL32Bt-toA~)>$$8~s<Zk8H_4r=K2@KJKEU<Qkk9A1TdgDOn`)!J!aX+GYM<IChN=C~_}N;0t-gkasRPjDnGLE?D@L$RDySq@-$V0JovIVP)FE|9jASiUebo_lL`((c_yIYCb^wBQ2(Llnjs*s~z8F9h1h}q%YZ5r>2G+FX`{r9g7jA38_n5&*rX~hxNl(6SvKK;o!$?q+b3hS@ri=tlnE;=QU}Bh>WHB`v#neRFs7V%6lNeAF(#LlxOd``1gK0_;(-ebg%6S$|3D6OjML~Xt{j1e{cfeYhcDNOFJ=~9pCjg&>ae;CK=tZJ<A&g$QKri;fT@5ore8T!IzZClrXFp5<(++3`1l2G=HGY7bs75MN4G-%IY$ju6tSErSz&N;xg1A6C+5!^27|ry;)O6OI>4l5wMROayXwLK^p6Nvz(+kP;B8}-qGU&xsz`(1a!72*MjThmjti_sYJO!*K%=a<ok73Nulh4Y(!k_TJNWO%dWfW6^?w|s%Ak}8M89BTPS`a0-%B`RvL=mE(E3F#1O?06L=)&jl`9gky&@Vw9qL@15Gj&J+bvOhcq6m3R5fYdpI6x7KK^IC?N4QIw3UmS$P@n?mz^4yrK?2hPuZ<SuffigKTBz~rD(Foj{Eub)PY3?rB{CT2Q&>Y{3&#0QjPn(Y^KBUC`!miDW1Jt#IA6{<-<NT|4deU}#`zA6^Zgj-a~S7aG0x{O&i7%Q@5nfRF5`R`#`!qL`Cg3kZ5ii_8Rt7Q&c`v%4`-Yo$T&ZUG#G-G5zhB!oG)RVFJzqW$~a%hINz0VK8|s|lySZ#<9s6Hd=le)PsaHHjPrvT=aU%c&taU;W}MGtoNv!KpUv2QK4W_vV|yI1y+On=ws&J}FJo*Ut2H>f`9||7=J3Z0!#ok=?`p|q_T^Y{z_|y2Wov<7>%>FiVev<d&KR2wm(hl`MG{s@gS2}qXr^q#dLffF9kEjolXjR?!=w}@T`;MD9nVb+H*wpJ)h0fhm~7&ziKUF6CjNxg!)?B2vzzEWo4plx1L#;AelJ>w@mQ;!4)aW=O?y&xgc+=Z=f_Xz6(o;7iD<5cIPBV$^h`QT_fm-FrPJ2B6q3W{)7mF#LYEh5oX{)1Te&tz#AM#F@UW%_$@zP<+(k7%Nxe!@=U)(5JLOYUo<M!YSvtpYQt9Orr&=%LcRXsXxzth1qwdAr>JIED_X_zkY38XTeNxj)y#wF3P@lsv_h0DDhS${C!gX_ygoNI8Gvy+JG7+@0vO!A;{~T!ud%r0Cc`MUqo$P1%>}RjIF57v=>EW}5^jFA|p*~AWQ1Vyzp@#W-56i>5ivdjtn^?wWGkQ!fI<Z2hVoCag_eVGL8AbsOV5M+Z2X!y7w5g?`Cx8+D<@!v4S-Z*jBBfZ5B-zzXy3Gr@%}_U%govjWW;p<9?!$2J^TEf*(vcp}4XsTgtQ`w&=M*CCj|Vhud9~&ak9JE_s|@K>uulBD%ya%BXZ)=b{-=GqKi-nbtf95lNIL1P6B0k~{I$onTU8V33|><>6QZG{K2jT@w`^^q1tUr_*>;cP1M+d<>nfo;F}AwJ+g8hMZ4&mLrp#Cke;+{fx>(WxMJF@ql&-FgWF22#ixQAVykMWM=hN2px<rSyM(c=p>crlzj!4oRrbZw0Joc&S^siX!N~5(~>%@Mwo!a|vw*0s2vB}HlVgs52gEahXtt0KmDgHW~UYC4&77{$@J?mM5$K1d1;N*NQk41Gfn&Qc?!`>%72rRQB^{LfT+j;wajj5T{qfBZhLa5o_5ngPgW@#+1W~OrRuUku4*GJIWQ)|~k5GJV`z~B>+WQ2%5a6ie1HWB-2rrqW_ee{qTe%B+qo;Bt>vStX@;c^yt{5`zqu-WP@Tls{o*ESZu7AAE-V`09fNyp1HwRwaZdTf0(K4Ms!RRh{{FV)}4JmuI(LQ3mglP9I#r(T<lKb<{lf2e+f`bg`qke3Q-C1ehWIf5F{v3=Zb+ikK0#2uO1E4-#2PD|H9Ko{gzkz$US5qN;J^_S1>d}=vYPXt*qucalVUSnjM?Y%7Bi{=T2(>cAMM_v23@-(rQ?+F{V;v<e5j=-)aD9d(~>SKO_<c2+bHt;*v-EbI`<u$bV0n|Osl#D~jW}A#&yvaTC+r^*GURGFNs*4oU)KM9xRlz2A64u{5jduZ>*wgd{^}3Lr9`ifk&9C(@(R%S{w2Ke!*V?qJQ2e9*EzDKb@!O{b&bC={VKr#0-8?U;0mgdmyaczb2-VSG)hIAd1x`*Ytl(j#8xE{=V@(e$-B=sMN;hV)Sn0-GoaVuWm;u*fwvF{}%*bgL+l|+(y3=|$%^xxQzYseCxtLeB!m4pLN@!``fZXIC&1~H;bQ5y|a3IB^9CS-TGTlO?ImJBGnsi{r;tX~)?rJ6*IBV(TQ@s)^(ot9)BHEP6{>{+u;;^EX$n(lbe+sMcX1$|PgI1_-Cg)$k=}tBia-fzjz;wJ}9^O&vJuHttXJ}H$)@X-Zu5~J`8}Hy|4mQD7Z<>*3<J}eCj3M~cxPiJy;r$B3_QRykHwo_)rB@1MI^`|XTVbtUp$?L3PIqf$@!cA|`EHE~e76SO-f}H&@mPvk`~uA4UluE{*0x7Hi<P$hxC!7JtfTGa6|}>A+s2Qy3NA0B+cxACr0*ZkSlg1nr`tB<{aC&FNIoh*Rqf<|)14c*XBl^Hs3KZ1QP-*^js(+0H3VFZpTeG_7<yon*_6R#;=YAKM~S1%wa0E8Jz!@z`ohd`R5%7XhV$=u$0Yn-=D5tA=eQxvT<*9k<T><dv8&eYVb^lUD#vQaYS%R94(ATXla{$3cAaBAxt%^|qGKaqz{EP<YGhutT(7w1J6>bgE;e*4#4g8P$9HUw!`3+V1MX*t`yE_fGJK<htqg4wVN+du01KSGv}wz*gY_IR9U`~_rc20EKj&aJBb{TNpRk#rA^lE)y(Gj`v8_sb*fh?$&IM_Y;dg;^3E*QeH!*w+cTkwWck17J^{?G!nl;Xcwd-l;tIjW+e{pWY@2k#jmU#nq2b(V}v)gig!m!>l2b|wK>s@iCasC)^HGT?vR{GZs%U{Bk4wK_*<thp@17NzjO7-tKfJ0rQT{FYXIM>9G=g_BV3}?F@am`QNnYz<;U5L2`w$`=GwGuF3K68ELdO6&<_gbzR*!^(b&E`IswaEQ(4qNBifZyjSwtFw9*@80PbZuv|lk?xBOEE2(uV4?kJwf9-YJal%M7g6}4Fq94O_~IEGMh|yp1TmHj7^D#^xMPT*F7l23}-t$b*Fohy8?ESd%SxF|ITn<=Dys$$}(5!-^Kd(1}o$STP!lm_3vu;I`{psPg-U@!;NfSv&@S&_bafwEc2H8UBJEW8u$Lxomlm}%8%RZ)oOnQxf>b?@@)^T`F@>69NIy<F95v5bTj-T!KmBVeT{!4;BxJzRPD8!QeDF_hq2EjjyZ|rG~;q7X@A_bB!AEDP7Lp*IP!jWN0~kh@9`JW$}WZCX3z>=+2z~iICLSWTBzMr`UPC#1?+zT`(MERQ`ue3HJPq+rZ^93H^sR}yRqsl*R%Ukj?>X}b6Zuio1w~K_rnb5aLhTJ&j9urz&^!XpJMH%P_qqJvj0jhYbA%S^y3aH?ACIqjzg_f#i6&dPZgKjo8O{0`&`6um|42%W;mXG#&e0|*(aZUp5?EQ&tE^^Y!ilyO~`Q;bE<CaGtGY<!x;?8e;WB4n;CB6I9)kTSB}%y^wIu(cwda%%n`{^{6?3s`$GSPfIZpWlhYQmyNmWgS>jLpt?#1zv5RNA$^QXvhXfOH+BG`Q84RhO7wWH1EnLq2{Y=RI<(xK~-8X^%mDoim_stB=b${-Yg8QL(j>~<T-3=z>+*qTpl-vSRyUD+Wc2i9%IJCk)jUj~|<F8P`aVn^lWG?&Xvd>m_v&6FGvqADX_Ay)gIfl*Ir#a`}T(=C>_7298yO5{Fk0l%;eysUW@K?m!or)iO8T=UCb@l?^bymaN*Ky*$;3Dqp3UFVy%LOE5Ag^a0>_+Cn9%LSD9eA)W<P-8M@L)Tb2TNrhtPAsCx6sXIYPnkJ7~n{E6akVQz`ypV0gfElRyw2<up8_-{5;e#+A+>C(J|jK4R$8%Y{z_8tm7KTbtZHybF75xdB@$3`y6ZW`@G{3$K!w-*!{9&i{njalw-T&GskE6Wk|mS*|pQLhyA|-tkr&p97h2g;P&7~t7Ols?jm<LXJ2QgGmlMQXCdynDs%R5_I0H?2f-dEi<_^G;P(~hWzO}^No-zmR=|#jo#dPWxRFCIcV6XO>|E}=0rr09D(7lI)4bwbhqO=PH()k8Uj%#&w`jfPe3$OhLJ2j_{V44_xQ=ky!sT?Ox?)|4fFoV~Ty0_I!j5EX8Xs%{yV|-sa4gd`nEkrwSY2GbIBc+f9_yOmn&P^|RfYT(xTm?6xNdS!!|w{%JIRILhh6u=u7Ne-V{A9UJk4-ZVuI^0rps0D+U9!IwS!GP%o_{?W`}Dx$1q*rv)?BSzi=HepWSZvOt;(hqg%n1<BoH;a(mtBaJ9lWDs^{5=sE7u?g8$haE*o?=bngK&UDXqFLTd#UjuU;Tx7PmA91e)BunOQ_XfZX`soq(eSmAV`*HX`&+eCDwz%JPZ+Gu>?{R<S{tWi3=qUFgcP+!C?uO{7=mg7n7$!$&Mo)_F5nULahu^~JL4cDqB>$4=GXCugzv1jx0XrUcM)YOzD?A;dFOR+|dU5m((aWP(MX!#&KYE>~ZS;CiTaPdL$>@#IFGjxtciZTi*cs7pMek+vR`hFls=@EOc-jTm-sl=nLG=FU@1l>u97hV_@liUDlVPkU(UZz9)A&3EfE_$tJcB*GJpBOYdM@#d^o;dPfNKgrRRPZREbuJx?DqV{bCYL<XA@jxceBr(fcI+mni%DIn5^e9&(nC`<at%cd)4!XXPak-e)`1oh3A0hdr!UR#~20EDkd(*&Cm;&9+LxD6f+>E6t)}efS7Y&hmwt75i>JpG^}aH#Y_a82D>HZk(k*r^J5-o*EN7!Vy<II&&y&~#@x;JzL>RmemrIahddwiGXK5_vpwdknA(_~F?(V@W7naWqcIJ!QL%ZknX#VOgxF+u<;51pmc*9D_K58pJ1KTh?C{u%*zs_YnL#FgMdHN7yJ4;)p3GRva3RAx7%pM>7{kd7pCgF7jLCgHMlyCQPOHo~izuz?z;W(ixQO8z&VLQ(xrX!qBl$-yGa>t5&F~72e>LaR&UAB}K`NQyU*U5-`%mILCvlx8ah{Vnhe=%LNnD=`IcB+ze?38V|DItd6LPAxoZDLMrrhr5PzS@coZDJ<KgjSNDpx$H;T;T@FhuEs^A}Gse2~f&k3+6hisKyTIOnjCOI*k$E+ijgypF$=xDf3|x$0ZUYS7)r<nuVEt>(1VT+eF$3e&ii3Uu8lbT#%a$bAPxDrFs)vXgR?YjjL%lY7|xD7WOJ9RE>{|0uWQqx|k2b)2OPDb=G~ZYBF`$f1?|?Q+;>J;R3?&f(BGobwzmWe(>&fc*!s{{W6TfJ2Mfr`U9}|7{Fcay?gas+AmPCD(H$=k}zI^BhB}=Sudum0=b8RB_FFbHD9PxdBq0duxBn^CFIa5tnrl*I^i!IE;OUX`dwwA7e<R&*4<VOvq)8<y2!i=2%WOmP6aBXBqyL;YNl#8EzwJB(i%8@r7o5BbI%V8Eyi6pWW|s{2d%;G3T(D{kw6_-8i%x=hKZtyK!hKyGzM!yu|Q%j^9<oXBlo}xRW8})0J!0m2>ODCHCdqx^jKGvbzgGae(s~#Xh4r?I_N3l=k1k@H>W-zmsE*<R1P9NGXAvgrpImaX-V=44+{CjSRQ3Pa?aYX1IkRVamN4CNtc^n7EVUKR_Hm``=~UPP{Ld@+Y%IV-b8_<g|COkKeeL_<nM$L@E(*C&OgMpk$^n^hOh~uR!jd3=z{9z*u&njzjG;mEGms4&|JxoLjh@Q<Zbu_T#qd$L>Cys+@hwxyAZ&oA=>-`e=VMPBP6a*uP4{Z47rZ{EFrn?B9>yy_QM`+{Tbv<{NJLT5hXajv2)<8#qn_$8X@!2JKI&9#JF>^^j4>kfZ}!aC<&P{<4DKw1VHXg5R{lIG-WC-C!<dFxPXi_SwWSw=vwp@MVr4%Wg9?nZKF|$!9Ca+{*cH<@epnp<6kht(?}!K0c1)<2YVU<z*kQ_SwdeVtTngUM}6sIix8s`%sCo95a^RE0*(#<s4$oeg$aFf{bo73o-^nvYb}g`?9Xb2O!I;Skf~dbDnpw4!#Sk&v}sX{2XiLBnMs$Y0b8xge5eGvTWu^$X(wF$!e09p1@L&Gvrs0fBY>Z9}kHtmUg_7C7-WCKWHbGLwfOiagVwH(u-?ZR`C__hFk@6KbzJ1H)z($C$(8`xlZ3~BpFWmBEw&1UW2q}sCgGR=I)jIWeseo`OapJ!yI8~Gs>yNuQIX7AvVk;{wk9iYA{ysV7z>pd)Y>Yf8+6IKErtoFK5V{6m9}0css*qDJ`T%0i(`kSkAd+aQ}^C7|pOJ`{y(KZ}ur+cRS7@oqg_u+Y#uqV!IdsxEDQFVQ(f8FcH5}nYV8{sYi>4cqK#WT}@6WX@`f_eZ1D);bG}P5d-P{Oj8wLu-sT)C&<KI^|))?Xl1m<jpEqpK|Y45;ag3F9S6T^#<VDw6Q!K*LH(V4XSpdS7|Ug(Ly9i+K5{B6S)bDmT5uP<x>3Y$L%URous&Wp8&CecR#L=kA4OP83Y4U{q&&bGxRW>XUFSIU0$-OAZNwOH2x)G#FuX>Rk!)lb*+!0$YvdaRMoXi+agNc~=w}Qvh8ZJ_3S+D>-k50o26>!^s!jP1*pa_5-Gu*PcC5`!(!3M6?@VBPE7Fkm9{WN!+Er{8i{YXI6364QMm0lR28n<2dlBXau^j7Jt6*32si1X`{e4nwL<r@wk>O5;e`QGHUlETVMLcqt^O+*%S|&hVoBX#i+`|3~8Q#HgDZ?cUpJRAE!^sS3jxoUuB`%8hT#Ha^W5A%{V}*D6!nsw#TQzn5Y+z%QmW(i^s@3%Avo05LRlmJ-s>sp%%nEUwaJl(}qvZYDRM3HX?0R;Pm#HX7mme_JM@4bpcOuUcwALiF%PM_SffV#kE44(7<TE{cY$0>45W3+x=s&^cZ;#*4=D*A4-`3{;p6Rc;=`emf8y2=^ES$=6-U(XzRl(%|Z*V_Ow5`D%&7cpc>3bMycB6cHJDj;PwKX#(Bx~+G8|;(FXEXvnit90!sgOOTVCitl`|w0l0x56MDIJs&IL~_mwz^Fe?cm$P=xOvadV?bL0Zk|eRp@UFFa|Ph7|zt;JkW>pjd8{Wpb{4v6O4<PR$#_!OfjYsr87nuBaJb}Xk)N(t})aYLXzfIyQH99(u`b@M6^fvKxeT-&l2gmpp(TS53SY>w9DdRumbG{-Ry?1G8|u>)@)ZJ)PtHQi%bJ_7}O2#1nP!10j<L+EF*&`wBfc~9(FPP2SyN0Y-WWe(lfh~C@)*yX`FWopfXZ9?{rQ@5)*MaDdgkuOb*YYaH_FIahrqICUdEQH*xcc0s3mYsgL4qgJC2!HWH@~CP3={66n{R3+aF*;wDH3+==!0H8@%Dn4p<Pb3Uy|yd3#G3cnY4UHUs&Cr_xr$k$1ZU^t4Px|<=bg+G8j1wfqB0F*Q$KE*yyky|dKn1F~W_o;UXlD~1iJO=kMj`IvKh~Pfk7aEBihyny#t~0kx7jCnzfZ6z_%1E}w=*TfjIYuXrQN}TVMd&3h_(pXz_jG+41K&>lf!dAUQ10V)d`5`>2Y~??1O',
+    'RSPSerifItalic': 'c-pjm2cR8A)$q>j-rjq!dwYMkzTQic_g-F-m)?5<2?PjLgwUibs34$-iUKzD6H7oL*btC_K$L(Dkg9;xAT9U(XJ+^Ay)OjI=l7%YZtmIL*>ldEIdx_(gBXU<Gv_cYvwm!NWHk7K{|gLr?c)Ib%h-acY4w$3$1==ycQVXLzZ{!hGT8I`nv+4=a~KA{F*ThpZk{$>&M;^@+`oR)aT`u}XyK{b7)EtF!*HM9wqf@P05?K^55uQ&+s-q#K4>-dGK_fv!<;|5eanW;>9e$OKl3uQ>UIDqey9M9Pz1h5wjX!$>8h`nehuI6V;IG2J9ll`Fn(<Yp4TsC81}v6Hk^I}Rx^Kt>vQ1#;PD%d+cNT%je!5v*TQxC3A=WmJaau$g!lgsxy}$;S*(5gu2;3|4BdwqmVFT*%+sH=+(kZL7`^RlGndq#=M-EUe3dhp5&nbc*uU5R4u9W<>m8f|o+~pg|Dg}aJ@9uIBV*2BIQpjMf8;xdSD-85DuXY@%V$1d#>ppRMr)ZO%Cz46Wrmq*{XVo}(FpTXCK!wfIB-8gF#vy-zV|JBC#8(VCdP-an0fR6S7X05^CG^GiQ?}uv7@$E;F{2!v>gxs{=aDNGaYy<W27wy-{1V`#yV#=v<p7X!sox;zB=<JY4~>Nv(XkGwZ+)mnE;EJ_)#0nB>vAEW|Fj#f4>bl?1Z)%Xylj#{v7<fwM{bFqqbi$ZhQd~_)vS5$^W0W+ZZSN3gbJn;cqi~{AtGiPup6+v9(3vx&L47DaHcR+>U<71di5lTT4?iA@n%F|1a7jj2bPUxfClH(?_-*CWMC>FMO(@Y0*N4`%fCa7(Qz=S2r5;8EG_>V3M=i&Co^}%pS)mL8gx0RzZ_7!T%4<Dz+eNh3~zL7RzQ{#wy^`uNmd6c01!dTEo}QTtfJX&SfmnkoZX(%vJP%+O#t>tPiZg5e)}HM}=l){#irMg3fPg_y&-H^8oLwnF>0dDL3>Tkq<l#-?uYqv<K#d23i=J1>SF9{GbaH=zhk7OH2;_T}1cIJi!K;Jm{W0yMoChGqls7&mHi25sa+@tOYdYuV5_>L3@v>Aw5%Nf#*mDHu81GgPvw`==Y3*d7f!QXM;{>m>k>3*znaeudsF|i~h(|aVI>3pt+bnlmz}JXI@21pzkF!FQYR-f1Ww>Jo+5;eF60ON2bR7hAE*p7%O^<@uMkb6fD^&87Ec&^Xc1+3p+q3=|PX4!tkWQcoo2+Cz-?W-18u-DW(l)K%Yh7-k&lBYzBITwov>`LJLAmiQma*imfpf!aw#zhFI4cv>dcFw5-@phqgfcw^zJASNuN0Ff-tHFdLxp(BdMTJil4IzqM(hb%>wlmUocWDfY1vnnk=$?gPJs;&x<Tt<Qq5!%U$|fuAan0}G77ZfL#q8u3n8Xjb@(=qJZr2%m#YKlmA#$pc1bGv7uvv<F>*K7+o3{s-+v524?pzoJ*s4EEpvuCW}eWzDRI<^7-V-{5~YXbrl8zF;^Qo0*}WMFH^tGV>kOLHqbJ`Y!bGAUc4aMSn+i?8JWPgJI=jALl?HUk+M=&Y-u^2WS=XzxpkVi+-Ln%R6G~57WOtum8CIeelM>7kv7nr#}hpq^Gw7WrJ{WEy!dY8_9k6TKswV`+0mlz5#z7e-nQjYz>2N!#@^!11VwfeY3o?ivjm<pw9v3ze2a7Z=x@v8_?D0$LKP29l8`<gDyv(L_bCQ(B0_M=-co{7vl!XBf!5-W&mVi5wn<C#;gG>HZx~2d%#=1fVqshlKC2Q6Z1{xTg>-?x7VT@(J#^U=pAM+$o#|1W6bZFSD3%UTzePEkqT*%8Cj4Ul~4s$Q70NiV`vpxjW(c-=vee6^nKv%&(S65O7uf?JNgm21N{Ja{SO$k6VNT_7wCKFJ#-uT8Ttge5WS1;LEk~2Mem~v(23~l=sa{TIv;%oBnvZY#sMC;opCZgrj3a*36SeaW(*{I9!TLv@KCof+n6(%<ItVpsb0f;nz@R(n)x<!HtJ{YV{V7}`5^NvW<T=~bAWk)`2+K3=2;M~_hCNPnJ17FMUe;jP#faWT_}&{qd90CO`uJvjJALT{u*TQ4#vhjz<8KP7(eq{Ccyj-r20`N#2jS8%;QW6G*ApQL!NmKeCWTy%=#141KOvHd6ns7-UNw%gBfPtfl+^(S%^50e$32aK42CgmKg`FH455l8Y!8jNW&~gI%Xv@Fe^ZltwKg-H8L^lkd@hh9L#!TM>b{?axtf)9J3X9nbS~~`8X;v=b{>OKI&l3L+#8bP#1GC%%_V`4|5^vW<G^Rm`|c%=5jQ|d=;%^zKoVJpFwk(8_^2pOK2(c6||hW1$_2f(Prj5%nv}j{s<k%{1EL#1I&pi&RmBUFe>J5=Cf!X%)+;rZss*+2~sod5aE0b6_`s<A9DrFh#}@5=zjETm`RVIN6~N4edu18QxBsD&_m2O(0b-(w1)XQTF01}dqHR1&uEyRF*@cK5UKr=F);Ul{`fgW6+ea;<xbGocQHz4AI$lmz-)aU^va7&g?R~d=#!wYo(3KB7tj~aFe&CKW<Em91T(`N4-wW05JzlBe&$#dWOkqsvlE4xV^DxO3H*VRQHnVQrI}M9HrWk&{&Q%Oxfb;I=fSVI9!)b}M2ndlK<|G6En@x$ZDYQRwld#?DDXCP44rZ|m@(^_ouFec2Ko9j$k$%L_#qhUzcPmqLOSFENoqqqXf9fU)}u#pCq4zAi$964!#CmY;dfaXt7BKQx3YJz_plGMe_&r=-{vr<=iFS3D{{TuJZ>qskvpC{gFBbIgu9A+R@N>XmMxI2mTi}vEPGhqCjY$rX8CRMXXUTS-&e>LCWTj#P?QwCig}8qiVce66yH(Yq4X<L%Bu1h<;lu(l$R^7RUTB0s;*IeRrOufPgM7+d(~&EFH(P2{U!Cc)IU+*t3IH9QvH(p9~xF;(0DXyO_yd|vr4l=bDHLS%|XpG8VD=3Kh&vp8+8YCPwM`rds{!IpVqI{AFDq_f3E&_2Bl%pFlks}*kbs;;cmkNhJ%J@46hpAH!6%4W5Ad<_8F&)>x{dMXBsaue%AOU<F|}&nwFV1nRc1ZG+ktR!8~A|G_NpkF`sBY%Y2FXYV*&`51Jo0KWiyl`YjWd<(BQ1lP%|1F1K7`xzX|+tH&C%7OlP3xz;7t4c6nVXIMXB{j~LZThw-r?WeZ=wu836*j}-{Yu{i$&i-dd!LiG6rsG1#rybWjZgH|sz0>84IP=af=csd`bG37u^Cah4&WoK-xdvVHT`OFhT_?Cc?t0EW?!Lo)kNXk#A3Zit(3AF@;5pNCiRUWMmptF}-0t~>=P}RI-l+E!@2lSTeRAKZZ=r9EZ@ceg-);UO|E>Nz{P*}D@&C#HVqj(9Gl3fd-w6C5a5vbXKrj`o1p9*%!R5hC!Ck>U!7GAa3VtVeSMa{zfsikh43$H-g!SPw!oTLNe1K2!75;Mm8vaK9R{nPW7m=lruSfnI`D^4*l!<DhCq>VWUK+hR`sL`iqI;vii2f$}hv-Yu_hXuvCzgs;Vgs?s*oxTZ*uHpYd^El&zBYbr{I`kr#BgFNu`;nWaZ=)}#Kno%67MJFNptcmDO+ko>dMq_)0Xsk>3cJ>Oe%9)<}X=8c3t+a?B8<pa<}Aul>1fgvE1`{WqvaMt^A|(e}60J3+_U!P%W%0TvYgL+eF)vwv*caP}CQF#cZ*=I9^;?++Mt*_@k1pw5fD@>GINVN`EY)vbvlq&nvGj?<nsszg;<|a&gsHy|k97Ev{{>onE`U-P(S9`=2_7I#zUS>o}+5%8r{l?&x^1<B3kxY3Yo2<~wif{B`GFI^XLucXf6x?%LM%v97DTe%bZ6u6Mc%-SfKFcAwgPW%nK3Pj<i3<Lnvgxw7Z}o|k%cy$gEJ>AkskU+-hRhx-hDZGF>y=l9*ycd+kJf3SbN|APMC^nWlA9auPU%)prg=MP*q@Y#Vc41AS(CEy8zfAJPr0`NDdLu{y4vhX!@ySqN;)C1N7=&ic88+{z^oOu)e?7<I#t$=*bfW>aN)f9ZKSdGQw3WZ#*5WZDw7V<?=ipOH;q@T!*-R%2pz=@T%7u<4-Y96<r^+Y`Sr{r>nsr$}?+KeAMe9+YEU<YgNlzo^RGNn!Ia7VBb!hx^a`jgjxE<D1_%m{C1e=Ltt?@5841AC1m_}3)(D_|ofIOmk$uYy*)hrnlgTkeme$3Rbi_&J~S+}|6|QFxmKf4vpX)+P9Bv*34$a5;K;Z4=vl67+?g&39^~KK=?`$^#Ov`;NeM_EQ1rsTaZDX=3V^;4d+^wP18eg8yw6rZ-9OXP7SvoFH$<4@q$P_M?o%v&@YxBe7S4AAo+E{a-1;A7#EE!0WHi>i-GUIr9(c{(}<y4d%No{of?<?#&Gdq!Mz1?8hOmHV7UQvxy2IBElF_@YPsMq0nQH#a>)13E#tVo`|P|+*eYBYH+1S#1$Hdvjt=y9sq@!j+xLg=7NDmZ*Vo1Zx5C|0RvWU)0>s3S6gG9`Jl$8Q6U+=j_;1MHPhjLu&$s9v8A2mggIiK;ud|=h;$COwHD0V(bHf>2k-3Yu)?P?nfScg8FIXoj;av4!;{q^??C%++mSvN8A2?oxpL6YAkrgj3q?FIGowKHMtnDTXKmo&G6PjRA<JebA3UYO0^|^?t3^vVOsOf_t0e#e&1{$uSgaB*z*jVW>iH^`A1ZEL&9Xzsjn?mGJwZLTVGbL!I<9}us5@y>Avrcj!n(n^EF0_3+I>c>GWhj{4iCcND&B{dukv^1v`DjMsDF8`hRo?Wy3CW)5i(KzQ+O|-3gNlE#V#jm*T!NuAsp+AX4<SIKO38Q4I+a5gsy?2-BF6e;KX8l7>JVF?GAgj<^aONIb7>y(RJB1NrXqW?aCG7l_h;V#}zk^^q$)mE*`fvHSw_}DFCd#5byW6b1yDilb_z%v*J>4oVt3${e#ZhhI7Y9F5Ec)ax1)*%B@?_AmBM734WIZf0_BA0Iwe+SW57>z%y(1vrmG*0P~{R&#e;tKJXsz0S!w=Z$G{ZeEc+_*N+u?cJ`>rV(^!xgJv%k>8PRQ>n>lD!MJVX=eE^f5l2XdO&L9hl)kV5+YpEKd_+HWTo;y|h3_h_{n+ThxySU^kSQHQSGa_+Xh+6GyuOQ$%)(DheEKthC&h=-8x-lihT`uO@RZAG{L41J!@s=X|1;AtrPzNHdnbqHbNc^?0#sWxfzJ6isQ?)wRP@2Thq!#8WvV-*scygoxt4j}z!z6!RhIAYSKL9E(OdOq6`9f4nF}S=v*xompvQJZP}Z^d&gSgB4hhpYrbL)dUk^;**%&h-pZlo1MMR7BF6FZT|C$7Ug}J^3ewPRbi*Za7x=(_>a9RU;0<{<s(PHc+7K4d`&TigKEXMOkJk>`nMntq2yND*H@VV4tL_~{mmjv&l79%2BjN4n_H%ahkm~XUDaH|Br4`Ql&8d%{wB{;?EC>(kgqO@i|dnNb*=)d{iD<$}&%q;@E{`Rc?pFqBu4?ct^Sd8OH?;S8t{{Zt^j!vRj7~%V7cv=qG8tFR=y^-%^9F{SnyyZVEZ>^?9P`thPNO{W>3(^rNxIv!O>$Q4nL9iq3SDBQ=g6R0LhO0jh@@7Csk+<k=Aa3@TQc*QRUln!i5z<ER1FZi7I<+0rVc}Q|G-nCsql2i{9B!yqIz4M5UL}~x3I!jQ1J-EAv7enQXN#*pvCKa*>_(t&x#Gf7d1+6C<MNy5*xK7|a?BFcxOcJ5V^UzH(@_nE78+N5W$VaA#|>!hrp$|7^OJ=|$96BjY)WC&Z1EIL0<L-&@A#rlqc%}l06eMmcZ$;gk}&2JewPG)8Dy;q-zULefP4pq*Pkc!O7Me_&0wVaZ<XNp0eh$x2KcMM9~Po~W{W~rQ~c*#f)47B;g$beRy`Z%(r^7I>}tr}`yh8+MD74TqG+qthU+3zw0><!T!@Nhs6hgLpLK<dpl=1ys=tf9po~@ZM^p{SJ5<*R>RHDk1-LR`@KIhRI0Yb$HDrh<1Qm=0>H7xv&6aPHEW(Y6_*ZY1Boj*%u#hnV8f3NT|CWxo@Zmm;@B6Q*3FWxr7yh>tiF)OIDysvctllQ+t@o*{4v4b)Qy4)yhG-#hz;m=QY!HhUvcw?STB$Ig1{GukjDYV6N5fE*dsc_<<YFWn4zb)KsE>-cqBE(E9iiInx!oeB=u>nS3eZ;^4d{97-4gWeXB*HHsTLKW&+rZCLORbzL|wnDq3a2)(%p}ZG1A>lES^m^``9b>aR59IQO~38RL_rydOj@b`PXOl{e<ry;@wxW-<0ltWaed<@d)CV*U$~X^>~Bp#HWNgPdpU6%_>*GOc(hdrUP&T>kgT)QC3(s5bg*g6!L{V94E8N^$r8|k9DDdhNE*K7Og+B{*<aC?ek{9v$ZSCN|gc`QZaO;r(_n#gko?n<>w-SpGi>~@U4Is$jI&wOM9tB@xWJ5P7XhI5cL#?h&nFDFGPBxvjn6e=Hr{q36qi6;+L?mqcgPK9?))drc-wAa#c8D*r*TcWo}JlsvIfkAYos+&Ql}b25Q)tFML5CwtSW^IH4>N%-cR^OKQ+}1PN@+gIno5SS-$i%O%}>D;=lBqHg{H)6iwzK)LT|l(T}nRwIOwSPK}=iiEj?M(QnI(=*1^Oh+PZO2z9Z5jSk%;^!JzbyHbeCP@7D#@y_t_F@^uX+Pp;_KCQ5Q(TvcxSlWhCav&Gkr(pR5W4`p2WW_jQl+Q~j%G_dsp!LvIlYMDF8i+RyBZ1q!|zf0<O{e38j(gKQ$WVfb61~pFO8fQEPjrXxw&&q=R+-4J}~n(`x$sUte_cTK_qxFb|vz_x3aVZ`56ZZ0I7dM<eRlNl}@ErE>|nOf<>RbOlh%zAIq_TCTj-m_&DbZ7+5It(s1ynR~TJdr1$CkeSQ81SV!1Q?uGlf`UfQ7#R#YGQ=>C%U8B+R`pf}W!9dlMA;zPt$rnJpeoA&>EI7wMdc~(kYx;PyevC6CC^3C9HKQwby0_Nb2zBw9xA7Z5T>+>=AnZJQRMHS3&C)teSlm~?Pw&%XJpv-Y@cxc<2aL#qIb?)ypGFBguSaGv#QiNM_Q9`4Kd_{1^)GvhMgiq$0A1}CjBtHhpkznKyR%IhJN#Ra3W_0>t+iqdS)vjz!0(daFGID7!a=&;pi;C}l&&YJbP4z0B*EVVPZqKnaKFF-H&jo+OA$0yrB!25-$d~ra_2HumYHggcL%YL>NM7_b;g`nCHv30Hg{s($z@N@<Bj2l-m_--?@#}y%p{&c0(`Qk!6&m&9WBO|LfG%1zL+1EiX>~1!|2+Td*+8R&ab*~<(hLQLo9AvbK$(&!iop6mi&UAcK8>@j?xs~KXB~XeZA-J8tyx0Pv7t-b`Es4uh?E}J8peXZTa@%z{$(ofdBN(bR0K}<5-~MCBVNX!C!%zSQEZag1;c-qy#vP!#0a?*xzX!mVk(-c|XKqQ0w~ea{=kO7sW_Mfcqu*OHh%N;4~83EJk9lw!m+a;LkwS2sPeMwVeQ`?>`FN&q7_VN#9-xegOJu_RmW2-=XW7UrO+YB>E^EuKyb9d-q86vmd%X8;=J+bp3u<^>ELJ@M&J3jn_9nbo~+L>n+!RC*l17#K%qel@k0>sF>aZo@sLCMu-~Zkm*Q}wSvpyH7bP=95`wY1xd7lU_zoBkvNY=2@Wclu{cb(8~ggQRXZjUxhyw7*frGMS!8ix<wYx#qkcI`ID2C?DxS7GI*7nxlcoL#du45UV`TktRU)Eh<Lb=X>b3KT*y^<xqDP&OH3O+F?Y^1_ZEZ`kUNu<&e*w=s0RJ;Yxh=QwvndB}68%G?o>$p>VTM(y#h^6RfToX3jw)J{qjGs1QgK9;z%?N>LOZrxH7Vl?D=%5=8VjNuJ}Nh=wu`yZt_0*#>cg?QI8gC8AuMwDh30JQ;JCsjBU*jKrqK&`4I-7|sHsszvWVC-*#29Uaug|4=%6!a)<ar!>Jy7rTr}B;EsllEXcQ<Uc~LS@5QxW*8i-em4w?#Wq^UrwOs(28Aj6TlCoeSl^>Px62ZL(1{!)u;rRN6D>v4kW)9Ri2+JX#=UD+CBK=bRz;|m5;813*LEha}@h6MitM)C1#TW?4!;<^%ady>THNBBQPlNU=8{v-)aG<)1$1XKy8JODrB@bO`p!KYufXOP3u@sk%B>>7+&L@su#Et+MkIo6YJck4X*BV8tNT2X4n+}K2K47<Y)u>XUPqXpyn4xd`k%Q2P(sY#GnS=7r48wr&CEQku2q<BtJ)NrX)PhYok&lKqCQ2*LqZ#L_RWZd99$I_LIH`tcS23DOl5yZH(`l5O53&@nP<cRLBx-qslba#2@rU?sDIz8c(P0=oQxc!x+qkp@g%zIIF`L<%)&UM|@W!s7ayO*|!oIMxs1HR6s8D*Lt_p_qs4A>ISSssq@M;D8#Bo-nK3s-%tOU5P^3}{RSgR;#M;9cz1=BOE>cAeU8Q7S-CGy$KAt-mo#PzKNMAvqq6&aH1BhXtUnR0Z$LtQbp9cAJz2gH<;jNZL@%P!8?3MPVo|KDy+fE@Og!0AUmyu4LN-8qpg)m*k|FbHrTY8w@MK?-t>ZtJ=hhJ}vM=y89q#MdDv&K}+yd8;~4P+`-pMWaNZ0L0r;!jckaVX5;-Va1(iB>tbj`-N6;63eoNe#)XMw$GQs8SY194UmHflnszQRR%#o;C_LO2n?D$5@!)Qw!<l%dV>0H+`xBL@+1b6M&o|H>akx{@Ri@JI$#7fJW=vG(wso#75<NySr1t3ok<O>7eG=eziEyBE5rsmAo~Kss0x?5>Ez|5}pLF*N>xH|YpLO>^$h#7*xMyC)H^aOXxl)s|*m0g_f#NaZJcC4u<xOBxNTI0GS%JP>oFB^AtG*B@I(F_<1)pwDId2?VATxrS%zmHsxmC!(X6A10LJoFcX?_WGV19gsF%si#=HOWS$b1yN#+$Zbv~g4Y5hb5a8!E1x4|#_+4Fr3iM10r0cx`c~kNEyD))xrTlbC^|9$-_RNie|I@CEXA?5w1EJRqf7Dy6S;;MZZ#K-VDGVZwL*seNt))y+~W(F|ehi)jAhKasiLcnb?_fN0L&@=xA%J&UH;>;C!s&|pUuo%Yf1gpr}|q@#P8FuFU)cm-xyf{6%Kz&hL?(9sRRIJUwMLLHNgV;)BRH6eNsA~VsMtj&%xLE`PzYBM|g8kxdaC(Dd)ADG_RZRK>BWl5R{sW_65(X-}Mf2wCmo-@LQmT2v*sne$txuvJiech8ai19NYtiRQ>qRWq~+a{1!oX~(X#f{4Km7?A5rgAO7zb3(75&bs-ewPG)nYpzEzE6U`0IP_a@S7y~Gq8e5fcFxfNbtvCEf#YWe4Yh;((Gri1U~@%+#|r*Vd~Eb@ZaGA^#cX?Ln1sbz^NbT5ufXAd9HcA1rNCX;D@f?5347e@7?>M>$CB?=|k7wWd5gxp5IA$KLEA5dnEXk68urfLQ^=zU#<Llf_Z{g5{~TWVI*(qr^$EvUihDL<{hY=-APuA4iKZGm%#*rNUmY+9gb#r-Vnt7Y^><gdHs=8InZ;z)?n~zIizP(ylH{itwTDm(Z&aK28+^^(^DDDbp!_HEZ%a)ICh3R%z^|abI;}{BY`>5($cx1NL&L}WDxN2&Ah`YpqAH1@&*zfVG$2-3N6iq0Xr-8%@Vw6o`FTOYcxiqTgxH~mkDaBN+V=c%@!l~@sSN`lM-v3T7%PKQYmbDGobi;)*AG<b@vQy*XiY0Wzl_7iCuh6Kr~W(J~os$lsfYow6y-o*i<4g98C>(lw9__i6C9WT6c~={4zQzGbb4857*Bk@<Qoge**lzNt{P_!5V-D{B8;U0<08l!f%$~&%pXWe3X8kg<22>KIuUdk(^;S@z6-54YU*AK^!(n#?4O85%vj56=5BW7?JDQNO$bK^t_<Otu~l}VL>(#=8S7rIC+6JoV%^)IsV&5pW0~Bvh^3)s8gxmxzXk~The;ArmVKz)U!3~%{j#cbkKFt$-#t<GKLM7`OE)qOIpbnOVD!7dES^AW11hb1OB%F{vD!+S!)h9RA~ve;1bbw0aWw^LgaFq!XnE3m(-t;-DI*ET{;d-RyfWXO>wi#WRYQ|+hpQRa<g4!%Imp<Y`i0Ug&Y<NP^C{*`g-K|wu@B^YuxW23aW#=-k1;iyZoA9NKLPB<<7S+_B1os6lbc7z9o*Sp3YqXzE6U`z<ja=ev<@$23Av2IOw`t=-mC5SY>>iIa>eEiuHN{zE^@DfPU^dO8;*%=g~P0Red}Rymb)XBGED6fwN@230bsIQn)#^+!nIj-##h>HoU{tzhh6?_IE9Wtlt27%AW-@KWF+tZ#@yH*fAQLK0xrJ{ZjnCFZw(}MNEL-CBnffu4+PWmF~U|YN@2Y<(oN#LkKcUB)TB0D)g+)N<0}@OF?4SO1WC&#eel;l3t;gVYb7PkU8FYF}cB@QfhPoeU`O`3c+wj#$jtFm$TO<;uE`K;cCp{a5^&)uNf)*XhyBhoUm)P%VLcdbk=eqkZLn$Y?YCie(9RgGuKz!ljGa_+qw#iwj5JnWpu^?eyj@c-b?ZRHLN^l8gTqQ3H}@Ax+a{Rmf(Mo;Jq#PlM44&kMi7d>A647g722#f0_mFkl=rw1=ovkIeO^CCR8UuA6(FYE@JzoKAvR01S7(Uxc&^*{pLXPLPl>Ou87x44#j^qJZ#Ypa}+MYtVKWm*x8P2RhNG1KOM0)rw;-Om(!2H32y7|if`Yt=06(4!>>hLE}nO}A|K+i96fbXgAWyUvBZa`fe%ft6(smyT6v70mwLJPENO(%jC400VW}6T1izp8UP~`;Nbm#9r7iFWB>1DSx|zbk#<%wW1oI1O<Awf>68vGvp)~t>PQvn$MPzl1W#%pXQ<!f9u>W(F5GC74kYE+V2eN`mPAx|`CfZan#R3Z_VKhnc8Ix$MT4hNHO_x2zVwNz~#PM=0h6Ax0Z%&PG>GI@#(5boL8=HvMhTWO<*^v<lqNleML5H%MP|%gqf_V=3Twa9Bt2zpUdf&pk{oMsWLP?u%&?e*l63KhH%48CmU1-J<%((b!+@t826SC&wuD%gBO2)GxG+N8`#f(VnwFSxnWVI-5N=pRs&Tw}ml8z<o&$4Pe?+JJja@qYAgxcokRDpuu?oflg+h-1;-^0$%H0%&yrhygk|B_H(C!C>agQjyqL#Z%OZl_{iiNy|bN(IIWr3{;snUuM$+Z*WLKF?U`aLE)(m5eyw2_2X13@OgHCwY$%sd-(bEohV>KYr6Ucf@8No`~eSg1XAm;?Nmu$}){=>1F3#ywIAk0Gs+%dU^fs^t|;uYjQ=jciy}}S4F6(9D*GjkXaKl2asilVI#9qSdeBD7NiN|8KaXES+ZlPfIHxl$+@6ClJjV>C+oJAiq@iMWHPyYhp&4zn(<d69v;OED!bZX$_!72yXJ%-!PS;`_RaC5V|TS3yQ-5$GvxhLsvj2h;?+<&6yQInn&x3a|I8PlEWuWSK0e;)<6c%PK_ARCdbl0GAoYA7a~nW0f#WQUQ-$ONmy!BH8GIIyMA0Fj*+1g5;-hFNOfOeO_7ENR-M0Qf&)MtLK^3Qvv8JSs%fS%kR2GfGpi-%IK7Ed}1oJ^Y!*STv-OG6j39V8sQ%AJXa>%0aYD!D1>#tr4g{1D3Rvf9ZFRdBevo&ZjOPa|MagI)SCptHFM;7HdS+r-)n75-}q#oZ)HT7d+W$!k+evQD}fKC>?p$TE-0sCK5i`&@xwVda_r5W$&<a!TZ`rl9vBN>7bhMJ9-{d6b<6+}x$#E1ZqP$C426QfxT2hlB}RjGh}L4{nUI++aht?n!?t9UyW*CKfn>(99R+G^IefF?WQwnWO_RMr#s8WrXk>rPjryFN8N@$u#P{N{z_EsKiCZ4Hg}nCInsG)A@)S+w=%x;J+%+!(0#5BV}92`X)G!A>sFqL57#XV{0dq+s%>;sZT^T*;wWX?lIuo%O)1vJ||-6UjAO{XJ_dv4V@M&PyQhKU~#xvNP(Gb&dE;xumma#EVWiw!C9yd#$oCt>OzlkB`a*yq$U-zZYlMCxjdVfm1Ky_jJbmW~&6Hk|aPM>TN)8r!!H2KIjvn*iUV~0DW=?vG@U4{jir>{0OX>>}s|6|C;bwcK*UM&URd*zVy<6&5I>YKSm)ZSauX?SoVK|JBMFwvF8Hi%Oz@_>TA%5s67{;Pw!}QsUSiB(&Qbr<pT8Hc}?hx694amwc-N2mq>+l_hZL5dsa%&`_FFn@rDFFu&fDvK!QHHM92-jJ*(d*5+8{7{(@R?0s2UQ+^dFr50KGDCkvwurF}GWDXcO1B7R56d=qm(O*PDaFjXazQ&Q+TK|fR>oKo0n;v38w1X5rcMp8Mo(`NIsNF%qnj7si8`T49|spRAqe_<q_&Z%8in}=0u93H(&1`ErS?6h)`I=>XZ6ZNay78pm2An7;Ccj4%|t?Og8ElUS@-mh^(c_irM+7@js$JT9G8$o>&Cl3=HU;=y}h51#4eR#|?<h$a6ezRGnI!D8^q~cbhz9*<VR&XwP!PT^X*WZzGBfZ<^gt`x}&z9W^g-(sEschDf=;cFWyT<(scvh)W%aolvYtD4UV`f!8L$Z@MX`S`gHO{C@AF%p82E9sCTvD#BNmoXqhV*pz@EL2W;Ax(E&c_PtE}Da;h(DQUWvR){U7-@4OOysW8~-l)^1>{oa5^9VE{xEc2J|4Ej{@|;?&iHosgK{nUb$x9FG}$HU~e9=4g~%r@QoE~V{}E}|C)Q~NwP9f{$KI1E6cV0_J7SrM63a>fW4bb^VkGiqUA-q<q(_~>VAnvPfyD_B}x>L^QQenH<x2dwNjzi+cL?Z1;e&gBvYu>GT1ph3Z^co%(7|~i$Snu*xl3T>#J$?VD|j_3}=h9X*!Dj@rC0)y<MA|zkX{@pU@f&>f{M$er!j=nliD(%z5XH+H}>yLC@%fZ{a{{!z$ir6fGW+YA?{zO>Ot2V7bxJC@TN^6rG6cw_<cfC8koT6b4;`F3c%a8W}6&fUFL%;H+BBBDqq<ArB=>rz2$PvOrc5Z-N0j{F(obIHGrGl=NGW$U{^jADa0S^DBUBDg1y0e{kkb3g^JekKtDV{vMV0L+!+GrBE90Gt)(CTaNHwD6>cr2b}J!+LCIWMyrAm%5rwT7%ZnWdbL`uh3~9AT0}EFCHI1rQ!bMp@U)flf%Z~(;q-*R6>s`RYD)z?ew}AT=med+0`xaVGJe9nI>0Xf@8DO9^VCfKD?Gn*3Od{ORmG+M8sEMh+Y(>BMdIG`5`Oo-C1Bm#!qXV#DOjNnMxs+GJ#l|Rf>J9aKo6iM^Z^O_=nRF{-#JR}Pdr~2pE!=%BH@Wg?iZeT9WTMJa;;CqkplMb5=l6OE~h)Mt_GdOk$&mf5FiO%#9{%Ic^f1lOF8YZ%Rg+PIG7~hV2~^>aQnJK8bQuVW)4*sb;iqJTWo%rTw@D5Olqisb4a7o`gA$Y%7b8Zl?xXP)lNHpd6^GtJz#~xJ~lVLe954(@7%1>hy;EIA*)KT8-Ov-LS*r8V$vA*{{W+#ccZhsUr}8AZ(}A%0?1?pIR6IdlsU|_Q0b$&T?JJWt;$4-3doWNxu{O4J|SDK9JGE!{5Q5(CF+PQu0yA#YHpp)BvZ>3DvVCToI;~hVFhPOiJ<`mqnunTL$1zlUo>ZrO^?Q-u)^D{*4Z^#MX>m%g$v|*owb<Jbj}H<Wf<e&lwSwAQ=`f>z5Bw8dhD@A6dRl~H&R@k?i%uX3xU9RuO6Y8#}>0AUrZP3OCinVu+CvXZOcKfD9!BSATcUI*MLU-HG$WkC%h2ha&&Mj(J4u|8)9kLdoIN9+^i`ZKY~AhWt9q6WzZ-&l}hi|<zz5n!?6OAtF$^fSc*op4#9bMyKDaWJEnVVW)jvo%6VV95L|iei6@pEakEGkUEOjBb(5?-(h4g#%UFbdiu!3<A--ciPc3^AXz)`Sgu4$a81e2i@ta)Z?n{|R=(<fz`UcvFz65Vg(P|yUcu!Fi963VVJMkT|6Tw!fV11lOSsN!CmrZe6jT($#7K|W%v;O0`OBSuz6=)$Vu%cXERZDMLJ*KC&fbdm0bBNsvGxYe6u*_vi8@51bDW<6+i3}>Nt>V}!nN3>o@5)h?S|!)(?diDBOoUOXQ5vkaOgsRrJ`uAj8K;ng{RX8<qSRc_6|o{Yi#^@FUOsDMIqd1|@uW%)ok2}BagMV`inDF{=Bz$uGWwLMwQHu_Hg|q%{g$j?2rb2-RJ=1CP@4>*Cbp+}J8uR{=r4!#ZVQC6(ZTd=gHJhxA!$Oa{YUvON8^Y5Bbb2pSE4|*+@P}yhW;dsWJ;M#A;T&l2{efr=ype8O35hU{#41S)2oGRv&n5Gt}>dAwI_W|;v8At9yX6n`i`UtB$3iY>?N{@vFAfnZUy*B9PF5c(}NCSIk_&u_0s(hF&7DNsCTa>F^vd6C}vgZ{lt<`I9QVHRMzV6VJ~oUT8IWJ4S!bNbZBQu+EF<>Te`sAJsbefR_C!gL!4acGR6Bc8l~DCauqY7kK%45OJu5V&|mKHXcdNm<Ld8e9Z{FTZwq+juxwN_b>)WPU6E2pD}!sJnP@HPZ8A95=8Rc^zonI($zy7}Z&^jWiy+Kp;=3DQUqB;kC+Ef7jspr^Hd^HuSM#{qS5&%p%^zBx?mnS6T=pWRE#e8Jp`?lwmMEGjZyKArbh>9-?}CdKwxf>qoxzdr7)lM!3;Bk-qlDA+eRL$<;z)j)k>JGlp>XhhPHNt*lb{bKMJP^@e1Qmk@-&h!2!bE-B+VDtAp==CB46;)M9oSSd`3tWeD0spS$6thM}yM^`F|-(@Xskf{CXon(4=a)g#T0H4XSh`Lm)z*KCO9gL4y9J$rs{@iO_qO3ea9MmJ)9tBWEQ_eJCaP{bE*M=;aNmmjjy`cp%&(-Tgb}m6>`2E{$AVfX^Di-j?T@*ITfF=anD2-hvH0|Hcv5XJhr;hps-7Zc=EJD0!fxN#6q!^wA9@TD8u6AH9ZaP<!Ob$yWnpO{yRtLViz}<_@}ujfhB@>=dDnjRg{Fdpmk<P7saGRDZ7D<LW+PvLj>vp*Cm_=Dd2uZiuu8Wbz+rcw9>@^^WI3CY&o{s{)G)AQzr1X3Taf6PDD49qT%sMJG~Poq#FDiSjlt&WhF%dQPGMs09iLFW!PVn}dqUWJ@NnHNQ?O1bicbDP(Cu3&|R?FD@~R!c(+hfET8Q;%y7p=aDz-u$4=eqIY;Q>FOw(u(iF*JG3;}v2!xHz=5sR{`$di(S?*|-s4Nch6cnLBPbNkd)Rny+JVAo#!<;6J7W%c&oERs%(;{ca%QG<luuiP`H`yzvkqyJ#QWxkJ;QxTjLHkra=Sm_@RPzU#Bc~Zfyy$8!k1Nw|4OxzDI6CTd)inrFDq<AB>Fn!cB-)&5=Ar!C2BPvjAX!Kxw?8ih5lgQp7lzr3J%|4jZrO%R(PvQ>#{hKyj#V}vCcJ9@wWMQ-14zWlax-*741>W*toa2w0-^6OAzWDOByihN9kDioKbJ0=1q=o?RA#CaMB!}d3gq*KZDOyBh*aOBspxbZmsAvRy^2vk=9w|9X;1l-H}0@Emx4@PC8>N^mu}U+vh4=;1aW(DWZGP?NTGTMy-~^5?0Z3RGw!`1l=Z96V}9vL8BZ6@tcKBS-xi=h4S4YZE0y~?2J_<gf<vUP+9M<fIqzP=Id`<W6oO}6`!A?=+K(o19Ew+Z{C=<yPamF5qb*Eh*@*8s+H8=TFIa}A4v=wrCOm>-fyY4+hkfDAkJ~7sP=_`Q^|2^8FIJR-1*)>?>URJ-Ml{JvL~ZnGgbxB3@4Y3TzCC-bBslbWn^w=YE7blz+PTjTyxFJ8Y)b!&GmQX=WpIwg2O?H4TnDuQ7K|}H(WtnskTay<oS?-6?jZB!Je;!$U`QF^o1lbxnMMd<TC8(>hkcJkjEOd0%EXlhnm|t>Fi)yYnG&=V$S;(O#5R&N6c;KvI{nD&FZ3B>TM95=xnbF(f=t;s9u6TloLG`g1-bk=x6Afs6%ju+YC7+Ppmq%IwnN&<C4G9AWN*nQB_7lFEVBB$<1#AL*`>SdDfCo1&iKfmp=n><Gh03?F6ubw;6e-F%b@r6-p~Lo)YinLw1Exskf#A_E5m+%(R6f{Yh6L<m7{PrCy=a8$1@H(`&V6yV9BAI5`c0U`y%k6zJW|h|nu3y#n+huK;BUWfJu9!N$Fxqkez@eeit>1>UsYd$5zl@RvaRe->n&cfbk4Edlea>@tkIzyQT8cJN2#C1oXDToxBMHp67pV_znxp&4jaBeOV-Di-ozYHnJwSe+YPUX0J{j<{1!e?cGT13mG=l3H#eC$c(W$%bpuMAhp~W-L}00-fv4_e9Jbr%*x~P}R1y{yOBTJr<Iu#+dIMi)2pSb8-gtjc)4o8N!uVuoySn<8Hm%@33S#6Ts%#Bje9HT$!9Zkd1`Q=1jmJw<JfFW|M0-ZC;liKXtGrH(&cuZk`sK>6ASpF)uqxV&3J`a}aDRRE1?j&5XRoWl*uKjPCP3N>0AKvSa5jzF3?%b*Pz*=ex!tt~raBFCKG>`FI5D0uG_waF#20rqe>fz$Vpv#K8i*=uXGiEf>o!;neU#t6k-f7}LS!m15b9<!bq~V(y3$Uwl;;jxAX<VmE}HDv!_8)twrSMmC;ULw%EDAWKMi7s%2em8IW*@fm;;48BcPv`{FCmv3j%6wc1N`*G@TSU?_Ip$F+sJm?uuz+9bZR)~+VVnW_qtR==vVuIwTt6K1*$+APQ*Qj(PhXa|^U@4)}kTk3{O@q>tAPiH=NhuW~FdwA)NK_imL;T?G=+Z!FmEN!_WNw569VOr7qIqt;T}LAaLtKa)#xl|NcuV8}h0~;SY%(D52~W_uJSKW7->04mg;W21OsqRx)r8YoJ|@iaolU4tf<8E}*~jw|^xo41XfNTP)bnF-`d_mTr3Am9tTB^%c|(F9AZye`_%7<7j*0uPR#Cr}!X=900(=%_y)Dl*ueai{OTwdhy%nEb5<boAv+;WFi0k0%O*W}CN<4XBRg=aCBw8L7ciJLYkJHMlCz#jidYsw4ko7n>wD9UVsdsoMJs;{2EGVC$XACrU62?f*3eV0NNRmr^6}q-l)Eem6NZF@S$Pz;<YniGODjsqwvRM{t8X-Pz0)WhDan}m4`w+=>TBTiYis=GqCN{7jRoJ$&Jvx{PjF0zO1sN<Ag5I`ZVE%#;r`B&nk^bqtJ{t8aR9d$m0OS-apyXY^dDSeOYoZ?eNX%R390dt`(aNpF;EzX2ex+QNox8RgYqQ7<)uC{26*g<CA)_VELOx+qXcU}5@6CqoS{Cod2$CjdkEgR7kzpAS=+K#Cx}ZQ{ar=rYKa?vD1{V$n=8gATqzUP33kDY~8ntUZmdyB?%{g<M*<@42)~sFVv8GY9e{q9u4{Rg0l2c|0-Bfy43-b}q`(z}zPJ%xuN;8GiIVQmGg;ny+`;`*>emG5(XfGqcIpFI!)n0;ebkJ2C!WMdwqhvX3!zUO0aM<6}P+nwrwVquWPK4}E2W!pvO?Iu?sMUM8JnV-q#o|eWLaTD5;~{-87<5=|3biX>H~4%Wt<fgWVZArUyCQ**6WQX?sD}4?!?2`w(Td!V$8JEOqRdt;hq7^VB+xk&R`VWv*r=5Gy36sgj!-D0fNY}Qn3&tqI}ZLAk#DelB+CzH988M_-ysHjIW{h=EQ<>jN@0<&usyLM5K;<TkGG|A5o=M#Dp^Y+>Qg9vv6MyOFdLk>p!2sy!`Xn^7z?YBBjSKKNzEx`jzHYbr_6y`IJIg6;E@dYLKU!yzEoOQ-hImPIa3tHa-5^R9169$5+|S6m*21^VaRAO3fKa^WN)an=i-5>Gls~@CPD`t`;DzpqX^fDaL}$H2}(y^fZjV_f>MpKQQXzAtfdd71iv3v?lyaQL+a(gswVU~3HnHc$c`EG$UVSk62HZX2Z3u)tPu7?*{lwQ6q<@=PN)$`5b)B;TAPMr1`l<_okMd2fqce=`HI~Z;jI>rJSCTVD^YJphfkY#!Y<2hf9HxQ)crlKMAT|=LuiqfDLs{_ufHG4!x}!kVs$K5OuK_-q|<ubCbPj9weejMgHa7hp5cl3+~u)=Rj+e6)Hb!=5V66EJ)=<#bA-}E`F*V5$I>;H0#q+SAF4=DQY)uWQY*iXoDoU<E_@aEU43vCal=1t7Re<K6=s;|p~gvdMRd%>MH3huMW@X!3;Mtrb6PB3#Hke28<QzjN^X&Ik$KOFfuZiG)@5}BpiZRCMG9R$<teh=9AvtQ>xrH!r=W1C77K@wVyKXWxLG572lY*TQ@6!!l|g(N=^72?Pd)48Eb2S|9ApUO0y?h+`Rqos)q#>L=XK$(vp;rBZ2Z(A#2r~zJhJX6c%}Gs;Ldb|H<U1|Vm504NXRT5;UUEZC!O$$9HZ7?7O=wO22QBe7PkT7OC^+~ff1IIb|#0sTAMm&a+{Sxx>{zV#R;U;85OJ&TiQM8ikC1)2Gt8ronKaeJ>s+RZY!3vT%>!9&z*ACZg9)bJI|(2UH-f4cknIMi};BbTsmm)v>PobMHtb0?ipM8@zaJ#Zli*Bql;koU<6KuruDrRQgGARYxv-Fu@kjSvDjPYZWpIf%Vjd9Mdf2{QJ=@dVPqofT`TFOaTjmJdc85=GGUpW9L?pMH{NU1YOMjKIUDi@G+?p{=JxJ^?cHe<pX~OBQD*KU*rZDED#MxEs{t=P*%>!ooSiof%O&?4?Bf&F$;8}Jw$qmwPx_)ths6Q;FO?1NpBgQ#>PU?y%PXqs`8~l}DA5<@t0CxJJS_}%!(~WqBFEOEWbZ58{#GJ;CIrJxikUJ<QlVWF$InZsm2jqlyRxXGxU@^tt{IUBrsn(BpEKcSxzeihhYNE`ep&q#?8whGX6A1>xr;4tn8?QFRsWc?I5d6R&l#BWiDP=ZP=0Dd8PzsVW~fc0r<9TNN9ZoamW`VVX`3S1ji4a-U{qQ8`L>K}U|}gazowA+=JZs!^WANp{p}+hY)$yP?BVe>ak*mY9^=$_G}IpS40Pn?KoK_f8DGvU>{9p>?%!A&TUQ`jk*<{zEb6p$h7P2lg?N)-0UMNK3UOP>KU0`A(?WOX-q*V<34x;50ZA@w)5N@80~lG`i&`~AV3w#cm`}S<q@gkuX_*34rmwxztIfM&H(TST@inmfx_evw?aV;Xn?T6o(Shyrt)HKn$iXIBN7nk0D)Uiy+Jd^)*9MR61?tK$gEO#uG()L_y-=)h3K;p9)!riFun&s<wbI(tu80HkJN2wK67m+!)*V)?(<v=lmnNEX26;KE4e$lnKd8gVU4Olj!8g_ql_t_&8@ix=t;rAbH>?l9mab7g)U|!m>PmyOrD2qZ>4_MLk2n#7m3CTB&e_mzhvPX%w~tJ0s##e!KDK=@R*P7`JJosfkys^YVp-1FhW8KdJg2Ys+~bA@;Ir?%okN|4Mcdm`E0>HU3e($aJtwbi7xoUJ1@Lb8#e;#_CsaX-8O43%%plnJQ-6*1ge}N+vgc2D|KVS`vcgd=#$*hAW2E>caTgML5qfHC?j9Gm$k1a2q{Z+&T@0_F=AuRxR$CL3-8_pN#ifJ2L(01XZC+e9)F)uWQ-5e|j2x+!3Y0Y}B|?Fq*NXxji|~GHdaUf~7+6>?EcD8d!WaBPdC_o}ukVC1-=7HBG(NQjPHpfwDg{5m3{GTv7cdi7J~!mpDhaZ%@3}_z-8Yb=SPE9HA~;wi+d%)mFb`x9^B$W^gFr`j1PAAFNbPUWXu}#-WmM+-VK2Nf6Sv2`a+QoM4fA+$+xpS2bu|u!M>^IoW!ZVB8?(b9Z;T4C%BgWW7xX$SIWI<iDApB<b_R`3o!X-W_Zmgr{;^Vca=<%K)fu)84zFut=)N`b+fw`CM1N;v-&d%HN@TCTa4<7#;T8K>HxISC`YRmTRd#HWZDbM4PH?yB(QjabSt{k9LcgqcPxV;6dUgP*5&VJxV*J3bSMXt?@nIDf5eYh;jf1r4i3RWmP)34KQqyiBoJ7wW>kn8RqkQkOiW775PZ=0kkw%17ZVlLQ1?!8O((O=<k~zyc`#?D2d?%Sj`0zFIpQ#Pe{sozdZRK=-(33!Bk51`O8*Lht8Hu`jI->?#0L^vB8z;z+lL|5<t2iK(goyzX&#d4S1g$2<y&T<NA#W&8m__q@CnK;i#uIcQg;E~(^Tmi=hxM6uU&nmVgzV7qqsuo%;56J=|3<sB5Y-@sJsFG_92j$^INqP^@wsAAi_)diyWm8ep1Jb^Mjs@>cnEuXkLg={-FAM{v1>Z(-*QB4@nsW*<Z#s0+fB|e_5g1mrf2;y%Nk`^EU9riXMX6h8zE&|9g062$>O3O-NMB>b7_|nj_C<ljfIK!)b39%fa#F>%JkR;7hE~*$&gx0PUK1mR$ui{t3~}->AXYXcm()M&i4Q&kX<TryM+oom3MN|hcY^UAcoo0Py~(wW79)Z@zSbx7ALv`ky^xr**Uv9OMNVyiB^f_Gg#KUHP(h@9qC}32Tlv97|rpaLSk-@HMK5T7|S`pxbXvJQy`x$Mf(>ex>0Y|l};q=;bp<<Fgnpa*I(=O=Dgl2(Sk+5UxgoRj4ByFt|4(nakj!(l8uc5X^taDH8r%nXa<E5>EAHYPtFYrd4f))QYs^%aG7^%tdm(7UJJ|h?i}EAE~xRD6TCAQQA2?vh4+`&o;4?X%+{r)cux>Ka*NWf)VpC!JLgPB97)U%EY1yX>*-Dn#hiUzF?+<;wsI^*qO>PqOb^jhCZR@$;%Hy3?kM5?>BCcTakucBct5O7xqxO(&JlMFe*)c9e^k8w*sSZHrPnV)=hhF1yPb3N`i0{47scyO)DMsy@NkOJYw&gx*||^8iGo@(E1WH&7{v}7)()C30olP=<A!xg1s*v=FGTs3^`GcnO8DUj=%Ye@Cj|NsR+9m<g$Re72~#1;n|P~YDWWAyUwtIl5kdBNHE8uJjyF0CaW&XfSeKgdAg|NlfgkC!InB0UA1LfB?@7hd9+MA*$Yee)+h2A>`>j5|K`l4QwE>sKmJieY{3wCoNDz|InWlyATCr7AQ`O9ini?<?wpPInd`wi+LJ<xAeyeK$b}ZQ(W~5Na0=jS#HsVD53X2>BOYVoGh<!ej6Hr7}hsB2c-I>}bMs4A?EJBM>vLk8@BCk<qRp@kCpEY7fSzw#q6GcXa!X(rBkkevK2g*fXNu{jCEAv2tlPHIl0PaT6$--Dvc;ZdKaU=>dD!k%q?6Bi6;y(v;ow!q$W>3<f<4}%A_Mol}$?NZ-wqBIH?y^e=CxSDt!7taG2fr)AoYqqKKgI`|E8+7;U<1i{X}>>BnsEOd=11_`H}LM$s?>BryoD<b)wneo$M#e(r1M!J)$HVP{Nt!S=^q=9xQvw^*g_WY`skX+8oc*c*bee`sY6&x<waKkybAq4Na2^+1vpRPfG7N7-Ff7GDxa6aPF{K)d+Bctz`SOj0IsOu7e@r?BD>40mKK_>bNSS4XNM6*I6n_`d4SD0jrY4_w)$pty}x#NZ#qCI4Wvnro|y#m3(N^UQj1PDvdh_ULs!V<tHd60MCJodW!#<^M(M}haVxsMzS&>HbEOV3(VXZvfMJE4&Ul)btQXErZ#V*=H5+^P?8L&z1^-ak=+}7ZQ|7o6n-c+7+J~_r8Mj6~a<u{>1N`m=tixzu-!ru$%(D5x0gy3^O<_`LA(umGb$ek{Q+xG(mpPR5Itrb!P$i(Zs#Siq&I8GE-V+|q7RHmXS-z06=)gqfw5od{C6h||{3)P8F_S=F2cA$GrbTt%a<VPO9ySLxjbcqKEecbtF%*X^F*j^>iv?X7D4Q5kQCrj_gHtXc`(^RMW>O$xJ|QAEI0(lHneB43O6w>(+=RUzFAQD^^#B#7aKdLVbWtj7Dz#sw_n2{n5;2kZ2qHk1+F*_APtbK7kuH;X^5SD?1N<7EL83}PA3u;Dj>E}tbJFRND8|{jSdkb>r$-ZsQGg`i$sGKC4e^f#Bp*RRtGslHDjiiwrNO@%d;P)Hi^ar!U*uSvDoqs%HX61(nK>9!J>Tsxg*|db!sQxB1u_P;jx)JpI;~e@3>ge5IQ7V=Hn)Y715Tq)r_i=J9UVcnLIJ_1J!Etb#2r3}hqV@;57NxYnYHSIeyz!4wfDs1-B749Y5f76HRr@|m(c^M0AQUxKHxTn>@dbQSW#HO_riH)LE@Q}Y@k<&x5w9LtCeUg!D*r_T)=k}Zn53mevAF4?3&!(?ApT3_OEq*-F|a%S>eaU(I2<(#rN(-laEe*2mYIUbpGDGd+YB%3fAlu(BWUkhZ@!lFBw04c^^Jh`XHYrrwPH;r^KspJ}Cam;mgPI_WJAWBc%_LaJ>q@U~mg$l2~yC|1GlmRWfw!a&9#vT!kF1bQN=4y*m5q{+6rzxx>ddulCKHj&GhJYgw6PGDWB#Z$*bcU*s0i`Ws~RN|22Kg*6SqIs_XIGD+bys3-Y(-8?5NjxUM(L#3DtmI<;(Ptsd|J$%fCpP!z-;nJPqKyu5@o$I2}HQSHb1T@UN3ccyY-iXJ<f+B_K0vXpK=q=1~rFpcssM~;8nckc5;def=H~7`G*Fl2c5zcas2`-C5SXNBzEZJ*XBd326u`UZ0e;7s~ETJZ?h&Hf=nu`Sk4hxHVv*{XaE|Mc_Imc?P>Y<4Mh8hL(rea()9fAZc`~*XE$%xj1->KomSV5C2=JmBsJvQ`Kb@}$PIX#v}mG({jhH_`s7)$rX5~@t4XqdCP479%t*iH)A4%JBPR?g8>RfYPI6|$STRxFl^67r=IJty006~ZOR2v~8OfGtI~3VuIeYb$42twl35;U^^)>`zi`A!tRh#bX*6KL|GG<ON*2blBKiX~A{lfT7ei3)f8*dips+pMsSt3c^_hnAwm8eTw^e^<J+2a2I}akp19Vc911!+&m9=P6>C8)oPY_EyTL%ji}HyGsv>r*})I=FvDt)1-=Ns2R1ZG*1ixuLy`cthK4UmAVmXoQ6hnnEgc|+RiTnQBM2qFn2aN2PXWwpMGCdd#UpSFe?{%>1n)9bdmzs9`+SKHLx>hE!mrfr!SB+wqGtSYu%(wV_roV5_%RPr{Emj*(NH<sTgf|0=oio@oQDE^Tkx4cyA|@l592gLb?pdSK@Nq@0iI2bd?NjO$RGaA|E#;^r~K)gG)NEHIsP7cE%P(uJ^pXQFY;lC8sC7O;0fXRX>h6HwMty!uqnvrQ}5OPB0Y{1^*2oQzaH`YD0&HXP%oN}r=ZkOhjpH;+cuZO`=5sY$Xti}m~RT+_B7n_P1_W`2&sK>r2zbv#VgeF2+UlMpT}oIR(}OKCs0V)fqD>Zolp%Dci{`xULhW9XBX=B3VHLeJ0Y(NOMz}&^6>@mb0oQ;F`pxBk;#MO(R2rg!#yk7?cIL4L9a%v&gDr3prk)^#$?})sXWW27VPMXFIy6}w_h=}>Y`-{jw^4te4Q^Jw!mR{7JD}7<&-WAKZmjIw4R~09S+P|`7%E~Fg#vbH<4AT!t>`3*t~g+!|g-CEf@4-+`jtMfyq;*63Cj3y1Tmpu<6`6{TG}#`g5EboQx#0ookQDu_R020{`sC5LZn#ej@-&&OoCECM~!T!znm}u=P~@u;5BIN*|y?1M^NBK`1xfK0E|VuD17eF3ANvup?D2S0{Xdwg5&dPa&q&YS~DlD``h;YEFD)Ng873w9Drybfv?6;h-^;i(-HOvBva@k-~JRRzI)Uvn-23wXiehbt>HogC$stTGDYB{05yfS@D*~_{y>ZoJ!+QBn-Nc*PC>4i4~It;gmas9)q|VWN(>;hKHpP%UcxeMbS_f567>KMv=O_uCTf=gFhn+_7sbQp$|sbJ?Mk;sHAw&UqS0FX0|qSL{!Hqn(-wO9nq7L7NS$7U9Hg^2<0AB;i&6P4|TMV7zNA*y~I9MT?n}lzsKfOBOM2aDnrH)vz}bd?W<*-aCT_i2D>_(ZIiX?!VDDAJXTm82aEO{A#)@Tt5JN#4tKUcgq;bu-hq*$ZT@_%9{Ec>U3U0Hfl_zZv$39lJAo`Njm@OBY20y}KOYO3tf^9eBC(2hSNxv-&Pco~<ceXlORa&WgI0|<X$!T*d2^s^wCL>VbXY49Z*P@HlcshnUr9$IR&$N~Bg(^^<7a-#uE4LuN|!46?WHZk?<o*ZsUrTKkB~`lh{6&U4;U0CU$K!e63+QWw~rj#&a&ZwwcWuUSHG&tjb<W4aM)&KtS!9A9|=#*&8+&&))FThIr-WZD?YuY414xY{oK^Vo;4MYOD;KMVqy>E)VRdrGdB$E8qTa72cOhr3EkRT$t<iEV5@p85=$2>U+F&nsufGFI<de1#H*JqzG_!rwSD8BIb-K;>L9ab&Yq3!uqwMj89A4D6?5#rJe#=X=ORErN;Kc35X!Lh_(>2L@$kuNk^D-Uc+w=@d<4}?iJB!6g^ML>7DyD<pYYhR4sl2e0gbP(-`Bk;&LLMRr8BC00f!N<*Ln?hr&gwMs5!8?+K>w0`B}A5<uAgKo57sb4W~rC-k`g|hiZfF1|JUp4Y}hpW<NQAwGCRJr{Jz6wF;}DSkR+{f_En}b|so`4niKb@G_WfTPhfh!J1lM80Jp_ewFnUT8(j2KfURuJBV*UgQarp4|5lCxG<h6jKG8}jK?A+l#IpO5aeD~4Q0oY$+0XPveDBOkJq~5Nn+uXu*+>9%uAx{VK(pUTm@d<`|olJcxMT&{fb^w2v;r8e&t+g>T|9z;&<xjqq7d5QojHZyBV4JINFC#Ao+~}#fQ)PXs$;lM}qP-VcTyFew{&E><hU4aOj6DXp7`Mki>M8Q$I@9Vq|Suw@^DY<t$B<H28#5)IAyL=nr#d1djfg3rByL;pmS=^OR?vt>3;byM9@Z`c%Liey1G04kuEPImDa>E4gVUr{)kAKMO|>lkAH^DCEa$M@*X?uv3S{7IQ~m!Bz?QOV--|tL{wTqpHsSf6q+zb+Yd}ArNHW3<!#{h@w)ofQSnSwN*f?))lp@f9rxvq0qjqMGD$t#2qDVX<7vl5W^A(D4;Qr$s{ugBn&f|B=i5CXKs=~u*LWNzwhV$GyKln+`0GMbI<d8p7Wf&?2>qTf0E)yjUSvkDldOT@*U~<$t=7TX3I%S&0}LP6%vnKzI4b%Ib+i&4ZS2TAtCOP;gd2h%*nYh?b4y+<KpAv@^c0bONlQn$;>P%jZYaiFh@MB@6mxcQO}E?rK?4H@z9=@n38~}O@$+9GnKHQ^+UtMzY5E{ESGJ(Mu*LrI{Gq;rQc;GB~#1ttd^8P*Nh3D9zhLAO=K&T{ELU@56Oad6NdGfI<^pYTz_%IZ=ViHN$C64tm`fs+;?bkLQ?64mk-V!Kf15=fyY9VY^8Oht{y;3Q{m9kjD-FpCJ!EV-N=Zi1Ld9a!Nn`Yl1pR%C>He`-dleU*zJ*{dP_ZqoHL3((ETApM5Na?ko%&rQ!`VQ1&3cnO%J&!gi*lbZXPvmGK0qR=mm&U5m6yIX+<;-Tf;+tAM!#-On!EHA6sgPEu%C!KHEAX{GySCV{+2RW<?FQ<tAqjj47Qv?6UOH1y}rFbpNu9%)Ttp6CIry6`fdmalwG8g%?|jCyq&r42zD4PR+@kG&?^jj=fk%=yHz2&hii0`7Y4ruWNkaqti-)R(uOu@GWSyHyN=Ik8SE+uI`8>BhO~NC**GHy&;nxX6?6hS^I57VR~Y5LRdm#SZH!t|FER)b>I4x73P*@&$8ZS{h{@TiroN)#)XVlv3*M}8>J?y9XX=|E5KO>T~IJSKQgZ{zIfr~!K=RwUohknDvTGa^Z^NaCkfr|!d|;AmMPu4P=*&MG<cZW9MW~Eicg=EuAZJmhs337v()CNuw&)ZVhOl%sM>7hm!~J`c)r7)wmU3&W;{%w4aM7Du1be@RjWI?-X2JWCa-JDP<4^&`f!N4$gk%kJffN{-^Igzl69t@(XCeO6ug&NS$`4Fu|IQb+tARSl<ChXd1hE3eRY!-Op;bNV;V8_XD*L%ZK&SnrnpRP4Cxvfs&43d$I}19?`)g>>tAzSDc5-e*DWk&Gn~*+^+gxmMms{g)~RXJ0@q2(44o&8#;A~1G}6<xN$%gPoa_>xrpsKjzbeo%qnD7<n>j7%JFKKMw_jOyXhB)Ok|BNiWc9f$D>QZ7-n5*w?BoTRSt;4t-AG%Ink(_GB0m?fBeAh?bSPW#s8u0d%R*IU^r{CeGp!#7T7}=W=oXYPnW0p~zSx$BkG9>TF1=p$QSW|sKqYlG=(>d2lS&$XM4Cg53s`^rDm+fBl%=CZ6H62mE&|?Xpd(oO0wcSPT5_)C>%WTYWC^UslxtZt$}(qM=jY?5(>XEZyJN>+)7NSlHFHQ>9{ae3*|Jj83lb5#En8JwG`$#ak4vU=$;eql^NMU-k)4u}&qC!KB#g4WGNx<e=vhMtUw;vea<c}Fm`nF^DV^{``={qzFwmAfWI$HelF_q<44$Jem_2AX7Yw>2BW+0kjNA(b#-|J^&C+#6%Z+M=<v8uL$Yg@<%p4UMqhAzstdi67RbRaTTc6E6N0uA=X62R!L+AD&%RJ*Xi(R+(UK`XP_rome^u<|O1<F!lv6tjz_3M|FQ^NHFEMtt%tr6@dZd_}&T(MH+J9oy#gvG?<<V0U>8FNQ`er|M>vL*ded&pd0Z;cFGA7}@o`D;e;cVqH%qhdniY?d*Fzf4N7L`CNo>bmei%Vf36YNM4k*}Nl7TgcE7U8?I_>vHeN8W9&2nwHRYyw44B#1gF%5-d|oewY)R5SyDFJ-={iatezpWar28{0A&WMw>NG-j7B{3KKEK|522l5E?OqrM^OjS&A|*m~wHREio&(|95nrOt*|z|H15XT_ZGSjjJC$qMpcmBYe4Kd|-~ZezS4vUSbZHbfyib1pViVK98u!^VVC&y;8F1&XV<9m2DZxT;Mm^qg(eZm@7W(68}$qzmw8GepFGP5ea=WrddV~y)ZGYPjQ;9Y`C^j+!aqQ#Or;Wt}W~v)EQh7=sJ_~<2RYZ@>Id7oUEbwEXXr58GCI>PmHIJDa|r6eQ;sH@Z7Y4eTs(X45MeHpipIH<`$Etsg?z5t>u`sjF$v@R%M=f&p5Js2gFav&nwPPXN%GS$(K;&DNKzmu`FPwu1ZZIuCy^jQc{zo24s0iO}6Y13rRUJFhr$TEf0N1kCQbfS%#{CmXk6*Juua!r!&W_40m^(@c+*$J2rwfWOGt8vMkUiDW0)umaO50WfxggRzfU2Nkfy<V<M7ck~5McRBU8SVrEK8N#?MU%<R~x#7Np(wp+@K?^*k^2fA@BwE#UHghz}Wke#YRZlSTtk~_@Wzp!-7h<v&_6SBvRC5`h`g-W(utY?>8D_a7^S>{FeDG0qOV$c<;qHI`Z$+!ajE=B(Ftd{nk=FzMmJ-H=ls^iq2IgEOLnXcokT3jt@p%$wJkML%gX$hwrcv#o*f&ru@CB8c?0~s}+2=mirJRsFR`ez}Z+2|8z9Tu8U+K;}$tfH7c#S`=6`o-s!V3;OP?Hp*0rXwsdIwCURf$u~_78Mi>%1zMPO6N`@t!gQOel0y4K*ma$9DH`rD693-+b*;gUEEJ)q}hrRGBc)hwT~P+Z03Z-VRTIArDogW3Imp6fhu6VqdDD@USL(zLsUW8NLfQgv)p<uEKmD7&r3?WTfc?zwvi^|`{qrF%%mqfEJ?VZS`7Cu9C1(f4-;Z75wQajdSab@?pUR^jOjTu){+~NtnpFl=@AoxV|`$DVreYnq-;OziS-_09dcHz|CXg^K5fXq=WI|a9!XBqV|G$BeHkzqpzrX$S=lj~zGliMSj$LR(b?}CG_I*fPtQ!v^L=7RWoG7PB_(7>_pyykPb<hth{+F5!EaLw2P7t@B_|CnNldiqIfRzM>TT<I%352`eBfSzsjLSdO<xuHl**eDm6;wHAD(C#EVFsbw3Jk2KuTq3`45oNnQ?TBM_nFRL^S6n5llwpW#)|FX*VR5#%Y=SNYXKs`AgRkN59@U&MA!UR!6DMn(50{S<&H9%95Fynqi5GR0(m3>B@59kddRAk!_3CmO~ynIVm|NA}K04jp92dJUSsgIeQobr?aBj98>3iBB_{c9b)LcS$f~(Tp6zl0&jKl+*uxY-0fe_?Sa-bb+vVEpzOX@`bPs}42JiP<qTV>3+&AFJXQQ$dS2hmjGSU?THl=93;Jc}ToCxC<5k;Tnx3qizE%!@@oYj8y*D`p@%LE#v!b(eVq(H$;(ugbAJKiiDd4d1D|46H3UVSMEy+n1fB*a9xjHr{E1I;9vBs*`tzTe`lD<|B%bcgM@P^F$^G3!*MrI~<)t6kAG$<)n+2X9R0~TaNB**1sL|&19e@<q6R8D@Jww~5dwaNN7)2EXHb@f}D5<iWtu!hc_+2@5{@x(dg{^Qm;-^8OI1Y})wW3n|qIz1zzn@86Ok5ruPUgAiy4B$DJoDs*!UOpEFq}FSB21pba_Zpr50TyVkKW)AKUvWJ=`RiOy>E`+Xl^vtGj`IoEqf}yi5?miMY;+kz|7<Y{=2Isor$F_X<n$z{9vPLGk(@hXNO4AXOk`pN@?g&(R`L9+)E|m)UPh<2$5mv!QNcKt6~%Mr6lr^Zfi+XzZ~ddRs~7g|HAZok?fK(}#SOKM>0df7X<$;>CDzQ;L4BF+Sdg06cTlSF-)y=6J4%`VS*sg(k3~Fj@cETM!9+Oo=|fdkfDS3?nVJp>Hf{RKdg&09jz^PH;Y2i?z<r8{PSBhf+Q;OC_Ppy<sday^&sowvKNiI=k(r+1GQ_z&Z%nZ&9+Q__#%RZ~?8Ka$bXJ74)Mbq5-*<Fg#)#6s7v@}0ls{mQ8kAWgy|>m3*tS;tHP;6E{)dmswe$>i9b|bud2sT8)GG?JO7aVmQgJ*IFBp`XUR+pcot~PTHDb6*NTvTfZSe3!TdM3-%Wf<x9ov*C-j%g`P=WYLX+6GDe|#ldY;;CM-#$|d;!9%-=(-<v`LwQ6L#(lkb&rpY42xfS4cS*xP%x}8nRv%r=F&ga{Po(<<GIC3kA7j?<N!-^X?|X5X<mLQ*I$EGebKr(*seYN)2DM^i&|yz-+V*g6|3~fmOzaygc&6=lgO+=@%P7p9b^JEB>vuR{w*FgfA2AOm=Uj#zgc5m{zV#h<ApJGf#W7wVNf6IR)Hq-*kZ)7CQ;y+J=IwqA#fZLbWNy{%AD!Iaahnbu`E$A%{-1XMp>2^m$BdKUF-sOxA6mJWqjYbmsp13Jq_iPPw&O|jfJ{Jf~)Q}=5aKg?>lMBUTEAZ*G@2g#P|2*_j~xepTu!5ao)qu$%FaaM$Gz(9~tv$i@2357jyPjdFDdmT*R*ra{WTic0Xqz=?bK25uYD$b$>?j<s0{#apkiU>O!8dkZbNET)>&h+`B~5bTu(7mUI{P#8}9)XE3*7I%lty`+h*rOg=q%_evV{GjyD{k<LY&x!b(D_uAkqXUf@oIM&b1C$9#PXF9ijAi2<+mTNis9!K{}oH|W`D+2K><f?nj^#6$C1rl$*yyHT-dn#{`Pfy!ja&2(T)6R%N=gzrOrI8<$vNNCCotk;%;ylUic}QuI{L-7(^W?b`Xcg1P_afK)v!r|vvFd!fi?jFe%zGrZL6ZBo@%uHzFzr8im(~Kq-wA%F_f0>?KP5XI#LHfFdaRfp5BY{3-@=(R*>gdUOdmrpjAEzEhY5dd=oXBpXsc7~-NC-|%vk+|u!`Lt6zjXP?~UP7HiKbRSR)$g)lkAw>S9B0tu=>muDXSAK0ARZwS--gDRtQw#;QJHcC1x>ru3?l+V<M8jigJiVZBAJzQ+8Xz&CHE{TV&h-O%$h=yT*AtHfmx*FGau;)<2us^wh`JiYNq%sO%MwCjxITOYi8k&(P;-n~nhQxl@I!>`vP)p=nJ`r8QneaFJPml&B67A~H5_Z>#R#dj>eL$?wJMt}!$Q$ma6ypAIjD-t(1=H}yfF1Yj8ckBKc{bo_uB$B3fd4|X8I{Oo24_O+vrswn5z$eE3^-tKzh_=8dGW8svOZYs_XJ_{(Dl=wL&u9HvAA4+KoZa@gt=#<7_I?s#%+G!2`0PyHkhV0VLVq&vH9y<T&zhbiSAJDia`uZopBg@n{HmPn{3^mZI+UYTIqiW@Zhmfl|IPh3=iUUK&_{f~C7*4%+xpuBpS-BN>v}%R@}u&$vFS<oXIlQU{HlVu!sUJDn4elct0k;0?$b9+J{O$hGqdk=eck>0$>(W4bHL{Q_R_G@%S$&8Fb1R!xM;u?18%us{RP_wMh*Jw;KZR5hn^h1Z`9<n^086l7F?2e>4%s7dg42iemnV{$+edomv5iC{ECfN&Az%8et1ldMZw@i+VoOjaT;vTK;N?Puyc%DEJXpfw+Lny({kGno(;w(4QEY~GW2mQ<I2ZlStc?cbqcob3T6gfh1O3O>w6s*ZI&^cu@-ZTxyFrX?#;$6Vxbm@rCyAkxZikylHy@wDdSWhH6BB+f5HgYpE1Au7slhPeD(x-{uJ%;%Zz8S3eOuaFgJgNv68jVRvRy|iu78ve?7WiZfszd@H@u4jCg&Il@2zs=lWJ-o3Y*4VeG^*>@q&ZHtaU`7<<{vRqqLN5G(PSahRPy_3o$jMuXvCl!%KRRZp-B)+utw%PO2cqtoa@p%@yj!stkdP?0KH#i&>nuM$)u)+Je`s8rgr)3GsGDn}KmVnzlJV*K<_HH;SWkyxG4iY0^87&Vq2hjD5=eIA!!g(j)V^kH1Crm8E|G<CI_sb;C!>UwnpwrL)g=~lH+-LCFXix?7&^-=e!`_%*LLG_S&SS?kLs7KXfjIDi6y`X-jR;ZO~mHLhPz50WCN&Qi+RqNEtjJx}j`m<WE%GGP?P4zZ%Oh=k){Tq#S{>|iDi1Dfaw6Wjc#{O2VDiI9#*E5H|LCy6ys(IM4`{+Bn-|tlq;Cnp8c%Y@Mq5X*eEA=Sn9s|$&Yt;(>4z-edSNS)n-|+j3+`F1M*7!eB>-c^dyyEvMb{|yhIWFhEH~r1pg8NVD6&cyX@RVK;SI^kivrqNNBR#fJ?<HZRfpmW>y?AYmEN)|c<2IuZ6oEdV7?gm1U=SD#hJxW>1SkU&z(g<!OaW8D72ry66}SdW2Q&OW<63YX$1}k!FdJMC=7722MsO3j8QcQqf%)JO@F@5(_zCza_!)T0?>3$R%fPeXIltF<9=rgSgB4&U_ybrCUIJ^tTE87BIgIuGFN|0Hbw)YZ0N&=ecfh+~BXA-?FKKQEKF|re$ZZ2yfE9%Kn^ic70Ey&&5=aIqAQhy6bTHh1LXF~kG`J9yflI+eFbPZsQ;6?!Fcn-0rh%)$OfU<~2G@fdz+5noXU=CN*sWk8xZUqocYsA;F<9b1t?mR5;TNy;?}0`2Fvt#rj>Dim%t{_Ev7Ay5()+anPOkJHg=g)Qsp+hld?Vag>pxCj*~zP;Fj`-ILOn^GEB${XzGK99ocQXAZx<Fu`Kw@E6|Ad*bycvg3f5J@x++*#1?#F{T@|ta1xB2N5ht-Qq1c#EtW2o!p8ufnKG*~*!B(&hYzI5QPVfoXh2%cPqE`7oGj@YLU@zDQ_VfDzzH7iiztcFx_h;ZRI0EXxF;EX0fCHT3josih@BlBCx*hmHC+IR#DER4T09Fu&w8B9IpqEEQp~KN22E>9m5D#oXSKa;<Gcx_3sVtBKia;?K2nK<{U?>;{h9l7tM%q~{8iN$Zf{Va7FdkeCruaKxQwMD7fK45+sRK53z@`q^)B&41U{eQ7>J+Kojy<{qECP$QZ8CDPO;&7^S3P2+BXx&*UU*WB^f#zgMl@XUs@04hU&HUO_&e}@)}oi|z<Pdp$cX34eQ@L?9BG3iO_Yec(A0zeCet1^^ZaIc{tDi2CFkHDadk4sCLP{=itl>R??M8h+~Fh#;<(GpT^`~8Bjo;*{QWd|1}3lcR}w=9sfs35iNvxCKJVwr2mK9b@NqP_nV9OxM+Y$-A*RE`)Wy3d5u25CG!cW7yRD?dt8FW-fouJ5Ys+q?+QnTbc)u(xb{&@5p?>9G#-0D<`6tkew~4{UdpGgkO<LEm)?Z+)zf{`hEN4g5Q_QS5rB`9syB{&0^OP|Lj0NMsc(4F01h;|3;7)KqcmO;I9tKOnW8gW~hIt;m0G5LlU?uniSPfnRYrtA$v<|%L_h9urSUnFq*M`oup>u8MTpK#qhR(I2b8YBc8#>p9&b5(`UTp!;ITt$TLg!rQoC}?Ek-yF8oC}?Ek<TsYoC}?Ep>r;D&V|mo&^Z@6=R)UP=$s4d>M~9dpBtP89^mz#z}lX`+MYmGCy><%tnCS`?Fp>y3G~i^-Z{`ahl<1+MS*A#17blOhzB;1021MG5=aIqK+jH11L+_W31xvCPy~v>Krjdl21CIxFq~(NAg)o|!+ag|t_8hoLGL{1od>=1pm!eh&V$~0u<A~%x)ZDJ#Hu^d!xr?g1wCv*4_nZ~7WA+MJ#0Y_ThPN6^soh1oe);d<5}~0?yX=UxShZ60E@t4u!M7Wf)&Dcht@%K<Wt&50(xSQ;zsl&k{I2@c*?Zd9q33qI^yN7YEwtTVR<BXr~8j#?N7mv2Kd34U;kG<*8U;%;7Q&~YgV8HsW*L)y-IT_io1N=<>UFCJiCeKw#joJk`l$vvrcn$C-wOAFCTu3SK`Af@!^&D@Jf7mB|f|oA6|(Muf&H};=?QP;g$ICN_==FKD-hiUWpH{#D`bn!z=OOmH6;Ve0U{3yb>Q?i4U*DhgagG4630Fs=+Jq;g$ICN_==FKD-hiUWpH{#7Dk(@k)GnB|f|oA6|(Muf&H};=?QP;g$ICN_==FKD-j06P@JW33SYhj(O2BFFMwQjy0iUP3Tw?I@W}aHKAio=vWgv)`X5ViH=oK>h1=6z+SKq?5CVOz;_M6pG3b}(XUqYs}=ofMZa3nuU7P{75!>OzgppUEBtPS->vYw6@ItE?^gKT3cp+7cPspEg~y%nxDy_C!sAYO+zF36#V@$uNW>;4BL6S3`?*N-6{Oh-2i$PrBvNglwxRrABGoUE>X%6MOQiZGQvDLCeu-4SM5<pR)i06iUZmQJR9lg1D^hJms$Qhpid0!S9P|UE5UI8z)mEh1id0*XYAaH0MXIexwH2wd4+ppcTnVlM*MR9@2G6<{T*vWDFbm8E*Mm7=F3`TsP2gs53z!GygGa!l;K$%6;HThc;5nrFJa_>t2P?oz@CUFOyaY7I*ZS*C-|`<Y;By%8ISlw5k0KP0A{37z6ptcQ$}`6A;8CzXCzygRUJj;$E5S5yHJAxzf!W}Ca07Zh*N715%%_aI6)Xf#qLC~88%>|A!7O)nb9I=poS9zB*$;TRdJ3&yX<V#cWQ^BpV+`6qg}O^P9?x1lrFCFE?{E-(9WLc-C#7Np@t!8$M&hNk=ecYApX-uQG{2p@+Qqx=^-8tJ8O~h?<PPm|XCnI@u=^NxDg`$0<{9<m0o``QpCC4?9h;TH-EFWg3$NoVn3u+TIq^C|VP6q3zJ=Ej2?OzA@h#TSmb=ynQR|4~6;e>H>oz>;AWuo=3AzmN^Au{9q$lu{6Feo^Olvz&YvC#JJjHE#5ZVWMpQnTi&jU|Mqt>hZo8b5+I8JXOuz^I73{pTUNCWBqUsJj}DBT^D?hZ<K2c^4%(%nJn?x1vcP`W$ds0)s|DCHfL@(xOQ2c^7&Qr<x+@1T@-P|7<f<sFpr4oZ24@pE$f7vOR5f4~#qm*6Sdpq>HCz_Va2xv-9whxPa^uX0=tHh{M&?cV|Kf{jx0Q=bQ$Kqc4;wt?+n2iOTd0lWNfk)wmKOchwB3M^9vmZ<{ERDmqt$1+u5nJUQf<5;E&EK>!RsRGONPb|}BEK>!RsRGMXfn}<o<agk47vXUi;c*w?aTihYw^H)AQu4Q=AIV59SLt<=ELbQj2&2Rc2N58WF}+dnAsWO0`mpf0i}1LM@VJYRbUY>h9!mZ_l>B=r`S(!r@1f-1L&?7f%UFSBtiUpE#xicjGFD(2E3k|eSjGx0;|?ri1#H;`TLw|`@1f-1L&?8~l79~tb0ZdWBNnp?i@6btxe<%Gk&^#7CI4|s{^OMV$0_;uQ}XYp<lj%pzn_wSKPCTuN`BVU0<*#O;0AvUY-H}G|3gatLzMi7DESXj@_$Il{~;y+hm`yuQt~?}`5n@7@DTSb754U*7K118L!ZV<KSK=;+XRbOz~Veu+=8~J!{lO^JVbQm<sN-Gq+UbM-$d`<hT)Ykyb^|2!thEMUJ1i1VR$7BuY}>1FuW3m{|<&X!SE&+-UP#&V0aS@Z-U`XFuVzdH^J~`7~TxSn_zeo3~z$rO)$I(hBv|RCK%oX!<%4u6AW*H;a(W-h2dTp?uFrA816j>!;@inlF9I77@iEnlVNlvjIM;yl`xuiDzFV~2Rpz{@Cn$(&OZT0SHkE@7+ndYD`9jcjIM;yl`y&zMjwOGl`y&zMpwe<N*G-Uqbp%_C5*0w(Us@P=)8Zy==}3wbTy2whSAk9x*A4T!{}-lT@9lvVRR*ot~42438O1vbR~?gG#On9qdzqnT@9nFVRSW&u7=T-FuD>(?}pKpFuD>(SHkEz7+nXW>tJ*pjIM#vH88pcM%TdT8W>#zqibMv4UDdV(KRso5R9&Y(K})E5g2_0MjwIE+hO!}7`+`vZx3QLekP^LQoaL>_Q2@lFuE2-e*vSl|M^>!(I?Mfbb!q#Ve{uEn_X~(F^Ia)S@#1{PGw^av#AYcBZq7(VK(it+1T}LTJ7>-^HJD*6gD4)%|~JLQP_MGHXnt}M`80(T3w@Qca4V4M`80(*nAW=ABD|FVe?Vgd=xexh0RA{^HJD*l=i76+NYXmpK79gs>$>X^hyIU_y!&L1|9eY9kA95YrU}63v0cw)(dOBu+|G}y|C5`YrU|x6V_T_tq0b6V66w%dSI;w)_P#A2iAIEZ8NO(z*-Ni^}t#Wto6WJ53KdTS`V!Cz}i!=v<{Zm!O}WP%Q|XYE!4Q`U}+sJt%IfYu(TeQ*2BO?7}y8{8)0B03~YpfjWDng26|wi2L^gzpa%weV4w#EdSIXj26|wi$E<lb!oEh>$1FtfO&;i_)YK<}NnkRV0)s9GQ^A#B8n_zF1hc?wa6PyIJ2)5rVIJPjeE$~Mw*~fXfo-Q?+bMjS1XvcvIP@5pbpl2;!=$k8mQ?IQI^Nq_*s%`2XdAQ3zk!@DC1<}NH{T~W-$tix=yWDJ%?vy|mIS=89BTeW{=e|HTY1y>(6v(DYA0{>0ja7aRhvoGU*P{{INuECcf)xXsVO$CxC_o7h4Y6=S%=xql1&O5;CwQiFCe8CV8uh=eK;xBZN3Lg-aFvuTKKh2TAe$Q=PBfQij;i8)9pOH!7LkeE6ZtWerxf{)=`gJ!J7x#nfK$foie>VyLt_#p6jYlgRZLi#;XnlUFDLi=2Ob}C}n(<GCoQfAEk_sQpQIq<D-=EQOfuzWqe40wl_GR4+=mb2-Fq4)D^tc6};3HywnxE)D^tc6};3HywnxE)D^tc6};3HywnxE)D^tc6};3HywnxE)D^tc6};3Hyp&R1lu}*P6};3HywnxE)D^tc6};3HywnxE)D_yPD|o3Zc&RIRsVjJ?D|o3Zc&RIRsVjJ?D|o3Zc&RIRDaE=d#kwfPx+ulED8;%c#k#Nur?3a7um`8G2dBP8d$q&#&D*}#UfqsA*N#8ejz8Bf{`&K<Ccqrs4t2t;scA2~h1$B8HYhJ`P+t0iZzR^WcxUVU9})9mVm?3&9%9h8_A~CTGFyus+`WUlJ>1<%&&FD~vrataR*`CqXxfwVbdM?j9o%1QwhkXR+X_1M{Yuv`;(2-t@w`tw|1fmV#XRZp(5-;FZTX<dv9HX#ztAlW+}&~BcONwG*0rGHXWX4me_0XQJrnJofp$+vv&W(@UbMLkZSI5Cj^S-isb{I5JWuU+1@>YkHf0s_p>>Pri+ry(zKbT#LK7p=#3bGNsj%zRrn1n58?nG^@e9`ZKPG)Gq|Hm3_L3$SX>yUKdfp<?Tl6<w=b|0)Q?AmjI(DAr<m!KLwUet`&Gy3<-ry8(;3m(*DbsG0+U7B0sFV1$C0oh+zK9G067S&3(0_L&)@u#*D}7}sSDxU?Q)UaUmZKLd7w88l=j?l&Jt^%xy8ih*X<9*=SCYf4ka(cp*=Y7oX|{NTYl$%b0L(uC^AEuM1H|^ODLc)XW@&TPDO%<Kd(c}~1u?c=-a3vu-{{G+|H_@ML3ipJbE}zW&D`lTxzZtb+DuJ(hr27eTl?v5_|Z-*PLpw;5X(P_Wk0dh63e#W=l`c-*z#>+V64G^F@~Nrd>j<R=V!!lK3caUNN2a6p>^}H{4H4i7A$`YmcK=>w~6I%!Sc6Y`CIhLfmr?)EPo4@zX8kNfaPz%@;6}l8?gKhSpEhqe*>1k0n6Wj<!`|9H(>c2u>1{J{st_61D3x5%in<IZ@}_5VEG%c{0&(C1}uLAmcJpWN3sFS-+<+B!16a>`5UnO4OspL-nbFV-+<+B!16a>`5UnO4OspLEPn%*zX8kNfaPz%@;7{Q{e>2wXTUP>EO-w6e;&L5mV*_5QW?u%kL9n&^4A;MMyy5S)=`UIPaEZ{_#owA19+R#;2rQT*ogcBcDn^BR3U|rkiwTp;VYAgy;ArgQfNmC?MR^=DZmSm2$DexNCjyi9b^!DCOMP^vOx~Wl~!3Nl5rv#Cz5d@87Go)A{i%=aUvNfl5rv#Cz5d@87Go);#2$ZseSm=K74B3O6x>YP9)_-Qcfi0L{d&9<wR0WB;`a>P9)?+LQW*)L_$s^<U~SFB;*uJdlTO`gImBnFdr-+{)ON+K&v@^x(`3yhoA1lPxs-c`|#6sE3OksI`P+aORf`XI+3OmX*$2Tz2&TOyb)<OBF#pm*@!e7k!B;(Y($!kNV5@XHX_X}NOQX`5s>D)Nb_B!`7Y8tjWkaq&C^KpG%a?EXt7&Fi`^nx>oSojeQ1<1t7#8g!`P7o-ufu9eNJpgi0vc%(++9?r*$bt3t>1dgrU-3x6=Qrl*78UKTsAQ6U*?5Y1g&2|GVh{=oah0z@&E5uD6+9z&7rz<<4gD;)2=qZDTlgmQ}crI!HTp5XOT5AL!KOFmGW13$TJP%9L;r0TRidB#;bJKq^QB>C$HDq;7GVy2WYg7N@COoTd)ZP9371Iz&5lh<54_9_kPt>JT345FY9f9_kPt>JT345FY9f9_kPt{N>YTAEWM#IZPemFm;H-)FIlbL$vdDt-M_=Z`Vfd`plAD=TU=Mg0%C7KJf*7<k2DW=ridRU5Q=>d?Tmn3+$Da)Q`C0Q`3X;n*Q5Pvt-g`+CEC72=Ut*xVnO?KP0}rVuf|@&hylPSCYR0EBuA2|698KE_$&Q{izmU1yR5T5<xOZ0jVGj=ziD#>{Fh`YPinXK9tY-0#FF(Z^LT1uo^C`h6}6V!fLp%8ZNAc3#;M6YPhf(uCv;eCU9;dm;|PPso)B5CAbP)1Ez!Pz)Ua;%m&wkIbbf(yuFF<o53w$9+)q!vFF!T^$6EK3Ur&*kNN%y_$l}qcnU^81D1hj!E=<m^blhm99Rbj*1>^wa9|xASO*8z!GU$qW%I}6_AYY!6neA?>#zyyu<2X04(PrkH!TBhS_a&-47h0-aEo0yz;})GySr%_aMLp2re(lQUDi!q)=kTRo0b7LEdy>^2He!<-PGpY)Mwq)XWi81-PGpY)aKpP=H1k9-PGpY|Dx}xjkcan+Il*v>vq!CqidZFu;!52f7GolRn#AD6x;Y$-hQj;nfOeuoswRJRkXtfEJz)9Y?nLS-0_Ll7@c2wZxp#pymammFJ0;`dSuFhZ+*wM^YX7xiPs!%Ua9Nd&5Q%6<f>+Q%h#wY*}la{EZzUwEG<N@Qu>sG4M49AVUy9aR-i`|+GJFrUis2STb7NsEE{cEdNi$#8cibYREgiBZmH9KLPo5;%G1li24IsBj20Qi$aq$HKC^`M+Ep@o*kb5a^3p&$n86j-g5Yrlp~USb?$ew-!Pyg>J%K%ZiW<Z-U>SH81Zua9T-Cr;4P4d0Grt~_mutM7J<ZwEoITAm6(yhrSV0u9fkcoDQa~z51L^c%%%DbdtsXOmANveg2A&1ak?QBc3t%}|0ak)PfYsn7utwWw+6mXuBD5Ym`YQFua<Bn>icPM<UhW2az+SKq><0%x4LAfo1Bby8PzR2Ide8tI;1uz=!D--;9;*migd=DXj-W-DsVg83!~>i3nMI(bcC^%vmfF!$J6dW-OYLZ>9WAw^rFOK`PJK24zI)8_%=7h;J}`I&IeslzOHFSbcon&ngAG74*iAmW$!9nD>?WVx<g=T6c9YL;^4U#3yUAy_8N-<}UqpG}raW*{9=ItF+>{4y?7ADf?#8aWvFmPZuN&Lz#`e0gy>4u;8{6x~_PVjXZfvg`+v~>Wy5W!m4mseE0}eT0dmC(TgY9jwy$!av!S*)T-Ui#-V0#;EZzFZJr0zJWt0#5!q^|zowx*s>OR5*N10U!FUF5O>EWiqa$BQNMcM?bjDIgW3fpl>Gt*GsIIvzY751x((Pe+eC@!;ur@N_(QIvzZoPCT7XJe^KFolZQRPCT7XJe^KFolZQRPCT7Xb2L>aUQP>MP77WR^)YhPNsc<nQ71X-BuAa(sFNIZlA}&?)Jcvy$<Z2e^bk3^j~v}cj_zZu?|6LJ5%{np@L@-&CH#FSqnV$E2X*kE4j$COgF1Ln2M_AtK^;7(g9ml+pbj3?!Gk(@PzMj{;6WWcsDlS}@SqMJ)WL%~cyI_F9D)aj;K3nMT}`U1Np&@;t|ryhq`I0^SCi^$Qe91|tIhU@3hl3w>c5cczfjJ)C}&-ivo6Y67v-#ra@IvT>!O@>QO>$3XI+%DCm0*k3U3<WO(VQ%gg1@wrV-vW!kb2T(@0s{2zMIcP9xlDggcFJrxETn!ktFA(+GDO$*oexLA5ass*Q0_ZH$9zgHJB_<bqEw_{69l%1Z-SfE9!ph2(A_xm(CMs5ZtywJ{E=jd4(IjDu=p98??QpxPJ*)y6oeHW`1M1d>4tNCjyiUB-zt!nsB`*9hkt;anq}YlL%+aIO)~HNrVY6cNuTt{)991Z6UIq?z)+nexAx^1qq#znSvC87?-!#Rj<802dqJq6;p%;GzpIy5OP<F1p~N3og3gq6;p%%#n327*h&kN{s<{lXg5uJD#H*&(V(OXvcH3<2l;#9PN0Hc05Nro}(Sl(T?Y6$8)sfIok0Q?RbiIJViU6q8(4sj;CnHQ?%nL+VK?ac#3vBMLV9N9Z%7Yr)bAhwBsq-@f7WNiFUk1J6@t4FVT*dXvh1r<New3{Oovsc04~jo}ZoZ_6lF#0<7An2R4uhl0gbc1!*AN|0Zwd;mtg}nTI!{#}M=Z=sa)c;mtg}nTI#?@Ma#~%)^^`cry=g=HbmeyqSkL^YCUK-ps?Bd3ZAqZ|336Jd}E0Q0jfb8+v#{4{zw<4L!V}hd1=_h910^)4ZjJxAgFq9^TT!TY7j)4{zz=Ej_%Yhqv_bmLBF0L^6XQk~svC%p!<n9zi7I%_-NJ$?yzV2A&14VyDZ&2B627yaV0^8^QUHIrMykPwNiyX*<rxr$x`K=k3>CN*#J4m;@$+CER-_<>T*=@CQiv10?(b68-=Qe}IHPK*Ap&;SZ4T2T1q>B>ZQrU5nm>0BhHRwQJFPJz(uxuy!q2yB4fn3lchog!E|77DHR!+kh^U?*#XQ2f%~iVL*RBR<DJejw7ez$muw8Iu0Ku79S=SA0`$bCKewi79S=SA0`$bCKewi79WN&KFl~-$IO%Uv{ApxY=v^L0lY`g&HG>zs03TVHn1J+06W1aGJdB9f2R);*^NY)@d5UNeL#=tIRI+FA@CVE432<0a17Lg2H*hry!bn5_&aHaUj0|MN9a~cdW6iLH5+a5EMfrgd+~?T@Q2dyhtlwe((s2^Cl$m4ykGnw=8NK;CxK*;0#ZR5NC%npv}J)DPy~v>Krjdl21CIxpvU))z^abop3&e!PzJ`(8aftS1jd2!;9_w082<CMbb5?rEB@GVO5W3yyr(I7Pve`_;+xgto7Li*)iRex;iFi96+{6WNCe3s1*C#BKrbvdr5e_i!@6=<R}SmSVO=?PrW!j_jh(5+&QxP(s<AWG*qLhVOf`0<8aq>sovFsoRAXnVu`|`MwH&sV!`5=xT8`bR#_m*OcdD^F)!3bC>`payry9Fcjoqon?o`9-T3B6+-KoazRAYClu{+h+ooeh(HFl>OyHkVRsmAV9V|S{tJJr~oYBZr7O(;hb%F%>!G@%?#C`S{@(S&j|p&U&p$39hKpQ_P_a%@yJHmVvMRgI0RrsZxQEqD89x!Xs}-9B3G_R(^;4}ak${DqhB7hb|&cnN>uW&DMg@fTjkUw9dR;br`Vm+==~#$R|Df8k~Pg_rRceuBU76g9_M?Amhd+H&mLa$4?cXt}GQ<*tU7yBaiUE1I+wP1=ekZAFuqDFwEJ9bhN;1ni<F`YEWQ|7|ze1NMS_U_Y(v2l%c52WhK6#P?_5FgOANBdRu|O`FlC&1lnRY}*pUMLo9}oB$`mDQdcIa2j}kmv*{#-~*kYiyjjLSb!CTu_{nFhyanaL`8vU5CdXC9Eb-tkN^_tp-KYDAO)m?G(g`u+O`>O+iZ@o+KjesM%y-{ZJW`y&1l<Zv~9DD<{!oNqrrus42)r1$XIX@7zf6Ki@~Lg$eIWyfyrPBZH<?Mso+X54O|Uof>~fTxE|a9=1RMy9#O?Abzl)#43-#r?&%Wd(w%=Tz43pjU%C|yYW;uQFa1ru6ZL3CJz7zZR@9>v9cV=dTG4@4bf6U-XhjEF(ScTUpcNfxMF(1O0<AcSR=Cg#J6d5!E9_{+Nwnf5T5%GsIBBpZAGu}$RuBbjfYBu6ZX>zdNbWY0yN%?oZab{Ue$`{Y>akz-*spr*P(6029y?Tz9jXs1HS4hz_1KDfY(+h`q8?jOkFBW3R@7rF>ai8|*ob=GzLmFc<?UN}`&Qn*mA9v76W?W>Zv9~NL^;?1-os~lA8Z1ZU@O=Lwu2pDC-?;Hq7L#YEg)6cmfc_v*bDZ7{rrA_?;3EBv>xL7GjJFj0d?RQs0R(eAvLGFC>i4@8RIA!<0u*9&aPWh(iyZ~_0%nmThZHF(c4=oC8H@N<0vKdN(gb3l5v!hag>sAl#+4gTqFm2>p*WE=&b|2b)dHn^p<sLX=Tm=IiLs>gMnZW7z~DjVPFKk5_<m3XmBAY1JvWt+dA~N4!x~IZ|l(8I`r0#-rCVyJ9=wJZ=L9^6TNk!w@&odiQYQVTPJ$!L~otwt<#(vq<a}1=&c>SwWGIo^wy5v-lg>F46nj02h4K7EC<YTz$^#Ma=<JH%yPgi2h4K7tfv1)X0^bq7MRrnvsz$Q3(V4fS~z}MIDT3<ep)zwngu`2f}du=PqW~sS@6>=_-PjWGz)&31wYLKBhz4HB7Rx|Z<qlqGhk%~to#aAeg!MPf|Xyv%CBJMSFrLcSosyK{0dfnWsbAXft9tevKCg>!pd4$Sqm#`VP!3>tc8)aFtQd#*22hI7+DJ=Yhh$9jI4!`wJ`D#N|shimR3rZR!Wvu7@7b>6JTfp3{5z@|Aui8%&hP2zd>5zAOf(u1`JJrp$RZF0fr{P&;%Ho07DaCsO8`IakVhC7KYZs&{`N;3qxyRXe|t_g`u@Dv=)ZuoWqAZ4nvQ_(Bm-lI1D`wLyw=Mw%QCsn_*}(3~h#?%`mhXhBm{{W*FKGLz{zqI2U8_Ll}!6!dQIv+`xyt11th?2ev)}TOUD=iuQer-d6)e0UJmJ$sh%!f;5nhZ;;6h%`A`&azHK^1IB`JU_6)stFHwMI9>>D1B=0(;C}D`cn~}cmV(E?&#}<I0FQ(J1D*iC1WzH!XTUP>EO-tt{CV&KSPoWzmEaFxHFycE0c+VeW*s$)_0%k0WgdGu*Z|(6xAT3l2~>iuU>n#Dc7UDW6R-;eY86{x>lWC$1-5R1ty^I0R@k})wr(-&d0SxY78tt)#%_VJTVU)K7`p|=Zh^5|VC-Ws_B4z=4P#Hk*wZjJ1IA{+*bEq(aSofBY>v(CwyF2R*n45@y)ZTf#%93S3>cdMV>4iE28_*su^BKn6vpm^u{&YxP8hor#_oi%J7Mfj7`p|=Zh^5|VC)tcy9LH>fw5a)>=qci1;%cHv3+3dP8hor#_oi%J7MfcF!m!D+XQ1jg0UaL*pFcBZWy~8#_oo(yJ2h<jIDyPRWP;+##X`DDi~V@W2<0n6^yNdv3p?bZW#M1j17gcp)i(xU+AN~11zGyb}`>ejK^T?V}{<P#06trFxCZQT`<-KV_h)T1!G+>)&*l-F!l&+?1YV--?GQbhtz#Y-G|hDNZp6jPa$<5QrC0JbPKExsr!(+52^c*x(})Qkh%}4`;fYiT=tR6K62SdF8j!3AGz!!mwn{2k6iYV%ghGT`>yattOulLqXHYi;_yaIyipTx)WjP#$qeYVSZ(baNbd+O^W|Uzc#jmm4>o~HuoY|r+rbX76MO=8$$ZIkwJ)Ct8m)VtZOr&3?Z5{*K^JAc0W81@&bRG&1Xgwoy=!B^MPM8l4=zT(%KlUGeu^A<1}p>50-am`n>jG~TX5j$|1u6(;eZtmSmA&*;0pr1E{;{&x6Y3P-z5KNS>GnGx{Y2-C$It!`_<}oiS>G_vKkNT(CJmpM3>HYG%wbd`13&lC<H~I4=4sDpdT0n27{qsI2fTh2_}GvU=m<nJGG_`YE2!~nmVX8bx>>Spw`q8G^VSAT2lwLrVeUN9n_jSs5Ny^YwD2R+MD>k8QcOGyGpI8gIZGuwWbbgO&!#lI;b^uP;2U-cGN=csD;{53$>#bv)0o}t>^UDYCUJpt{O(}tS5KYlRN9lo%Q6-dU9tyxwD?!Sx@e)CwJD%Y}fa=<9)CRRD!Kw8`utZfSuqI5NHu?hfVFUsU0@8!=`pwY2*OkH9(JLJ;e8C;4nA>>cBBj4;p}j9;8f=1#&<UC<X(;ATSsV1;e;jzloDKp#>F00UJmJ$sh%!f;6D@<$v>=T>d{&cmG#)_HR>PUrTPT!v_yA?I27$2-6N?1;Vic;aGuitUx$cAYAG7>)DwQD-h0H(n#i#MlzQ)lDVXj%q5LvE@>olNh6s{8p&MJNam6<Kb%ryF5mN6rQ%kwkT&8!eGA)IizgMr+|Cr*lT&0~O%BKf`J68Rg?g_S{6oF^Rxv06{lFkF7z_o&!3a<W#&EA*w|N{G4<>MKBA5iGfT`dLa3#13Tmz<qp4JkMXM$N^Hn<+l0ds-$bMSpLxCP7uc<rp1l){=xDa>O|Vcnz@R!&M`?W7cXb5dA8DTNi3QdmPN1^+#Sb(BKzic(nVB!tzJLRe2JgcX%Suo1_x5y!C+$FUK|k=zkea`i}VFOu7f<o04CT-XQ~Ho}FCaItPuI4dWGvvyKAt0#rCeo{CqD1{pbKn*wu4uQ|WVQ>W0fn%T^Gyn(i8hJ1x4@Ts{h&*$ySsskYgAsZ7vuXIVY522gtg4u$l0Y&*aw-+1fpm}wd$K?dC<4V`AQ%J&gP~v;7%r<QW~tHOLQn?AFv?&oxCo2`;{hv-!^Q&GSO6OfU}FJnEP#y#u(1F(7Qn^=*jNA?`@qH`)<%kjk%M96U>G@=Jqlyh9e|ZXSy3)l=8&B4NMh&zXZo&3!Zhhof@h3S@G^d>9r!>ekoq-XRb8YTgLK)K9YpAw2+~Oc$sh%!f;5mWQVT_D;YckUsf8moZ7brCP8`ySLppItCl2YvA)Pp+6Nhx-kPd6EFb`rb{V?<K9&ZH;sUb$5vBrUudF5yJ`d>^P;$p)Ro~YNsiztt(LI2Za)xFN{<q5I%hW`{^QqMU*t1bE6epUjZJy8GcGSB-YJl1``U;9OYU)BaMc<68SJJ9r4zsKLgZqbeYW`76A+vPXb4fVfA%(~qzO3pZVI%{Tdl~ckKIz47gjsDZz+eAFBo-?d>;s3(lASu>sLlHyIb4jmX*Ead(>&r0e*v+H5o}<5;2XSXz?dUoBqUY#u=0Q|<3Q1dw<V1VWogHUBMbg>PdtSdo&rw6q(Q)&D1;PDx^W4eaUvy6U_v+k}zsk*TzxmxO&0{@ByL*ma?M-*jIiDG)Pp7>{^3=wWd^-}6{9_ba;7a)&Yihoq|Euo&Wz6h3|CwCrJmZ|?fZzKy*+h%XT0oop{uc?g3|~k3PDa1R1ehb~J;k>$M6T%0k7nVO69#xh9>;?j5Rj#u@0IG?dS{H@+zXP<$)2NAJx49_6^_2aGBc+d<Ua4$-?^7DI;LKo`da>Ydh+r__kDr)*1ABeQzzUy{k40T`33(w<tS9n>?NRg$p4}FoU{PDOy>05uX9Y_C2^ZMg5I5wb52utJUp?LoIKpEEh72$pd4%$Nx6HpA*@$NbUtwZ2Re7q)liW$?3AnZUpwSN8?8wJi_;#gjb?6~4&)4<O=rCK>s*sZ+;3`b_&57qFm$tM$`OAJvtjgDrf~n?<$X?=>1+?uAdke_Eh%eI%-%C}r#bk%d9=$sh!3(ef!wI?(e8$Bjb?sRk4=^H_=toJ!i3ZEwC*@gXx-PmBG&@CVyDMYViXB}u36N>s3zppsq+$x6@8YjdB4uUAlb+FT=qlby#EE|Nw2N^^j!9Y_vi?)OMW@pqfcLU$K+qro9{iAEjR}~Vo$nr@HO*W^QND?#VGPZ=jSCLM}EANQcNr*9;R53AUjiVUN5LvIrH4>gPzaopx<t7(0{!$=(k-H^n6wW4PFcM0AB2WZ7tBa^IQ$|Tq}WI%4TW*Y9-LK)&WH(b7kdWJ>oeq<~cCxIWX>7k9N*PHnB*jh;v#JNg|6Rq%nc}v_!1PMDMdU6{%Q}%T<J0Hdc{NF7mk!4}B(|JmfTo(tj?WI3zV6ebG`1M^3j9F6I-CyzV5tABlw{vxf<PjKq?W*)P$?r}(5Gv1j#|P2?3K5(`0QD+&LA%tAzJnaFJe;oHb970GSFF0w`jA)^!sxA6%@ik}ef;-lAl-pAYT=aY{d55UJ7KKUX~B@$I4Q-xIP3AJPuvSluq$Tv+SoQ8}~!DJ7gLS*ejb2?>B9^KRwp(RcjhR2wN%p>(07=cwV0zE^tv=_ht-8-cFhBOn>S@91BP;bqlo)QTUiU?VopKu_xlt}n6lyDd|6}>KX8EZw1p(YXoA1-As{X|A~_0_!KcnW@Rm}Umy)%d+(@Pj=nG&`t`zz=$n7UJvXz>>wZ^)JDzjbOdlI}N>u!ffG6sBk4zxDqN{2}L^Tgc*9yjWEVazUe)vv?eRjWhLv#E7530-M36u;U3GCnom~YlM+5D;gb?RDdCe6J}Kc-s_;p{CRW}SCMjW(5++%NNmgN!RhVQICRs)Mt+Fz(qDK1|$C_0th*hz|s#sxFgs>_?SQR0xiV#*M3ab)@RdK?qFkw}guqsSg6$Yzz5q`=iL|A2!Re~+TB#SV~B22OflPtm{i!dokm=rHeiWh4UA{>em4n+xvqJ%?H!l7h1lt2$$qSSXZODw_?i?GBZEU^enEZS-ij-Wj}L|76Y#1b1UnM^n((1sFdK?$^>NXv<4Mv5>aMVOHw)+0$)|5kz-vi5f$<3()bA%hXQJZZeTPCd^0!JAc!>arwTGA(^9V=Q-Bp0vDg*=lLCva6MKl=TwpWb16}eCtx{3)WTEHP$z*8?D>)zN+7_O7T;&M)9wERw;gwb&6L9tyJ8*PVrmpWL3cqk6|*qCNPVu$y`%d&)Pl+w|_;yCUY0f8G|Ryxo1u4E&6dQDCxq?D+23u23Ga7o4*8B{i>EZalLC_eo1~kq}P#?S#8JowV7X=&G|p|dX^lqHzSLO$nll_{nSz)BDR$>U;YHwwdiLcnTKR`m{d~VN-CUO@j7$zV<aUnBE{9rkz{_PdY9)`;EjY!Jin4zMElKDIeStSCMy=Kq_=Ao@%5(n2r=GAnjRttmdeb0x6I0ak^BG1Ea$ag9Ww!6W}S{dbF5d!werg^_~jRz`332}pZ9!#Ug!tuO@4$~*^lCbDZPp!Z+Snt{D`6J>-Xt3Qb`%BcycC1t?b%J8^?YAH@W{~?mxu+A9KYf^)P*YOIc6k5q~*x{f+gZ|7Je_F?oI%cbw)9R`R8F{}JT(sK~E{7QXvPgI;I)LDK&a>0&i8er+NSy((mztPu5k?$9IqttK0EJ{;}2*J;MA*XXI2`}L};kMjK(J>S3Q>ObiALNj++IaRMj!o4-zdxU$P-0R@pUEEv4y&2s5CHK~G?@^`a!Rfp?NZt^#M%`=j_hBUZB){u5iC-a&<$C5aZ+$}PH3(oEX%AfgI@hc+*8u9!?2%u(?+lz(dd{ib@78N5klOo&QOESV@ascZy^z3q+>%!v<l+e}EjelvZ4PL54CR>BcmcZ+yc@xOb2ox`@fVb|bLhPl(qwOiQL?wfY}s4kKG|F0$FjG=Z)9(U7iDjSf5_en+u2(o#5jyKvtc##4hw$0!vfo^vcm$lj2#x(aFrbvSm&G_78s$-eo8h{XTu-1(OYAqhsMSpPB!)*wCUfL0roJkv8AnT48W7M(F2yS&9KCWnZE~vT_tQYz*6&Xyj<H&U;$VT*sa@k7r4*-U0?T8@WeUd(%1i1eJ6rFjU(p<hvD|_<A^@tE;-XCVY{3+g02tiy)q(3juRzJmoPWz*HSqiBH^f@7%r9YatY^f<@e0+>Yn54%rm!0c(*i#ERyi<ppac+BetFqJ`i;LXwUJQh@Z>xlM+5B;jbn9UC=dulH&~$z7rHrrGz`>iF+i?H4;*5iD)syBSFW3urBDBdVQqD4BfrQkrz;1m$tH)wSnU^!UzfDy3a%=M`p@#zJz^)t{f)eg|aD6Ae;!Uh#W6r;COoE%*eUl7%t(Od(Ciu(DC<!j@L#Wiu~dn;X^&g>mz?G$B#?+w1h7N{klqyHwNANV$iQ|1pWF~3I8eKHVLVD_k{c83~fA-C(ZD9?{O5m7Znu<BR$>6kzK*(qtM5wLNm1W9H*LR7DU|_we*azU(oTOp5sfRM#%9r^UMswF%s(IOQI&r@iYnVl5n<Mc~ekqw@Y}Jgg=#Pba42Dgv%uSEqMQoaCy)1>Zq6HxLm@wB-|`_1;P&{ls4CB^fCI<s459RmvDd2ak_3!;J8*oyM!(Y+azq)p~PTb8675JjD(3nzvjwu9|=o)&R-fmO2UgIypC{D^yLy>EulU$C;ApS{+<qj=z4D$jXp;2jDA4EM<x8Zgiq=)_6a%G*Ze8^IXV8dgujzt+vIpn&@~(6_#Fu=dd}~R-YOyb9$gbHt%1=;B$O7AXlb#CmUh5sX#opd6GKmZOn!{k+_;!zInI=DF5&lM`bv0#gu^7fP{Q#N>T4#(Tp`EPC7juF{`)cWB}5ZrejIbJgbzvhG~o*|k4qRhUKR6V%-U}ZH*(ECW7bO;IDRAO_^%RrVhdyY#hjFIn}oY0+$SNw#&pFTlH)HVJT75V@2{~T`ZzYK`%F)4XZ;$REul@qR2{}iJ7TP~nVG**O2%FiJ4nJ25(dst3dSyooh;!r3H6y7v9o)QDI;U=ioNfw@b<uQ?EA6XW2<79OSn|RpGx?Igv%t<*ZekiwH&|PbEf;Qvw!_i!g2}U3c7xC(69UD?LL=K+R<aBEi6|0HFOTd_0c&%*sep}Awj6m$HXPdak_-L5|+wcLnIs};YERVEj2$RO~PymhY;Rs?IOH|T`*arC`5Z&^Fr7YT|F-0&DK+dH?d2eQrYY^tkihxd-`7X>{RMT>&t{QEc)Jg)&p`Sdr+(QB(|kp`rbdwukTt}zf?UTY50x&`m~(CLyp(Ta~I1KpO^3sdG77<+}q{ei{<H8$kUg|(|;gOze(b`U7kBt;$LC;E8&$AUT@W5g*@ebiKkqyUo2O?Bj;a{Gmnb@Sf`(89Me}alAb3TAL=I>cKt+t<%vd(zTP-)eUrO#<=$ly&rjrdmc;Xk9Di4BB<w5CdReYnC+S=zzb=*YhvePY%3FUd;Tn1Om*m}lBJcZq>nHMF@}`mx&s#s2*fz=aIwgO!?j>9;dGZ^1_m}juEH}&Xz4EMu)=Hg1%ineW$eHUTRl`J5lO_I(<@{nfKf!O+9FX(Z$obdh{A-f7XC!TZmbA^2RQ+C3^`=gh<%B%<4N28&lB$;^o;R%f2scRDTIHHMbj+4Q%Vxqs)^&t&R@QS?kI7T+k-LUU{5Q)Je<pAJnB?SGN!4_@=0-`|T#@n=_JSwP?8*r%EN|&+*jrhLwBxYbExW&}ne51_)Xycn#>xy6_7$b2MoqJ7y|_}x!1z=B+_6@zHP=|$Gy^SP>ReLnAf>Ld>Rr~RS)7Dnl9D2MZYjI8vmdrPO$-Mm4~NN9`dM6>IdWy4#E>l4r$`DjB~?XoWwxYeqNFE7(vvRtekAD$m-J*ydeS64F%nybPKmKw;<xD7j018!LgFuz_%D_C$Fd)}QloX8YJk4icva`W@s<u%sBpMKOUn3XNH}4aoY^Q>ZkC++yN;7<F45P>nde1c-qdL`w(7JQ|IleOHdyS0A4uAMC-J-~XWp0C-j^62?b2^|)T(!|tFru)G(^gkzmZh!lq=WEyUdjwyH(!hI(h5)lK+>=uLbg^gXJCP2J&2Ta=PSXvE*bQi6LLYbcwl1ay3bEwV&i_Uu(RUh2(9q#Q%nJbER9JVwHQNB!_(x!#^aoCnX=ea=uFBuH@|;a?N46W~)ALI4nhk`y{r@B+Zx08%>uqPnP&6NSGvP8!2g<Drvi1(l$xbRwg-cx$tm`PNyYTr&Hxf%xmP=^%Bn}iTQOoeo<mem*WySpCiXMx&C!|VvJmqFHg*s9H<DqyId13*C$Gv<6%*ltVa?hZ^(L+go(7O2KEHhBNoF5Z<Sx!J&^Gi<9qH<W{q7LSEwI<!~TI5S`*GZTSq(0adn*0GIqsCC*|V0979`LykGi43<Lky(EZ@}zO?We27a%?`!uxYtNmX5T|<|;p9jtd!_XzLUC+cZ|JJ3j_CF|lRcT-wL#^+OHV@pRucQ1`xo5{E*ALM;A{@9~!etUZF5wXgn<d;O;eSZzl<++X-<2>{!qvjVPXgz){WRW?aG`|9C3MNJuc(u9y*_S}^Z$_WWjXUlIo4LXh*5V}(?&gqeyH!U7RcT7K0Qi1^OLkJ*U|R-Yg&7MM~m{G=s(&(&r*f-DD9*VsYZH@97YRz(V^2X{J&2u)stcemdP2XFg8qd;d9ZB*Ts6Q*Ss~_#WMU;Y{eF_8@bv#8SiO}O<An1%3-a=#zC#c#y_Nt{+*P|9_vAEovgZTy-DJKTkE*7kDaWw4b<<rQSRNS%L3voljB9&)>$<-J1LvGxo8PuZ@Rf_Wnj<B0B=8#oYQ~bPMgr#dswC$+6u9n%Y-?T@{RGAO}I{nGjw?6ggJy)T{Dev#x++FUMIg^H{(h|8LMFl>{}^Evg75gw=TYm_;r}S=m)pWlbtRD?Oayr;ScRO4jhHaYM4uCmztw0EMb-lf?CC{mOe9mCQ4Q$%2r2dJ=?CnApBUdKZx3^Y6*7-UGbS*@wr@aSgtrCSLi)KKT)4b4}S>#3i-60-7Y=n3LVt_B+A^gQ=if65#>w2N?@N(-9zBl{fH7zwd@*d3D$4D11P$qMEAO5(lSw6)66p#u^b!Czm@FjIfOp8cB7sC$#C@*CG0V5M7?TKPIXeXs%EUj30n3Wuo;a?_l2c&r-Y|}%$x4u`McDos!Hv~#(b_0t0U^D`a*q4&V=<m<q2}p2DFq$5r%O0N7{Si4HPkuKipj_(p03QRgS`Bgtjt2hVZF-x6;60-SPLMx8mQYzWcdG&~roNxsj5xfYhU;wX=5@SKVvl)giVkq^B<=(|mFmEv`%W_R5~HF_J!~Vf<ePQ2!A',
+    'RSPPoster': 'c-o|W2S8NE)A;VbD-=bJUZj_!DE$EGT`XY3f?ZJ5#1?xawj{<LdyN{S28q4J*kX@87VH{J)DUAqqfvo-_n+PO?%f0N_xrx@kJ-Gtd0S>@XJ=<;X7><A2w9<th(kS_W@KjRC%k!%&?aAmIRB=tTeb79>bDZ1tt}Dq>e;ki`?SS#iZ>v1aU;C1Zq+U{V&%$~#}LB(pq8G61A7e#_B=8PDl9`tjr#T)HU!|-P+voMn)Mwprl_&1Z*znic138`?S6fF^$uuOQ3~&#LW=GOfCep;Q=vX+ANlqhIDB*i<oXkQKZ#I%ivfcRdu>>Du0BHcP`~QyfxSi#;o6|p@ID*zdk*R~uuo!s=l%$l#v(+H3>iFZIDY{ZA+)iYzDKmL#BKYJtsi~Sqd~$O)W8hUzgvb&d+GDftnF*{3-x`>np?)fR}~^i_=9rh{q^0U3&ZsbtB0C3XEn+GxHJmk(ou7yM0t>EzUSb(f-A+}z#F8DRGb6YGT}+ip(5@Jd1mNND~hM_`=CCfhNDBs)AL6G2g?Mq22h$$-zjga?y;V69FKA_eC8e?ccq7+%$Vr+|6{WF|0wIum7!c?QidU=_!)6$P>Pr$YkyX_i{D?NTy>m~;4=p)p28p{h~MewTxBb$m*zDS64ydXF<c9SLHryfevX8v9@4+UXJay4g{QTwtTAQP`2JjczD8Pj`g0j5iG8Q|v_Kw^+~8fXm?F7wc*m0A33ng*MAKp9D1MF*lK`(majfqZC`^LEcq%l2D?A~kLGl-$xyFPqpd{rCl!PxBDj^j@3KkQAlmICm^5}#_^B@;^4u$jsq@QScVuh6Oxdlz!K4^oc-yr=8Z3rn%_E|_FC|C6tds=fLhTHTzJYTct3gJC`|4ErGer|7gqkISBB}=LX0I!B|`$>3;DNgoTOop>6hgz_QC`B0o^n<4?Mb~=jYQ3*t>wC@g=SR|iDsu*S;bZS)^iui)pZ<fQ70v*^05BnW3s1v)8BCrKw+(pLlpLkc<xr3OyD<eJJ0Tga*L)(C^sd}c#q9vzHGV&hn$V=M23`|B2bdDf8}a>rN{aZpQ=R$mq0kRtbY9RjM|>VePRi}b^<#;<D@*f0PJJw`mwlcqKC_XhkPMYVGJY4+?<ny9n#gq21tEitkodg-)6|tuc?0<yQ|)((K;*;f>V(GDct^+MCGh-8<g0oD<4^N)s3n(#T=71XL_Zr7*@HaD&nSR^Y=Gp$y+s27pHa2a&N`lj;&VDp_*ayn;0)WzMHsW^AbTOvyc8FBro$rDo<5E5<cXxPJW1S56b5{sU@B81O_V)H$iI^x4gXU4#61Q1b_K=Y7bpWiL@_|yOh`>&)%#rhoT)5=xkTG7M~y)~Btdx>nv^L}zPgUo5H*7Nl?Hjb7!%nDb<lU)k+;GIb;f@qz{8LuPih;KL=&`=@Ly6y9WbXl^S(wQ^r<X`HA@CpOadAf!)HCprr+UnB7>_@xGY~Bqs;{<`v7E-kRnME3Q&wk0jfceMgt$v?_t0{(3T<&z7GI?dW~#IA+o{08DbS?0RKqhUVu!7b%}lk{!Wzf_dYTY=@kBuZ#D9V6sNF6*$PX;cJY}GPY>Z~$P-`)^fUu#H--qKX2mT;t)Z?fG|~RzS11cVKnnc8FaT1Nm@FY>3JLf@NSyFAj8oL3WegkfE5ibK=E1WoaY5e1#V|lf@cA3)%QK+mGgOazW=Ie}XTzMzHh#v{ENQr{h>(dO598=}Ln?*CdM~~=?16s!C>+@5pSgJCN9jv)4SJOZWs{qX&-c|%^qnzrf1?a?0(g*)ElY+T@XUaeW`c?7HHua_)`Tf~fZTWw<NrTP4t2qmf1xlkl;Wyi_`j%2N@N{!#@j(o|Aw4YQ_x)cS$gjSeQOMJ;6IcHIh9Ql=sq4K4~0YWrQgklqaa)cJbe$f0Y2#ksVipyx?Tqw{|;kloWoRCdI@wG1iZW(*8H6)0^di`_!c~OgZw-JWmq!&3eTqSTxo)#WF|9wQ8bLrDq{k;734cj-oZL?7Ut6bG%Y~^_+J>i*Pt`Pc!5lI1Noi6^zqXu2<qNVK0{tKan{0<d}cT-KIa(UvG*^aZ=hq6(MYShissWN$nShnHnYU?y+(0l1dIbD&;>JODP2tTvrDaabtc6(b*I|-$Wx$sU3F{)9)kp9RYaf4c_{2-iQ9<Gq_h?E$GXx^p#O((bM|yV4TWTQD<tvzYmjg7L=Bl-A#B%$kR985(WgR1_n0a0Pf6DfJPA+73-EV%9o~R{#&3u#@gzPZlEjcC(uz}X^*LM4mGg05=)Tx}rTcqNJ5Og%H&1U*f6pHc2Dax~jlaUP@glqyYS@Sm;djKHcoTo9A&#VSh*NP5SPh8Pu-ens)5)`;tOn_i-%(??Xl?pv(9qTRVaNLy>9+?P9(;d)#QoFv1E5bSsG1xkC&(pI4&5#12seP+&h6&*K*uj|*SXhRwZejyQdqH_VwCc+yb<yU^H6>qzC^a;q2wspLbl?uWDowCgp(cQ4=#nQAl2j_QjeIE2jo6}PDbKA<R0k){d6Py@i?HdFYtCGN=3a<Uo;#Qqq%4ST8>K4CbSPdMCIrSdV?{x!l5_{$Kxd29Dj*F2da(coQX4Ti;M9Rd<5Sj9BDwjNCe3s%}5*4iwq>=$wso593y3<oESI{&W8))8gp@Y3Z8(!z+(``2E3j;#)r8`ypY_*XYnuOd*VU5lZWIiDZppQ&x9xc;$GxavYG6}YsqS|7Djj#SxMfI1IPt-_g2UU*&`3&kjAJjXah}Q-~Bb3fF`3aP<ON!oks`J5p)log7xxu?1md)TkL?7u_bZ9gK#_C1&_x?cm)0wuf|XDZG0d9MG}C6qDd^SBxA`OQcNb2AIMaEfvf|5f{h~ZL<o7sg&{Zm8B*gs<c^1-V7wHC;x#A?e~%jBRUrG0!@7PFwZ|_}I=+Ki<0mK|zXkp0cQk<5qECnh4I=hvAhAPZh(8)ZywMzzhGu}yHIYQ2nIsi`MdH!tBpJ;kS!gk7NpjJ*q%Hc6bVRE_XIlf(=?BsiZ6Sluc31_rk|AU;>I5?EI$4T-A)lkGWHH)LW}?5zarBJ*ik^aO{Fht-p1X-E$qn?5T*C_TH|EF_Ovqoj5!VoFIY+GFFb?Kiu^(rT134EQ&H3RJE)=KY7F;~e<&tnqE`jvGi;x!GLE-oZkidzcHCLg|sEAmiA*er^g=V9rq!q~{?a)TF8zkUibb-u8f0CcD1$l|<V-KzY4#MF$lhffgV0-C>3JJlx@NT>l|AcfX1>Zy~&^po;ZAL$lQK&xdj3yBsIz%R58;)RC&JsIvYV6FJV;9Z>>yZQQ3+ve@uooVPh7ou4DX~F|NDFj}e1~p>y`_L)l8K^FGQNTO5o@#y<gO<k33|!^beF70cDN5}h=;(Qyd33$t~!Oppy{9&oFreNYh(#}PEMj%<RZ4`l-M8Sl%CweD)J1CBEINnbb$Pb9KnW`iSMG*<ZJW?DMe?<G<23s$4$8y<PB@uA+!>!(PzXF1!8L)iMrwUusUR;zsNrHnq0=&Tr6?H1-O*FC%y4Bd<CB;LF6|QidS%6_$Xe6=i>u-FY>~pkRP6i{P84MwI-tw{2hwNr(m@@4cgR26pK%wCZPFu#Q&fUpp7-df1sYA`DDRr)`zIkP~wEfkpMKF1fsD-i$)VaG?MtBZ%8`&k~BdJNprM><e+7wHTs_9qqU?nT2H#6)uaR3K>DFl(jWauK0!OkFtn2lM|;Q^v<+6Y`=kUtAREw4vK-wY%g`gT2|Xs;&<k=3Rglx@B{_rsA(s$OZX*M^gWi&>=smfP5&0dPkr&vURN#7~3M<J|?8KSj5Y8RjaSGg+bHf3g6OQ1#aTw=`<G4Vq<9u-p=Z|AKEpEaE;6$zwPT+!Z8W)apxJ2BFOUA9aROE#F!|rM@YJj^U4ek!wat~ySdm?Mx4VmHg$O3mnmbeqDhx3s+?tt3BuAv=%hI-&C&<-D<7Wffri65gJ{3mJ-yO(Js5ltm==p5|Ieglp4D4B$glPTx~`2zh)zC_2!WONa<%gbZ|DkBTg6|x9jBJ*)Wt{!&htgt6%jlDS=?8Dh&U(ODDaT=V#Md5TV0%vj2xEa?3zrn9Tya&L)beKyc&?J~oOVK*C3ue(dbOSv?FOeSRkTdp!8I*{d;e6Z&e+KK}EW8v}!)?GNr|=E@h*%Owl0))IAF`foClw%rL%DdaDc6xJ<OXvk+@A`y!dBs<2v)=>(iN=~9TkO&!HT7db&73@!-|`V$BI`9UTL9pQTi(*lu625WoKoPa;Wli<#gpD<r?K?<zD3p<t60<<tvqq%1zZ>HA=NW^^@wJ>Z$6TIzSzz?yVlH{z|=0eO>*~%*`y&OlOvAmSdK0HqGpqS%q1(d5n20^I_%_%x9P{Hvisyi}^nDU(L(R@0mX}e`levu(oJu5nvH(kzvu=qN_zei{Ta%EoNA(w%BcP#Nxcg3yUgCKg%S`=9V2S3oHj&j<lR?InQ#XWvS(E%fpuEEN@sovV2(&*Q;O8xt^|Gn|j^q^{+Rg-iCUI>Yc53z23um74@p?o7K0g?^!>oe)IYr>W{AfMg5KSZ(B9A3b2Z@O0jBb)yb;2)o`ncRx_=ZSgp0%YIVr!tkrF+a;w)3P=lBT=?z*n=+dBXgJBIOG?>v~af2Tk{M6uRgUi+`>tyQ|)*Y?;T92}xYF%o*+xm!gg~ne~sF|Z#uK7W;L-UK~jOLo=Pt89XgH4#t5S#HfGi{dGJhORk8)6%0n`PV9w!7^h+ljU-Y)fo++8(k!Yx}qDTRYCq)2^vqJG+5)bL^JeowK`P_sH(0o!;Ku-rnBNKHPqQ{doJC_Dk&7+HbYLW&fxBKlTO(ONUMly&Z-)jCYvnu-M@@hg%MRI=pq{9333J9a9~1919#LI?i-l;<(mvtK)vhla7xZUpnfY?47)v8ap*{%5-Yu)Xk~bX`0hQr`=9RoNhWjc6#N+J6kwAID0#%J5O?+<-EkX#CebNG3N`;x1GzK|8X|BG;ncs(Yi#sq`I_n>E<%j<#U(mF3VijyKHwk;u`3xb4_*4am{z_<NBHF3D--m4_zxj<*V1wvte$-5e@G(eCp=u7V4JZmhG13*3)gV+c~$pZZF+6?xF6j+y}ZZaNp<thliy{s>c|QpFQ4rI(kNXw)FhkbCu^s&pTcUFK4gDUddi<y}Ehz_Zs8%rPo}qZC)3>&Ad~*^St|ef9^fcd$adR?}y&JPk>JwpD%rO`CRq+!{@D!!Pnl`-#5m$nQv#`PkqPxmigKGwf6hMZ@J%gzk`0K{jU0J{N4Nm{ag9>_8;Rv+y6WNgZ`(r^|d+LF53RuQQ9xH^R=tATeRic*D!JG1vmu+1Vja-1hfq38qhCbc)-MfnE^`z)&^`1*dK5*utA_}pe`^quuWjEz(IlI0@nv_4?GcM8PqbUQ&8`qZ-aIQoeruDRs}}~cL**B9vVD3cy{oz;IiO*jVv1lHp*z!uF=9q-!<CQ=;ubq8(nO4r?GY8gvQy8J2ozAJfiW8#;Y3t6=D?<7SbkUY{*w3^FmgJl!ojMITCU{<VmPH)IC%e+A_2-bZqF<&~HOGgzgGG9C|MFM(Cr^H(|;!n=tpVps?t$w6NT;&S6DiL&Fw?tq$85b|UO$xMjFwxKDU!czk&K@G;?EhR+LM8GbhWdiWpVFT$%L)DgB3J`u4I84;}`dPR(hm=|#>;%dYn5fu^oNSnxj$f(Ga$d-`<Bd11gh};!<IPzTNjmSrlFC+C)=21CO`BCGezK&WDbuy|Vs#<5Jv(tI%8tD>r*}6PkPu&3BXx-Pk1-iAmt<fmjJvt#eJ324=tLS;rE2B%JcSj$IJ|BHE`f>EXF{&8%7+p+eO#7GtF{5L?jyWFlcdTb@quAKk?AT7R{bE<eUW~mH`>u&|lei{XP1ZEo(&RvsGfi&9*~V$((&9$OZH;>v?;IZ%-y*(W{FwL|@yp`3#~+M89e*|cLHzUh$^?sqf`qRVHYHq2c$>&2Hb@Lh{3LN?;#Z0D67MHIOMIWCOwuH|B{fc(l(al)e=<sLkn9Nm@{)Tcf0ev5`B3uN<m<@~lPi*|Q_NDrQwmbnr`%6@nc65dFLhk%n$%ONSJEugV$+J!rl&1RTa&gqZExC%v`cBfr#(-rOpi%#n%*(JFnw_Pxb%|ro#}_t&!%5bf0$m8UY%i<;gsQ*5uTBl(JUiBqff?|j4w0hXROLNkZ~&GO2+++XBqD^m6<-7p_%cSoimFvhh~1BIX!bx=Kjo+na?vTvs78pS!r4MS$(oT%PP*AmbEbJNY?qR=djbth26+j@KJG~Z=0ifr~yKe8ZQmD^@8mcXp3sjE0-(aTb1$~$NljKY5pL+6z8e#z4uh46W7WNa-N*8?5$j(kGQOVM0a)WP~S1APmL_0CR;D42NuIf*kzTH_CN4DoXZ?SSLayM8gN7YA<=OY5HWz?N%0O!H9)oq`Cu=N=^rhv@o9upxwHHOY|U3-oqp7Bt%_GPQQhOu@Pqg(d^7$OzRP=YnCvtdgu2YmgWgT|mulP#U&aa}TwP&=lir{a16;tE<tIXZ^n(oktpuNH;7xGzMG|}_u7G_Y!1-a2e}V|t!tS*KE8zV#*d^H2QEs-e9D}cu;NR4M_m$xD<Zv0j%R$4bs~;sMxMH{23JJcc2EOwod>Nkb{zr<pST0dkZi}gXg{4`Q1m9Kz-=-3LhX}V|@KzH1sHuKvf1m_Ei-?TAsS;kl33LRVxq`Hp$`wiF%21_Hj`l}&PlDH^d#F_3Rat%MAJUCDqvJ9>B)my*4ZJr>?aY_M8Gi}+3(yw=TtAIFXTpoj!c%1QDwE*nV1FmoV;N_}ms}9}s1UydUlgrxxxAm`JkZ&W&OAdFw0}XELooAVBGr*>_W7uNVlbP5cyZFqqzGXawhNmXhOO9Ctf&ws<KDe&I!b+<FSYR&e3J^8H&j||hIwj@oMCTHB}IgTy}g}E?ciW<M^rvsWJI)17v<w)8vzf0A0LfFF1~YUOMaJ8ZBj~>f0-TLutjs9X^oRo9aQ)BUCSB2%*p-Esviw#wxU@}-M02sMU!v0=*SZSIIy<ZIQxp@e2&p4m+wJwkl@$wQD#e`o_h<x%^7xMjUXCA<85#6rHhJ=j{NUP;?kk~xo-PreFRtKg(Z0jQ%(>2Zy56xa?D7fh#3;8W{2ERFr}K0?!QycKGNRD-XS;lBlPRu-2opjS44gkrD^4}2(>~PD!8?(3b2MDrMJIMV{H=|0ZoEng+{zp_8L0}+A@5%Q{nPo{yOuh_~;ORO+Zk%cW^*sKV0y{`uSDZeIab!^`{y91*~Wl(=@(%PP2sO@i>v+QGSu~3u}eVp`aQvG!o#OWN@RbN`W~6SV{1;=sueh3@+u@;&rg6r0)yx%R1{b$~d9@A_>l9g3x<K0L%$LS??WzBQ&(<A0xr3JA>K;o|>DPUN;$ZpD*T*rFP`~>mUVfF^gLZEe0aw7~^kjGA5Gy7}0&awd(IubK0MI)HNq%X6w}EHCnyYJSBYZ`z8k_2yHvP<A06(esEpGV6z|Qs&O?pM>fXUsj(xJxpcH?pIrR#;Gr$IMke+O&DN^!T|QHNvJzI*nC{%nPLaZ#Q#(O<f3O--IyQ&s2_(Xc%+8B&tpKOv$sJ?#=Y)2N3hZ(;e>{BO#l|U89Cuq`?&^zKJ|lb|e#i1B@QB+jgKq%a396%B);~7RLcTIgB$*(u_Zlq^^q?}KKJ-Te_C%9Ji2Q&q_{U-Vxl3ho>L@qPOh`ChRg*+WoaM5%V3xl(;-;!J(T<Cg(XLQ^+DJPA&S-a-MJ~}k`9V2LLGv>H%O!{S^|&R!6MqJZ&PIL%zl$HpZ!l89k5M;OoNdDx6~On(HD?-2s;IG?W||M!vbiy`{L2m3#L<{WTbAH!(GLvcAb=-I_0U;3m%X0`YkFPvm5B90{}f}G#*iv%8arrx20e`KC|Nrjz{*A8|H7yZVH!xPsDbQd?|&59Vf7(deOrY3D4aXbG>}wL12MrPnFf+7Y9K=US1G;NN}eieAp2SUV8`b=GYv$5pEaBp=)&k*B*Dwj35m<(^tvYWqxN`!1~J!EkEvbIAcTHp0X&>(5UHXDvEP)RX%MNR1`#W(C&x%9&|G$)lT0Jni~o?`x2*l1xWfAfl*4!@w*G)_k2SEoaFoGpsq|6cUnVc-OYkRaa2~Jcop8wVuQ_$~H>!KpySNtbou0o!AMlBa%xX^gR%>|59ajATwt1xVBpO&~sl2mh>zWr`!o2N4%)w#@0uMehiKp{|C66c!=#E2ni|$SFk-zTo3!LH$2DDG<*D1+7C^Xd#_b;=<?$~V5%E7+gn`h&)2d|QJ$z2xq?!+Jas*7iA-_%}NKks?>FJRygQ(Q019530Hf#~&t_%oO|E&2825bg-{Z2|w!gAx#Vz_~(+dUUQ~Oml<9*GrRxBl&aW9RDLW)8o!yrYs_fI2>l3O-o)0lMZMIay<~_x-FZfRJSrU2>Mkn(ST~@W1O-2YS6BzVr81Rd-sAo66G1HPvwzG52zuFG_dgJwrC-jMIAeGzU8E>rYz!nmc!V1K#loKQxkaRy~s;$d=A&q#H-{Tn_CzK8(zVv-2+X8t%!6$=*S4Vht8Jv2Rqo<TNC{F&obOMFtL%Jdj9Zdyf@dEubff*!0MmM9Xnd*C-qGXzGuLn0Nb4AheYv}C;6BBU(hbC{|uYcy%=w=g!r{Z&~7BaPZ`?<Zn24B)VH+<HmS)SR_`Aa&)_SeJ@043=d1l1B?aKVWmeb`H#mt^QLsOX2C6PH+zU?Zo0Q*r$BxQ>L@8>;Rz8^&r80C49TAYA8~Ad5Q}qMme6?cpySF&M&r@x|@C2d`teAF-)EZ%Z7XI0(R1UgOV`W3m9>WPqS;~h(o%-KFGZZzg5>eCg)M)5Lun{MMwBqZ0=#Eya!aws<@z(7Jv-uK_@I<X&bgW-@ym?kaS8LLcyv5Jv@XwF0Xp+-5y!ywc`T5PNa9EXL!CIrHRl;OVUs3k22iysA1l%{M?t{O~i;b*5taC9joR=+Z0UW80sZw!(K$O2$r2=~6dt*!U6N0iUaobU&aNBon8i(YUj`j2N_4oJnJJx&4pq}MpE^zbp2S|GL$Qz^o>N#jjZycoa&-(h)PruIc*GZUsD`7I#pl6&H0q~7743~oyzAku)2u}f>poHmyeQW3hLj6S&ybQf(Ivqs*0w=wsoF55N2h>?ddrs&fOdeqp>1?U^(Zt=qu<%Z^Nd;*c8y5AOliGGpc=RXAar^h?M*YLjZ1n2F?iVAl^GIypChay}VmqXAJCf;)T45Y%3nrEE<HLD=?^hiHPR$3cacdnz`uctRq-9KPoL$GbLaSlWt4qK=4XK_Ikwk=sR7{lmGL@a~5;WK&Z&V9kuY}+LOMV{4XSSc~*lzVOuCGg8>73MpnD!y__|r!xzS*{kuUMg<W2B;5qAsirFN~To_ZHgIew<rlKs>P?f<UU1X+r{(J$gYW+qL@$=O*dO({LC+yPVG#dTG>8MO{ajsXm%q+<iUn&aYXox~HE(M!fgr++n7IUFcuX0I0mSMUJAp1R24SJtMtF0~q%F<P%mtKObsXzh0Si`vm;mt~^3(QG9xtt=v6DoozVdrLQs1cnl)Uxc!VLhl{-G!g$gjRy=wBb>KCuD}RZYU(ibjO7QdeoeW+i!LNW<yr#Z7T+}3ZCY@n@!t<Clj?pJcFtyQ^lMEHgwoJP$rX@hbxWIIqN+@xKVN@*01H&q&qd^=B8Odg+0H4bL%iys8B<p1Pmm9b`;Uyv*_W$@T(_sYoQB=<05NAlfVm%h%XL)9YG0>R9S>{zD9IQ7qKh;&h4>}k6p@aICGl~f1$_%d<MRa@*yqr-)fL}x9b@h)p8xFAiuzuoOCcH?nh}TePzZ=u7gnH(SaL{Z?IGYDT{sO}U2LDMv4d0O31>I&28wW!LejuzSY~ScbX9Rw*=PAw$_OrfmS(#CJp?xUL2|Em8ZscgTp0nxFty3qQ*QpbyDJOsGoy)6V(7v>QykD9vlyG><zrrdC=X1!HroKaTQ#s=Xf0(0_p>7*dq6=t52>V7AE*o`h81Cv9*a{a8I%3^**B3BByN1N}QnskPKJ(mQ$~91fVm71RT#;X&ve{2-z793J)UMgogBmR?U5X1kbg0n^nO=@>@Y-_yQrea{w}Fz>-bd@824rx5=Hjkval!HD{QN^Oxs%D^>YLSBTwe7?adzBb*ewut`Czb6h_g%%H_l4Bdlbe>fbSy~g8mJ&Ne;gTaSFzD{s!AUE<nben=BtGr1?b5>8@94)E#nhPyC7MUS&(ZjFmG~sJ61Xw_KQe5HpX&{eu(3bGbP8b}^p1E!1a(lRvRPS|s8VFTqv#+f9@!Uc>HakSRCpj<yNdLT_cYz`D3q>eUbvHe@$Bi*zCt<oT}&^%#DlaK`z|#a-4mVI@G-qAaRb5_N%8UxwH_N-cRW3RyX9cq3A)KBbmg69e>$fhSNcKOgrze;$8A&TDZR7%ugvI`aoR>yHB!1u82`jk-70OP~lxIfOVZm`~jJgQxjpS5^0_ep7^lcj0waJ(`66DoYuaOGGZIGRjtf7fJ9kqA<!<+KvRjMyiET1_??vUoX>~HX31!))+4x=n&piMZ%x0o`Ul`gf+(b{vo<XIG^9(JakN_FI^fBvA*@2GOKdug1%YG$jY55t%tN!dcODER?wquR;y+rH*J<QQM%1y(|~QUO16qSD^G4n^*17KsXu3<xk==$YH5@=vtDl!^}N&4igG~)Uk>ph6dng$w3GFElgLGHB`(@5gYSbFB2>e=D!{K0+gjGuO(GY)tqUL6<CZg>`K-9NgcvrCDqqG9+o_@^8~e<&jit&U_55pbUkRLdfpOj@k@Ko0&XeH)ocC57!7PAR&^?&aXi0;{?4zj?Xs;oiwT+Yg_>H)&<CrcBXYW-$Nom%hU1f#p-rmkbc5isU%Va^CFV+1PBE6{oY_yZsM@}MtL<zOpf!+*Xs5%L1^Q+5u?_9ZZ=kA5pxt#*64KKNj2Tz_nsNVn5fHRhJT_%57y}oTzYI%bAX{9BzJh_5K$Mi_BJ4rhVEbNP+O440lHskFYvXb9|)A<9qU-iF<G4V;!cr&+h`POFO;`#<$Tv~8(#VCe1OQ}AXMVEFFU%H<PVmm4w)%X2taI+n?ErZ&~G0U>Qu+hS=uHFs}&chu%qoX}>hrHm>+gC%q+`~HgS!2cDXA2ia4?B%d@!@%0yR^r@@iC`|MK3Bm`<#dVwQcq`w%M0&TIANW`0f+=vs7k@{Z@icg-AdOj|TWwS^nk7%9NjJ|NBH)c?XTIBY%l0zhV!w3GEYYOoEjS^apMW+js60rQ9pgmh?(0mn<u{MJz|*^_eYcpJ+>x;M`hfOWG&ek_32t25%+7kK%u1{T?X6&qAb{1ZUo?eWEw(mFRtX#k^T2%k@5Sm!p@J3zf=Um6fAjs}$(3jBY}IKO7gBrzd6gNqB=T>XpRzr_^7-zR^eEBg*%n39!Amnwcgj|CkKd_|^5B_sUuh!w#u2?QUL=aCeD{^z*dF%D=gcKmICqY|wv(cG%JC{eSaSIHOAn*Cn)FPHgr1%seA@r_9~}78e-Sg%AxjL+lM;A;IOnIc08Zgo8!vHQpe>*GlkUfagnal?1Pp<v(p+DD^%BeJLBYjS>~-%STgf;>rSfe)HzWQK6$DTH^k}_dfm}@D|_eZ`9!SS=a`(Hp10ArE;^mb#UrJEtaRYwhC^B%!?z<a!CqO@e*O9p)QO+E<M2oevJczyu*V6_%%b07C$=km-WSRoWmcDZ=TSM`z*d`Oe?+`ht2q@D_>zi)n!+o3o=FUT`*p7v=wC_b6#kui3&Uwwl#QRaPu*DFL!L3JTrIk&Fh2mbd@4E?8P1vt0+6zz2<)#%D-jY;ByW?|BxS`Me~l(@83l~&kH<D8khMJo!%N`v%*3t(Wz3H6_oyDxkUd<AH0WICwt$b_Ioy~dWim$^-M>x7yTzjyMiW?Sx=}7<>I^_n<uTBH^;7^QE+SUqD-z>zxvr^eN*nupig@b6xW#bYz{sYd-YISyVtY1{!pCj&)6KKUJ4FcwWoepFKTFz+!P-)kAIAhWv+^vSSa^ox2Eojnz%sS(S}U!H{cu%(|i1=dShDJ)Q*^%{!9bvz;)uw!y?b$xO@5X-Garuv%i<QM`V<zx$nL`^<O{X+WqnL=^xdbZWi~%Zn16sxtQ4ej!mi$`?QJ?_$NW(18up`Q!8v=A?Q=AMP{hcF~;?)!9)t52`4_&PR*M%F(_!_qz*;yxO-x{{z9maPiUmK_py{Yqqw%|<8IF8;%DC&*P+9TO1Gv-D?6ofQ&Ky&X<A*}w5>R9rOZy?DjPSo<a5*5f=FYdM;cC@9@?x=yL5hCau#Xd%(D^fs>j_~_{~Ny&6IxnBC;*VulkN6Z&lwEal{1O^NG01En*|-T?@Y4P$}(D1l{wAxI-aK2Y*lVGwJ(8Ts7`W93kkiPel8`T}ca**K>_<(oUz8$)zX4Do4avmKybKl*-MQ>Z_2~2Rk3mc!HhL%~7zXiT3D^(Jr?x>TxZ~$)>sqNOiU#m~qpACxRJAXpHt|sL)@lrAA6BwTyNrI|oNccLFL4u6TI`Hl872ex9weR&Kj^;?)^`S)fmlHX!~?Vo}mh))iQ_@pfWnY)YGfg=vd^xOV?3&-3rc_y&af`E`gr8aL_3aqsv)sV|GR&qnHvID#`6MHt+Cya?BV1i6L`@ct^kO48uHBfOt0E4SS6f<-_G<yyff3wkz*8nLm~%Q41F&HXRB=Yxy*eb2C4VIg*VHugXF)hq`S=-fTS*Iygn9sQqm+~~!d&eobYqIa(hA(^I2<0Pcrzkr}1cBp8u7PLkmsxiKXhycO`1vd8MS3bE!Lj=OT*9BO2-7_6dRcxXj=<;{v7oT6PE;AtTPGn@q?cUxhrVbjGP#QAKifdrD56*-kX{?GQcp04PVEKXT<@vAS+d_T{m-1@`IGaUf%*tU0-0i?((I{^-d*P#t9J#2Rjob2@D~BRk9_AZkz89KLNAq(I7w666S1(y|5!?rx`4)fatx3gSaEhTV%;@V-t}X2w#v*@gWw_b_)g9<e6X9#obS43=!~U$T488#`WPPv$TFCS7!zFC5qk@&u0oGz`x)L+&na>HHI!<+)yGWeD-_-3Qzq;LCE|0v%ZNb+BU7E`O!fK_xqLdM9EkmmW?0{nO)~-=3U>8>f`O5^)hnGg;1iE1Xlk@jDA(lnQkSHKsc553N3M0^uFpt_Iw*PZtlGi@+gGCEOM-t8-y{t4ncIDDJc5M@^BI97$d_CjMs->@I^SR_=!GfF-sSIzBQ!@Nu=g07aIIaXXO7%tkM;J_)YGlTq=X6K|+>hP3tXNOSwQ7)HnQKD1kF5zNok?(Y36UO;ZePG1EPMk3ec@!l1?#sJO7kjZqc%~IZ5t`7D&JPT1$>$qIT%}s(qjc(u?_#iuEB*x^mrIC(isifg7FMXjrkC>+ZT$8aEFb!Ls8KM{=CrUMraZLe47l{&!p)#-?ZW_ej~Jxf0Ww(R%&~yLC{SD0KP_s6If^JgqIlMz<FyJO|3-Ed&D@>K<lS#k_bPFAF=#Gy8|WoS;JcsoLY7nobF^EiMrQgX4!25yfs(W&N<o+IPisX%OSqh0=NWZj!|BMu=IjtTi4*UH44W(TvWXq7bVviEVC6<81n1h(Z4MpAGr^)1x@^sfGvBU`oa6&@V<Q=y}2e(tu{x%{%Ws`IubQuNAiftAb=|})x)V?Qkx5<T~;k_oCJHT-mPnMB<!rFEb*$^Z0wyP(`*p5<{|E*9t&9TJ!oqZT!ytgKc#{ZYego*+Czpl5%c!~y#Qh=Fsu<E6V%!yLMJ!%3^`g6?mzT~bZTDEBG4toZh>=rm+Yopviw~`?AANQbvgJ!FV*28jotloW4gu$1$hTXCk@Vc_shpRZlwR;bSEd$IfVK@rE%FPjn{lRH&cyC%wK?p%f_pjar{Xi#;tUx@QB#Z_aMhj;}3p;epIG}LaA*q?|qE%WHD3{SrL2Fe#~D>Ws?KjiB(*<-fJvg?ciYM6&2-W=HP%=kL`8M`pP*1$C(y@u-c@FoibUU7?qtJMUGCM605=O_{|IWWBRglS0rwuF`^>&=isE0skieb_*-#hWpKJb5_?rCo1@Daf8@xy8lnOoG5HGKHRe55feaUX#uYbkD;T0yH&pkl+A21`_n_-J%n8T^r9(yTx-XR;rFuYD4^}!l3W5nVphnoKxfj=Q?!;C&<=8>9HL5FBT{x|(p0X)!ylQuNTIFNfN7gp$OQ;yZaG%W_C%D^$>ZX7bjYfxx$;BJ|wn@YIZD7QI@1fXS)fP~OoOEt27A?yRd)fggas2@9)T<C@ckhn79^yN90%uy)21Q4jzzo@{dK<LP%Ch+!B}R*{WR$E8FA*cn1o%J+ewKQrC3ukpzXFyl1_x{OVn*>OQIo&HW@N4U;k503)@y)s$Dvy+dR`a`+IiOli*TndZE*gg{rrl-L%DTag8qBbt@>DX7qV5~TC9;f&M=D?eUN_{F#~v!1i!-Ki7|`Io(fbmqia5<EnyAz;s3<l3JP#nzMP~hzSVCec~yn_1I9S+sSM*JaV=yXv=87VhCgKRffD?z;ie3pB*Cv@!9ryL+%=U^DoNz7Q>c!1LE?TZ;lEY&oN8_i{}>QYuy<C&kvlK`FX%;(efM1pGn?3LAvucq`b~y$-!|tjH*c-?*YA+(WwI|xlzk^n_%Vr*Bub2~HR#23Bo5YlVRT@*hZcRtEGrryP;Nlcve6_RSKY=ZDEauf+q_av!TD0nZw;4N&7SlwH>1aZ9e#lSdE)u}0&<rxg0Q<3MOU1`pRHQL@2B;!{EQ;a#gQ1q{7&F2<%Y}P%W3^}z)SH@tfxXfMH0LW9Twm)68>x?nu{Z`mW_lbXlF7wXlHBL{5RsSq4?VZWdz?2r401rhkpB)(4MRsaCklK3qD_t*VFFs&CB^{=n<?pfgrb5D4&8h6(~ioK=_J|n%(Wa{G)_z3Eh!`MS<C%XlR5T&M%%47CmLy@2#@=wfOR*(FX_fD_lmWH1cfT)_VBqiPN?W(Y9PRrl7N#v-Q1w?bna3nzp@rZ|u-K7_V{f(&_M*v{$Tc^-btiTalWZk+lThAi`C6s#1cQn~6|*%HyrL0>8&A>3g7^sTAFlJQrgpt4y_;TS%?V68$Rze7OXlBZr%nOYpfe_)ZztD*$f&0bGSkY(%Ki%&e7^d!w-yz}A#o3!DM9un~W5Y(<eLE4SIyx?+gAR)TMpV<p3OyXd*;qSBCPh=B#GgRRa_(*@sBY3|<S*U`O)4cxf$OnAq^yXQ6EVR-k6{2e}A!h_T&{9YBDtu>nf?_ht2LHEFrgWpT0>(Ap`>c>l$^1-wkz)Hht*hRwXsEk%C)MF$#JxL+K%@QT5{3eVs=!S1`8>!q-soWJ~eRS-VPbIjFicnv$RNqxueaV2ozu~!Zz4AH4?<S*Wf@UGIzkdz>cN835RLL^h8JNmt^jSvI`J%GNrulLB<mKF@gLnD{Hi!9fe9wgGfdR9IAGtt?{%ufrBX8Wh>GtpXFY)kRiu-M7o$kOlr!&Xq<!|eL?&F`>w{7#bedx?NkO+TQt_<um)Bn==L2U<r-u}BsV|z4h){Wb>V$I+V)lXnP&2aC~Y0H;F%mMU9eHwcEspzkLh9tP^sS!?k!)+yX%s)6IFB=`R77{#IJ|on7Br4CB=T}ur`Fq3pcx#}pkKu2HCD=Q>AW}8jL|v^QWW?>N+7XmmmD<(|=*ZboN((j{j{1mWI3ViewfmYBrI`gKcUW3j@LkXT{d>j_o-sUkE5A{zouYOLvvv1#cXJ)xCosai#LJ$)yXw-+D7$_KdiPn8-@bJ6tb?6iEo^(E+a<nfkFX5oX_r3Z?K-r`NeZqyzdg|lFU{IQdjL9TsfmBU3-Aw{J!82OxI%fGYC^V5;Z*;WHUW<;;!ZrpLHyk}CLX&dmHiF;yb@I`qK&)<r-_X6>K!@D+MFuqSvXDfjI|knw{mNgEm)iE6dxDx5-)klFYV9)-Yl=~L)z&#LB0sM_v5KzCe<=vpP-fR6da|!0=b<vA}O&=L$?TrHLhuexvf7<k56`Tk8s%Snq0^QHFR=v@(SvZHaN}M#lglmB%#@qHWUY6@`xL&YC_i)Y^&D#`NcSLkz9<UQmNM3;x3I|497P7^Wo2f%Y7aX=bvHQ;eSFA9CF~~h=C_}U|;^hrjr9loZQXd5bRzB5XDh}Vo?U=0$+ckv$pZ|@>JM>wM&>mKHd^jfY(FR>7$6hk0;W=wLlTTBFq`)&0;7WxW(J}Gf%%f50{=a0QIojw(aNU&-AhB)wb}fblv9zvwQeyAA|*_H7dA&n7_gQ1~-$Kf4a(J+u{(fq^53Gek=Rl#l7`74*&A}DnFS2i@(kPI;LBfVbktT`sT&#oa8C`iMi<qcb~)BRs2Zs0<Yu0w}0S4w)cp^Uq^gCEPi-PX*R5q#_v6o-~_b<_^&K>NbnhH?dh5vZS-lYYC84Es!oHv_yu@?*NB1h$0SdwY~th;8|UI;-7$YP7{9u<>vnaM-hJ55pJK-$ZAtTXgFkDd-`(ajQD5~^{YfRX7xuz<H{S;jz{^yBzISGER2y-z`aAm8k;Stm=c(Vkvjn^ue(GYtyI9nhuOL?n2O0V+(=o(2Fu{Tj@CrE`EZBtcsfQthEL3|iTV@FLUixcw%%uTSoC-nOSG7CapgEF-2d{Pv?b<c8<JE)F?Gt-9Y0^8fee`}s`pOx&RqyT=$1S_{#;s<4o37yBC|q^?w4R?esb9azXTA7oI#&go70}vBp*2U1u^F*hjo6C4*lK{O31~K~OP8>YSNCH}s2Gpx#VQ`s3y*?|0ha#lOnzJMZkER_y7%U{%~+YvXqQ3yL0f8pc3_*-B$1%gr}wLG@qbo!1S2m7*_J_ajCn*G=jqcVXg_vVZotm({2<RjRV+7Ay_80gVJiD#yac}XVuBC9*>Zz}pxT_AI5=R0uc=}ed~a{xBtE{0g`M(;#R&7G_?~#W;SimLT+Q;dxU4j}#`j$Cy@PFRe0;2vg-})%i>C{1b9J=+pPQD-kNcmrt&06>zP)`?N=lNG<>G0eAB<9k;IGXsfcG2(?V%0~K%scHmDSQRrwK*kiu%Xz_w)DpbYo?J3af3W+8?(xUj(%|vfAu9CM#khh3X=i&2t?dd9`3c8}1;j?i6XW*zB|Z`ycTmvIfN)QA_%)X>HtW{WQutaC^r4)q!0K_Smn#_aCvd_0uWq!tNqm82JHyDUbH^EhYRM>dWz44w3{c9h{b~hCbeE9g`jq5c46j9-l;~^$88`)T4OTiuSc|9y8u9A)<%%POsw6Cd}pM){Xl*XbVp1+1AlkjgGLMsM5RxlN&Z{(j=!-uXd&mVGKQLlT+W%Bi>?&eQs7O2tSj$2F(e5D}=s%YgP`FhrNca(Y7UM0y5iHtq!hB=-*rC8SAvbr$_Ik{slV!aA#`Js;Jf1ZOoe0VSM8d!I;Gt*X*v;-@afwuB&}mV(RYm^v11PYMp{?2D@ap2+eIC5aC_iu=&GUo&Vh1+rcd^wVSthY(UmvzNB{VF+W|EjYp_Um^APgy*;4*_y|h@KZ`rQW#>_hpSFyT%TZ<9*?+%a@efK{i;T3i3|4v*9${wnKP$b-UMy{yk)ECbYf=WR22<E-0P>2)iBa!a22SP=<79;`H@kXh)lwE02Nw42;`(LuCDZjw4F866vHxWqTeb`j_~MH?)-q-J(jGmQZv5DCMlF1JK3SuPq4pOhEyXV4ehb&GUAS=FIy`^h;w5|cE?K;f=1u@Ce};XlmlQiAD3rznP{wltEMS*dR$p#?a{Kt>L;3mc5uE};LjCZkgO6BaFw>piUpc;0>9|LiqM8=#14D9JL{#&Y<F|FEXCrAFOrKsN?oa7S9wNv_v+JUKqZ{rIxpq4)+Er7?s;@F{VnI!|gq2Md!>xf`7`3(uh7Iie688mdukTA$4A>(6z;66NDwEUU>j5DrC*(X^M@CHAD^7E>Mf;tgwUYKNTj1Ct#c5G(rFCtAx~f?o>J;F-_;j%@zMs1K+BJTMNP$BV1yp#sJ3BK9+Vam#a~0^ajyyyXT*|E#;A|hF5Z>3Q4Xh!eZ(X2sfds$8eB?kG{WQ2y3sIi8_15YfME|Z<n3vD{_V7q>jYy9P|E|}kv-Q&g?poB>rN(~Kto_AqeP>a6CF!T35TQKxVfpI+Rvv{Jx^bISv)CDCoxi|jF}g^5!5mVP&FEyb$Lr5+Nd11^rUfTte0FTn_lq1cdVtTDR(x&s{d)Uf)*8?=iQDe~U2@ufvB1#~!|_BoF>T~%;rz>o&B?gBeWK6t??0)VvF%5#;GcfM$JS<URFm&&?=u)T4FqobgK`Rw@Bzbo(Hczi@#)5l@XDC6CVzgAQ&uI*nF={)OF6Y_S<X}lm)ddd8l7oSBd0MFeE!T9trT+OxV1R)d9^1i^KIwO>Hw_eZ@k2z{Kcb3q1;4uC^=!aLM#U^FJ+9EBQ57O6i4o_9{CLWKjZ%>EL2}Od-gk?pE^}&3(hYX+k*LJY-{*)9J#jY@qcP7M`{Z^Y{s^F@5hltt0U`bYXr14##{?4uOlr}YvnaI++Vh|S1-APyWZh{gZ7p3Rs9ui!v8Aa;c8a(u{uShhRPQ3>Jt)fKgieaIVOtW18lu^``CIdj^0PsXni}0Xdf)kUx@@1Fvk<ko5H&6`jK@R3)qit+^R)D?Uh)+!`KV6?ll+Ti>x0Qe8yR1m*9_fWZJxs;4T(FZ~6)TaNbV%+Y9$s24H_2K&<qy`0M;l{<{7N+Yw|LPX`IRsl2`FW$%ip7oJ5%-xF3=N6`@t?@x+ZST=S-9OG~4i3oPy2v%f>Kr2;L)?Sf|_+_|=y8u%9s@{$MpU%`6gFQss2GiN%D9H2S%nI?hQJNbv;V$caW^6uj8Wygwujq2x1l4Hl_2wy5f(=dd#b}E#i#ef=>8uWYu~-ST^SSB(er<M{Nd%#m&si-8q+0%aJDIA-kfZv89FN5u9PHrEDKnHWU^IN-rdH(V4ZFA~YPO&OI#xs*5iNu+h+F*_Q`nrnk6>mKPRxKHwj(=czSvP%xZ}l4<8$u4Nt5o){pS9pN%yDs`+U&&K3^ROX=v?eA9DDdJR5yZno}`%-itYNUd)?YF{ks$Pw?E&Cl~fv+9$`yjqmFaoVxJ)TY{#M#r+H;9Avy#LJ-Wh>|%*J)eRc1c`ELcZXldf<5Fj~%qy%Ror{|%hVH%B<lzP;qU&MAUkv&Fvkw#y%UzUD8e=`TS2-PKhL-B+F;vme#yGO*P)9X&^f{`vw8fZ+Xerp~$ignVsLl&J_8K#$SI0%2qoX@7%I`XUeAnweh7Re~eduRczo<*W@DaT_FX|K%-Em>(UL!{qbY9pgN;l_=Zas=8ckMQradri_m(3bx#|R<fFgS|GHEIN;;=%pKCfJUfKX8O69>6bfFAR?K@zBM&TetjbXJ0aN)75V6@Y?sDtJ-wOPHjISqjY@>;`Gy~2ZDD|Mc@WzErglC;TT&-F2?pafA`6quiri111~oX;JxD5|NnQn#j|@U^o$2S!ZeF-;Vy1=rVnC&_A;Bs5iwd&E5IRQ<B<%$0dDg|0xcA9svJfkpe8MJl4krLX;M;x2aFt9H(d@bZP8+BrJ^=z1njxJ%u;hiw00*mOHC43YUJ2o6R~W>eNSGfnt}%HSW}1A%6J3MT7CHN>hB<>w`h?LiTi%Xs+Bu;u3WiuSJ%|kt~5biX{uyyrn<jq;}_3PK#MFUM3qcM6BAE_?*ius*BPdnBpLmeEM$aN#*8#4lv`)4vsO-7l~T?aF{c==BITs9Cx}UsXJoo4LoG!qO1%;AJPb9(kbZm&4icm(zq!1eAI$1!6s(X_5NuijOyl%6%;Dy!=CGR;bpFC2eWo;Ov0%Fvv_C1V&=CtZY<oO${~Fx2SCBTDzrV7};?A3X+|Dl#@ec|r#7;^1r<Z)T(Bbx_n4o1*K1nIqYvs?qm-ezAGt%MtvDDy@AfJc={%PXoLF<ld=F@(4<~IU%2@ogfFPt&)HwJ|3yy!oP-C}C68}0hQ;t^i6XG~7xpJN-Gk(|u$ckQfg<n0z3<;q_mRW_r~6yv|AAL?BCLqWk0m1n+b*3ppH5g!igp0DGRO7*`yp{rdw>~A)}=^##^X*$q6R$Pk=IjUH+LwHAbK07{q7gzHg?0MKbz6aXDxWxEQ;0@uOGrUWezjKyG3QlP$Of#5^6Hh8p_&|EM3xjI~IJ?{B44VsdPq7*HhYiIWhy)6HYCvEbLuW)64i_noCVsm5VB3mIc&kGH&ca6<+Yt9|cl_VdfPmmo>(LKZkuDdn@tp>q$l!ku$cgBc`%U|jKZbF0PPb{Ak!Re+Y-YQgTVm|F0h!=SCHOSau1ewiWcgQ!C!^^uYBSqi-4b_K6(+b;58Yk8{EzjO8tVfY*noKwZ;2jA0UiOePTtN2xSLtH5vYf(9_mMZQM*1x7g>FqW$;nVGkHt&O!6kYm}l~q=$RDYPLwXp%XCZh4e~O2^_Sr1MemaUFOc9@jQQ!gIaxoh8T(OlJixmptKY1L1P@{w8HYj)&$tt+f5GnIOYa1rcV)1XUH&?gxrMIyG(gul|HUiA*gY$_@?BX<hc+31-+TNpA-_j#*}HC_!)m+r4A#X2*kZWyaKu;Z8+k1s7V_lEtydE^`iHOjY6M@+KU7RAiS6Axwxs&j^6y%A?%evj<r4P0q+U^9TYbP1^ho6}&;>=A7h?>4q-Q~K(U<H$Y!sz58S7F>6axR8oDwUIBTeCkV<P94ef&M6WEs_ruwIct9tpl>FZ%?A8P=DVBjF86k-dQfqT-uuKAPEWT-c2`M)6hiI3XB)p6HtRHVV{QP<7aDV6PRks`zNE%5JBa)~H33_CZzmmA8NCFy_z?RpTB#`f$#G|4zlEKqBCgtmtZ5N2riY1Sc$98^?{mcaNV$u_8>zqguQlwHFw*JmUeJ4@Cw$k7E=Y+Y@?%)QFErnc3`+Tym6V#)TFz>9O~5{Dak0e3(`9ce?QpYsrv$yA@3YDFT>;1I>Sj*cvy{`Ub8tiip2f4Z5E;#(`;lHlhJeI2}nB_3DkMIvl^5nc<tVt=-afbGyGU|FPZNPlt87w6;f|jxN@7aD!j4LhszU>##|Mb37h8o*z7^$9(?s&wSPXe@A2OEbKgW#feVCO!H=rM9cTmJj<y;<9AFh5EMsm7m*~br-oX>G=c(e3}$8lBz7uOVEYrkwSt(L`)Xs{_!U5^?+&!BI3FBZ8eok}fI8SauqC6;h6lq&-(Rg?ckvpw%*Z<pRH7}4dns{LA>NFx_{CYcD2u-b+<#YzD-FE2s7t`^X#wOOCfjM*M%u>EomSS(EM+sAt+E9zLQi|~)!Y{F_cj#tC)uF_xT1%}2XVp`JrCfDp5B3pX%6jL495+4ORlT_t1-Xx)&EqE8a2Gnie=MA>+w{qfh&6EMf2~^@Q-;GaYySvL1hv<00J_fm@~a265#uc?Xo+1IN^pQL1!~v(Sx4f9rKl*>&jc=2E$vlb4Y_LdU}_^i82@Lat5oT;nx?U`4{{c{pe}SR`eM@Y7|`2Lv1}k2wT-F8lBE|y}BsiDSKgvD4>68>Z_qy&SoA~xlI+*u%_sh+Z|<NA6x$Ks&N!=D6eP(<^9D|FC5(8FTzy;^c*pRYXvyGkAUA;GQJO!%9-A`F})|YG!9Cr7i4;>5IGG3`H567)W^zUkkNl~7a>N^pZSp?3f6dmk-%`w(<+D&VKa#<&%pWFL6!l*O?)l=gL?A^xTd_?B|l;G;x-;$z4keux`0)SLp#OhB;d}$d9ic35`OnP&+x8mua944*xgISk$WZUdm9m#K*L3n2HG~*MjWYik)crsZSCHCp6hApXWOm)EB3*rpi3xFH`t#X#rBNQ!TvV<-_?J;qTC7*u-tv<p#_V$7Xs2~EpTj^G}Ql#bBJ&E?s`BQZe_An?5XMkHj2MUA~%Ybg$i23FPpHkR8zENG4b|L7H9J3j^VV}SboRY4Qt3R`j(qE;119uY=|{fkj3Dg=jZ@<;gb+S*HGWdT8-XQd_sUTkHPGAr{{=hJTk~2#*QBzFB1fkbXxUxzl9^?$4r?5C!P0x`b9$2<Pn8~ZSlarujYjYM!C51)%MZhzvT|<G=Evq=1+<1n4kOgZoi?j(r}BMUV{0+4mlA#i7uccz;Ix*rh%wg2@*+wFO}fa2u5|~Uje^jQ5U>a4mZn@;QP^S!&oVQfds!o^Go+2RS5U6TFb8!m0yG;+$u`%Lc$x4lxMb?&`!JyN$1g`h4KqLpyb$y{@=K`KRdF}u$*3o)Ur+5yNt*SEn8N$lkO#Aa`pdkFA*uM>s}&$zOh$S8xVR0tGdvuM2Hk~5~9H{_(h2m^@6H2-Eo(jHDkr7*Yug}WzA?Y(_8pW8;=sYn}c8Y!kK0xP4QwJ<bmHvo8F1$Q{RDru_&=7xTWSK8LYIU_M;e$pC6dTbhrawO5#r9qF)Z-zWk4TfykE%2cQnS+tCj;;UDrN-6jc<B?8aJ)a1{ZXKL_e+n%0(T@+b1wN-;=0+)7M`a5M$yi{P%syJ)wrN_QyoEsE}|6YQ}Ge-Ra7?r?YM4>2BoCn-t{=pr0Sff;m58}%c%=0I4EJ-td!V381oRzS8EFC)q^c?9kT~nc^F~*u~1v-e2I2;Rw!CAu|P)E^}u|SrWd;$1>q|a2-0{;0`uzE(C0#KxjP_yw6x6!Rv%;pybHu4LGP?NrSZH}$0Dpm{#PfBT2H5W#8yI6y(>;@>43(!>4qD6Sf7hlL~6P$hD)v6G9FB@)yVzDH|OSlb+DA|dablMV)lNI4BuyBIL1N1t1{&o0%o%u_J{DwRRA1J}ki!tJi7Sxg=!mp4w%#xCAjCm2^*NBRp%4(%b#MWj#XvDFmwk2I=lvgFnP4Q4JLKTSq0qc}?9lm=vdBMOM1?lf_sT$y`>fdQ3J@s`N&vdA!wn)f<^BSF(s2bQGD4saFcrlGo!I1l!dc+60zpjznu>s9ZP-|5dmkGTQ=AYKqktX81{>~Hqw)J}+tFq$o-2r?%`hS?MS5#T}v@y4>n0rH=ng5r$KfW&@^kz=Hk=Yew_V6sh9xhlI-k((7uJol`L<55EGC3~9)fXUkXMuqtG=Z%L0(=@hod|G<^Cz2S`B%X2ywn9R72%c?A-Xda;YUR{{GukALwBYk{5(C=YlNG<72)*eE#VAsA^Mx0sRw%<Udz@I;r$i#QoL#FrF8e$TG0NayT^)*J*BevcN2#2YmF}j>j$)m=^j>u2Z<Pt19*|TM8a^sm_Li@om8KS5bk>sZh0`kZ<Uj1wid*THxmi<EP%VYb~B8H{IdmH2AyAIHr*SD`QMBAyTUzMi)8uVA>kHaZ_rH3*r;m6QI#|$sxS<K@qIkh-==|^6)u_}4D-8VE)~iE59NZ&k*jyJQRS=2V@89fqHG96b-_z1oZ9ecn?TL_qSshzZLic4UoCG#SWU=KhNp9FJmvRteQUyZ@L*gtcyLXeNoqOyRKKuXe~Q-1B(OqN<6bWMvqagrU?U!OAG`BY?!ui!Z;4Vrym~7+s!yaNRgacolC7D@+m*&!-)g{D7$uv&n6@Fo_fe0zAlYibufgdJ2`8Y=$8l2L)<a0JzFqZ2vPR$C)Q<`l4a%|$mtL@Y8Ev^!LNR`2&(o`8!!|;3u{+8zdRp~qdMZBw#5}{PLXHzyT_v3GPSf3c*?55Q?mgP#Q`YM?A~g)`+y<Nj<qiNwbY-H)9zgkrQ%`Wn8^*~Nb_5!_=yM#o|Lp;rPclodj`QHQ&p2=2C}8!E?LD)bDo!j-NX2&f8z<CXT79y8DE~Bn)92VzU&QW428NhUEsms3ns6^p3cDAFt|4&(T)0DQBh8)4BeIY6Nx*Oe5_D4-7yOG1z7JaqaHu6&szpt9k=1CBFkX14EdMp39>X5K2T7wb*9;Ce7^FvMjqhn3BIrxq1bxX*R5iNkPmnmi6n8iYzhAWyx9680`h~Sn&9OV5#FjHKv!oh+=Hb^EOfADN-wHMR;hzZ4U8Z+rfGh@u3jfM?CpX{(%O~6Q4~@IZAc$C~C+;eZJkdWj%l`Ur;f?7|a`qAaX+n18X1c0^o=Mt3#HwY@`^$z58-@pr7(q5R#@3CwV0}RdUlCIMtH>G3bD-t<3MZVSO|kfb0%9~B8I4HUxVzKvA)P0<1P<<7JXOapZ>|lp=9fE$1~jr(-rn4`pj}4uoKFvouiB%?ovX{$R-IAghIWr@A6RvVMMShC+u^q`#nmYQ*r46gr8Hh)ADphw6s*@&f2F!BUjeV+jjA2a6v`OiutM-g-2rE+U&!C6JHQ(vlrg(0`mi8AlD>b2Z|ToL7B6~qf-j@(*2+mWYnGF0&HD2+FV&iP+MK{y%5zK}3itmOaP^Q0ULe7*aF#|1L1`<&uW^DcA_Ht;yFo(O2>$FESG1|^GjP9#QL%2g55LT<S+l*WMOEiIH|^a@;Z^Cox@iZiEwqM4IF2miN|;YZOTCp~vjQ*Wg|+kN8~=j<4$~KLq?ujNPBzjtM^>-{@~fC#P%{51dWr@?ac;5rBQj8o*V@B4ya$C-i?s+J&Oai<AU{N-a|dPlSBU$^G_Z{CXOtNzTE-2=IW5FJiST{mK2&J8K!RTp>!I4EJpVOgJvH$pE;K*8F{XmM&GwZc##>xW1`cD4yp7SEMwkUq@Q8!;`R(9CBXK)(zo7UK=ib?KS0;2gwQ<k+_8tXCzUkH}$;mor+0cW&jXK4pCgNTpaU;q%Z^i0)#Z?D*-=FyMg9Y3l#WyGSZ#(-NK~g9$GD$H|yd6&1A!Zv?#xYXXWw#}rYT9fom7Qx^Ybz%StALy;aF$I@l{pgpy+{?X^(f-tEP^Y$DTPY=7<SN&ixkcPs@Z8bTl#B7F+To<J!Uo>w7eT`*lj)iU$^NE2P`Y(9~J&kICp)+^`LFeEyuU$1mgYRBhO(y&yh!SMUT+|=pFN(8t)&b7jm#uJ;rP3s`-@Xmo7i&lN)RE^0e0YBI#VF*O%$n^P$)-HG<rkGDYtbkt*6z575&!WV~p#(6e(P0(^r6p9Z!->pJqU0Qp=Oywn6&)@NKjUi9l!Oa2g3eyxz7abLCMr^%O<+bn~Rp#B>XzSRWh4p9G%2;VNk9T>ce1V35>-!T&WJbq(>)3aS7UccdL(f&})&UOjqhDznG$m^qLxWsZ-W#y8M{bl?#UYups%%2kmr=E7h*)DJJp+?JZlxAK)mD)>F^B|YD<}ohgfLG7~Upl1d2fP*h2JieL!@O|;n5-A~=#Onn+eP~F*^Cuz@MT~HL(iUk2YOtK|GRzLPg{Q7zU1L>xI-RJYqe=#eagfiVsvA3;Wv#jo7sMmG~xvUp6pfliykX`V6)4y{f337_s~zvp4xr)g1G7JhB)4ZMHlNA>Zcig`bb&+rBF7btE_D56rt>g`~=<{Ih_Yf@F2!F!o0Ywnh16T4~dHMYwGHlAGz#~x`LXMM7W@C?BUu|#fZ~oGf!xHt~6IVh+_+FOK=$vL;hYyIP1e=3BFi@(>}x+;p+Di{5`-w5#je_eGVlKG9KO|@zi`djp#`?F@NtGv|DN9Q3@A5X?n?%R>ymWH}#}}9!&a)XV0mmhw~=jMES?}^H|;3{tdCKvSqLiJDcgcrM>r{lGuq{#lwZ2g)Pkw2XEli)DrvVUZDe>e;`-6hR&Yr)Twb*{|cVgO66`<CCKw{sgHwL!7ue%K<j$0Go$8QkR+9`?!fyo6gw*-oD;0il`^^S1i#ldT<!mn*0_c>TT9SClg~%+#oa=^jd0agi3SWV&=6=rqgO1+U+QzhNo0YmfeN)xV%nPmAB2OJ?uGrdUisfowhfBspW+Qa&)LgAu3r@4;~byLS$6xbPtPyAwbTv_icW2<wynQy(Xu(!BgTj4{~qs+n>c1>&FD{W426~}q2+oso*SDaKMkBQayDMXuh{=X$$@P<($do5H<E|q-`Af#wSo8Eb>L1HlG(4HeqR@(C-H!4z3^)Q;7QaN9f|B(FKaL9CO=`m>`K`6{8EB0VrF9D06w{8O6Wc|W%m9#0Adhf(pVmU9eZgOoig=*!Ut=uFVK=1+{Z!INpohY#Jj5``oEX+sJTv}|9f#=D8zbvM&i-;AG`-SjgLt0n@aC1WpcQSw0_=()zio52Q=RGE8d9;zVq6$qPQ3j$jgJUm12{y7+W@ed>O|4{wY)7u)5*OxN%p;3L*omr%d7BgUBFE7dZ;6wT4P1N4f8qigHcO+Y+<I<8`SshRjQCAM5BC8|Ug;sk*vaI*zcFFCw_ci3F;V&^DN!wo!~@7f-&y@^Sz)5-Vz%7tbxyV`5;8AG@Pue&sSe>P2_X&F=WIrR!7P|Eg41zK2rbaAGVBPK<%fR{GOua%&qu;hY?tj|*G*XnZy1S|+!S->+VP|6g%m0$)Xut>0DMw{HR%!X8MBNkE7pK!gzX$Pz)>!3fAsNI<s8CL#iExUk43@DvaohEYUi01*)#WDsYNQH=B0M8@HvU{IbSZX_g~|98Ibdvg;4qW|}P@19?su6w%r)Y8>er>ah!GB%n6aFlgpzw^^|BksDizsHbB*_8<n^<56$9ysiMv&8hIwi~qTdrMDc7R^5Wj=DZ_NDr&^T_dhjmHn__d%kGXMyGIPX^ygjIXcXBNFVHfeH+%DdkLjHo5(3r+*4T28gChEq*uA8SLhg(QT#>m@m(M7egFOUK6<-RT0*<F_0xQ<%MoO^qK-WMu9|S**s%l7%6CsIyG@ch(=OxIwobjIHbuv-d`~oEWhI!}5Y&Wd<>@})PCuOcy##Wrr^D1wrGwz<8;!!b+0R@4fWFc5xc7ldclOG?q5558gH<hXZ-cr`zbm$_46n}p9qnY4$fR|Gb0Al*dZY4QYMm1Q$na-ou=Zs(i?7o%Eumhao#f4q%o&pT*;~cS0+n#kcwHr9@PLfs^W5c`sG8_4<{KPKQQ5Es=io2q<>lw)sV0K+^JE4K2L|l08X{cPvLQM4WN2p!rd!v!PdKA6?J9bWHndC6c{-jPV}$57V#ptw7u`E{^zcwM&-7-EM3=EpJ=<@1sXpTi1xZ?G4bu0Q>Ud%Xw8%<8JW-+}pu8QwWnwCCoYG1-b+Sf$Zl93&Qd$=uakVF%qJuAX=n@iT;m(d37t6(&g2^iPT#q=Z16N!@qrTvSb6%g;s>~wVlrw+E@l0dX-_;8hEv0R8+PeCW*j@jix!=x3jfwND5>`uqU82C@J`j_v;K;3|IS-?wA#P;JjVh~Lr{o`74@zWqF7<WVIwLQOPDQTWL|YwJw%I9E??K?HY&Ei{3KMK)>)FNg#Bnr<T|f_W7tnP<eeM?SB~4VaM+mYGxO&;1b~gILGEcdh;_>d~9x9A0o0q^=qEhW~#HU_$cOBITi6#((>{z!>sEt@jFWpV=vb0W=azP%|e0MIeMj&@?zPwoiEi!$T;4DEkZ+2i}y?NQmvxfRkyfiS&Ib0*Y=B3BnF{R$Y7JQ%AM?S_G0ZcBLokHkq)jUc<-HPW3{~-NsvDSp}>x2(i1onAjoq2&Vt9Iwf_jzNMd4Z9C89ql<Rnl(({R7Uo@AKrqd8PNUt`Vvm-_mIR>)P>+c#4%Ph}RFb8G2RC_}(ghQhKAbK06Z{Dj2_Pd3DwJk!I$j6K~C|R&|2&uIdS0h1t4J@0KyFV|KDG2+R8wjpP3)r*Uj2SD<n1JYW2Tk{NjNs&)ll<v0~Tv2oSPmtS7FV$&Oa+qCH`PB_`gDl3qxYvgo=G?CNB-^l5*G~vyo9_a$E%<S_<6s##F2Qd2@Qd2M+Qk60WWNn>~nqD(#9k#T#%VNZ=$&&+he(6#@9}5qGitqfKUwofux%x%4x$Zebo+^`Ue+$^(z%V#)T3j9Xpepr+gZaJ0<lg<;y*qgL1OJ$zwmXY&XwtLe=XXE#eWcoZ-<B3_@68(3<ms+!7e2hPztbzGO_R*N{hF@taqyKxpNoEz#L4gKkoUcDh0LXgE%WGN^Yv@b0@YbHu!85-s<Rx!yU$JL-m2zhZN6S>meR0h^G?8~;hL-D&!5ZvnFqwcVZqK{%Pez+)#(>G(mCX5>h3AcZAfl5Np2W^PMPp;do}{y@L56n;XrtdenZ0_RcA`+!SIdT@PYgIDifi}IsuwVO^r6L)s^_5Wn6A=4p`d2sLC^rD@EmZk19)Zk1CVz_V7n1RUh9dJT-dQvilY+nEckH{hv4=`-UYq8-Cx0=?fN4-Whj&ot&KJqiXE<a86QeY_qf*+r4tfV`Focj9uAx*Zw()aVcF|-uCQWkKR4@DNyvTm=?9`_pH~h$xR(3omgH`JE^~4$y;@Edxg$;Wk+2*E7aXDN-6Chx}sO#jgd0Gl2&QetG8+;^N(o%pwGE1a{PjhSx!}RX4f{epRT5U#+2BU)&H%!?iqjV5$8<tC(eIYJj)7wyU^Xkt^^V=P@`S7MOV>MS9|kgnNnSk$yVpJ@CJ=J*}D8WOt!w29@TGH<eZ{+)QLA$)b6Za&rb8^Tb<{dwUPN&r(n6tkSSKov?3?a8#C*>_B&cY*1le0>$H<Y^BpqU@>a@ieKXqw>;o|WWZx!Nu||O%31}1=N$23EGd`e(T)R$ut@_w9hxx6f_Pra1uYV%KU!&^3_AT4g-T7-wgX^PXVpL2)WnbSm`1<NL$jH8<bEEurv7@r%|NhpDPgmsjy7A^ZO`p0af8Jel>pNH#adznWICXYPa2;a@r2F}h9+eRf&9QFit7`{s!v?n1$#;pVC|k{5mXnjChUVl%B}CPzGB@&p2hEqTOa)=v`L5`-8)K~>tvVr`Vnb}YhHTQSRhDCRw#zd+JIGZ%pReKqjGdGD&KoXolq7hYnPF8hyOHni0V?^MN)|fi-|pqQSHAc4c4LeDSI0Xm$fLik=JKnHhiuR-g#NbJLqYf@Nc*SMIm!3tJ5#wb%REuHG2i>D+qrbe0HJ)23jbgkh;`^-X|l!lUsj;wYacs!Ypua$%k-(gI_KJk6sjlP|HVFw@nWpImUESHO1hdnIQPw^7^5ufoY^|c9i#Zaa5fD+@m6t@X}czF^G3*%IXGG5?%5BVMB1$EnU<bXJdbj8*C*oHK%;%GNt-axp#AdfAvLakhxCLFcU7)t4;eY2bt9O;QK!zTy<JE2xUKfTYW{q2=UZJzjk_;-$dgK`_Weez9N490m4wI(r<~+RUQTE*`NbK|MduXLq4#Uqd6?ws?Y0O>2Q~5BRMZcq!R;HG%%5|p){Sv>8l={2*``Ho-J|p7tMHpzcaDEV?_aij;-s6}wCYtit<SDzt%oHwuYcq6$DRD1*)`*4+`V?A)QG2XI#n;uoBcS^oj3c)n>TaUOB$IG`c{AP|6Hofh+j(;V!g}mVLt6&;z?u`*pJm~x<8QZ*@zw5t=qH_jXWE%b`NgS?U2)f7Gb;0l+$LN(M~UXGs|e-q(Xjwx&k|=*JbR$&F-O|b5nN(ZoOuVY8v3yed@5QBu=<B0k>h-nznm~2h8ExP0Aa;<(GM0zgPNYLKd4F)c5=hEw$)-au=94l=P}~bx$U={cLs9`#sd{);WD{Y&*zVtjxau*!kHHedqOQJuXq5%zX5d*9T;7{rKVZyPi8*r)~6Z6~6H2FV~!XcSM&(eVy&pkiv&M)T$|8ti;vIGl%BYl8|_6wI7?FKDu^7>hat^KD4BH@5b>RqEx+B(>L_&zF|s()FBUceCds)j}2KgB`tA4%6r1ujM76<8)IdD;J0%&qprd`18uCV8P_a(s$Fp1SdE+cVAIl-<Af2B*{{#EhJ~yh4;U<86!}ncD)DCA+?7<9{%nvw-?J#ug>#*y;n&K1Rt5A;9z6qX`!U~%ApK<>O?o}y&+(m0e=iW8@s1194|*q#lTMAV5^pW5z_aaENR6)yNN9UP;`vD8!T8R7?kUeAcm2yOa+?(vUeF|WM|THgzjB4?UreLiTV-El!Pcvk?BywjJ?a8C#k}9)visS%-_Og@j*uK3^-8YX8^c<5NXbz{&7~)Crja$pT53-gt>$tyrPPddNR5e0X<mN^R+AnW5mIZ8j_)*Rh!u|orR8g*3-e2JXf5?)ozkottUIx8$|c4iJtXC!;hFN-06lC@ke(Du_rDgT7nIV?10gwWR;KQ343^l_p>)mxlz7${Lrd)bz#DMsZk<yy`<vpd((jba4QQvN=ta&dh+*<1#vvi^#<gA;<d_$vf9$QayD3`|q!)yyAbd_R1qEITP?G9(mSit;XGlC3S*sPT;H-A7B*uFdZ2V%FW|SK9lkY@PZS!kao3S?P&}w<!4A@9NMs3?M_H)K+*d6fZTvw}9`#GIfe1OjgZ%M2B3|1xh40q^dA<puar%%73T8tj329CW$rM~GrF>yE&aNKMtuCRf5N6~BG$!Dd`n)SW>9bo>;(>Li4Lg?dy^n-eD2t6xEKO6`T&6+Icv%Xj3KB$O4YTO6R3+zCf8+`xb>Yr-@NI}ca3{y1<)ue|XRFxb@ML5qsv)F8?-xOPc#r2BA)r-zx@RVm?WZIIvw7D%Nc`|KDUfRMKS0rRYc~_{zbwqDCwUHYkWWvU;HZs3a1G8t~%*C&(-Z`r9i|B}|zPB%JvHBJqxpN@T-IS-9gC^ei{+Lk_eG~N4O6lW*^n>o%xgI?$NIx71U!3FBkS1OYdAGz4T7Ygtn{9G5a)=3N??B=q`}eQ^!8HSYVfCIpdvF$f)y-L(&53fXanTBRo$oQVa(P;@275GEGV3v4QmahKxRWk^(=8wCYm`r?YH#E<Y<S)K5d)-%s@L*uy|h^$dh;muaQC>Bb?3l99MUFuaU_M7hkW}UJ)3cBBiwr{QKHcph~3Slr{y9EFl*G1cQj-6z`kl=lbJ2mU4!nNyAp4zc0wXwmOh!UesHc6mtVB?&VlA7XQ8?`nCB(IcniEdqZKy85U<$3=Ki)?Krw2Dvlb==pI6zRnWt6Ek3|ifA0_n+&5~>Dz5O>h0>b`Wb4mz(t=e88eUnS~_+$m?hXZu94`F=!ZN0a@(3{UVZ+^%VA_HeRq*ll2J{7D<75@8&uf92V=EBLFnnt&8AKfgn@Efz<MHTM+a<S;lH-##rds8zfeb}({qBTvsGsg3wF+$>7Sf*UWu6E0SUF}+)UG11ZjNLs~O6c(kyPrfEsm=MS4~of|pYJ@1lEN?Cn2Od+S)x(5nKN19moslRdwz}nf3N2^p=+1t`K^#JKGgS9p5G1$bDc^sE_(h5BMn;NU5tB-$;SPNbsSC`zZ+*;$6>xKg)Yv>1SJR8PDU>7+yfkkGw!CsHy-rS4Bg4N7uUN%n`%tM|3q?`4zAN6|26}R1#by)uaSkBlhFt{iPU=lV~vU6G={vV<B4V=adq{mO+5}b8U2kr5Wl419)z8aC#QmzgZuY_&nW(r5TW-65KjXKH~lw*UkY<Jj_D1=5{D=6K}x0@_mPw2+YK=h*U|W&i+?%LJcvVVxws17IOZ&ePv36z#I+A{p2L_*Irl8XAsLj4QY9`fBxPme4Wwq2F#~QK^P9!ei$jXt5|+CXZzrQ4{nPOV;x2n1)4)~U_hgoMQ>J1fuJQ)Q;(i}+==nRJk{ZjO^AXCjq9694;QOg6y4W(eEkEccYj78hJ<$zr$@N)TrEP~%jqGw5D5Fz=GKK+^F~X32O4&%GLQTvCo(xb($#mcu#w)<D8E*i;2~AD~>w9kl?>0^Ve{P%s{@N%6E>dD(&s6xrR25YPI0AbClxnQ72B?~==D?{6RuolNH4->WWy5q#j>7t?nx>`!->WcVu4ZFKN2!MtX6Ilveg(p;Qmf#9MnRt!({rmqSqsg36I#{lfS*@?1bvfw9sXTv7w})yZs0v?59oVgnL=TuXdfu=s{`;K#Lf^?eWE@QgO%txP4y{kJ}aEO_#N=~u$rx4m;4vt0!ZIVU4n)MtQ(_8SJ*j=?_FEipQN>4`{55mkFIqkoW!klRb2~|DCqtxNEI=Lsbh64{P7y)0137UD9v;VaC43QL;6<Cbt!$j?giXe_Xp0@gMo)?ycazR8o>(k=U9ZlTaSl-lD-%CK8;e+_v=}}v-LvYCD5l*`akp<;6Lc~z<<)4fOl!UDZNks1NdW&c1wSvKZidbwk#CnM$Gx@OZpQ0B_`5r)-&V8<eC`|!-fea-j|tb-U8go>?}1+cKpcLQpT>L3vSE>%@p|&J5A)>uLEu@?-lQD5iI*Jh86#%u-LyG>ntnq&eq{Ay$Tyzn{oQ=7MwJ@4X4WPlD8%A2k+%Dd7<P`R?U#}96d&lMam11BAl`S&ZBYOz`}C8SCH>3mvR0WC)w50(csk>yz-D+?(l*XlW1U7DWhx8Oe13AsOh=*awKQoP9J_t=7gN7xdzl{r%o{HO`0%if|2MwEqWRZfoFUiP1;xo4ntp4$*65^v(Hq@uh}qWRm{2T+g?BMh841f39gcoFRC-+iNWFOzX|YFo>v2K)rd>;)IuA5qr$o5Yapw938;&yIfYZ=Tc{T3oguiE?7>Ujqf9sp&If11`QgIg!r`jGT?f~!<giMCyBV%ITx!X;swG?+Tr0TNaBbk)!lfhpEpQ#-I>B{@>jIYncPm_1xNdN_!(MV-><>AGbKFiDez-8WaJWivmEo$uT?ZEdR~0T2t{Pl*xEgRZ;cCIvhN}Y?1y>iY9$YkBOvx$L0#}XG=#J~zCI2a{OUaigofo(>ttqTnhKu|i_?3Ja;?FCQHJn4<zcXbU)snoRZ$}9AWJR3t?|At}x#UQ>|KElD(U>I*eTUNXMd9UD!rQB&t}_~_W@s-PqP=Vjt&?=Lmp7xm>}Ir9x2xN+BXxqBWVB;jn9i23qk2ibWZcTuuB-YCEm=3VWP{m~4Pi?*oGsZ1wqzsqBE87Sg4OzD_7c^Y8Wob7Fs4Q`HJYjMv-S3~c1auF7H2z4%1oxrWXepY$zqx;rpaQOEXE}DHi|K6#-xp9#?#=a&|6rH$wExcv7blc(BNK{uku=X;j6rs{j+OmwPz!*(ms}J8JQ*@zeXANDU4qwb-N+wp_S9gx{0(tphRO|b4!Gh9@JzHYNH43h-cOqFBz5j)kU$-tIIwwj{QwMdzu9HF^TA1jvF_z4`>Xl1^taww(@Cg<vXwizXd5=YV=_X-jC@Vz;q5`3qG9f^+>kV<Iqw^7~{=aXs>6Xy^cj2Y`L~oW90pz6-VogcFOl}X`AiMg8f^KM^W)2euJy|J6yeMaILS=#a)9-_FTgde}ztVL;hd6kUXVdi__Q*^S|xzbyPLwi}=u#Z)&9p*~=)jMIt$6LaNg*2v$YbS0WkMkVRBG6JLpb%Q{;6%|yL}uSV6aZ5+UNazn69tB<>#AY<M@88eMCW-G{;BXRD;9Ahcu-?st1DL?js{P+dVZW1|hI^@Kr#!|K`E6}doZmd!L(dRu6330r!85UKh7~3f)?xdXf7Uaa)#ye~U{=!xukFCHbYy}Rn6*$aR;0V95W0aEe`Hg+UZ|pq3u?xn<@Mm057Xm*1yBOkk1ZxYfQh=r-y=&9Up!Q{y7~%w-7^HM92dUn*ZIIHDcySr%8RG8`H;BIBdOX^z@p`hJfxNnRAJI>Sgk7Om>leaj0kVia&@aNhs<-K#{C5CuH{3q)c_H$=>k+to4^9xDa{rmOfd1CKRs@yWGQ^K?g+Z#pJL7*3m{C`NDsa`Wcvm3SY=D_K^cP`}UDf%poy3!fhoFWx3|}t(%8)nJ>%4oGl()iDiRIbXu|lql{BZOYDwcQsE=91qz^5*d=LPaiWSAer<eU1@KNk3hu<vC&5dM`=!eb<4_|3$Lf?Yo0=LA=>$VbLSry1kvunE9lhJQ-`B;q@T64nzuqZ!xf@CS&6!+uEv>aWoElk>$e=`nxtV;rcPz=|yVm97`;<5v&Mkb(yab}39@QFvq0r<Jw<)t5^PP$Nc0Kp1J8l!qH&+-X8uZh^Kydd=$WHEW^QOo!wnqwFY-HS2M#c>~9q4LH`k5o68ScycbF8RUaCm|1uZqtA92eZFRNH~x$<Xb+A-`(q5c3o(9f{M)z_((f6xH!=nt%rWQ$_QzA$AJ0VF5^LPAZbS>SfFsc*lx0>zis^u}%)6t7d4XflH`%uAW83mR$DsQ;20g&h=SP%64pIuqqx^B0J^c~(^hep#|BG$W=WL6<XIpfEZP8C`i+*NX^b5z41sq2fas+vaqsAf`H7br5l_j!*^63^jT}7Z3=&0)H&bqUTmhqyBk@2FsLB@-!fk+ankw_A%sf-s@ii{N1%`#F{sWMVj9b}{k)oQeXs-v`ls;{(x>JDiG)gWmD)nJh`)JPdAViq1_L^WPy4mDF`4)w5%4%H(vI#g?AT&Vsi<3hDv#)T-0z2@V9MdtDVScA%g`AivD2iQQ^QVur39Sp(_^Bv&5=6=G#Q1ERo3+5s3dfbCEK{y%WKL@xVU{wl$c@fUBEdGnE0BTz?mqA-V0&#gr4EmbFrH0(;2<U3{_n;^7AZxglZH+Gn`#hLz&9G)$j|Be<$iFA8#nuX3S6eRtUbJ3?f19-vcsIiw@Qt+cd?N*{6CrQ}E<XsT1pAVFN!GWeH~`j<aD_etejBceuevYF7t4DM;8LpQ`_g>90qu!<`#Sq>10ERynZCimbA4mr1SY~wg_{XC&$qz0)VGSTHU#7yt`B*y8;N%Tw!?iG0(;>8M&Cc}hIT{WF~I@weGd1f?`z+A-_P(Bfu`*+JHoDM$JzDpFOK1o3C-=jfbKzP4VP|b0Qa>Al!Kvkxgn5c-_5J=m`*G(E9iR&?s2%~ghg=A*z4>K_9mRgwb$NZzXRB7?*|;TPZAE<$AQn-=j;piMSpDp+wohtR^q=%xEOz;2MO*KW11Lg-OU*Pd71BWTYAAdg8qHP-|_BuUOyncM@iTi%wYe4AwMC#guPjjgw%zk*N`x<Tqk$GW&iL6{r?s^Y`_T5&%<67Kk0{D%)2YeA&ivM;hor1NyyWF>77oK{$DN*dm16XVq9O5a-R6C*FOulH%Te-zYP2{&JPm2M*1$;$440d{q%QW|2CC=^ji9y^ke#*EiwM=KTa&Y^bd9s!<=OAcaBdzkC2D`b7Za$d#{1n2i_tSQ!y{5U&f;jWBi4s;YdhT>_0%xZwQ5PIrbKzhpl6nC4!lfaPsWLoN96_b~*5=V!3M+NUrry5-$el@<x7^kjB>%qw&3jH_l6p#`g?=9%tIXFC1`J;=0M@!xHOA4#kpd!(lzCEF8?rOpjtt4dJGhM_EEF<y^#^{=~8^V%Zk4Y>T99)g_i^k&W3xJtpiPQg)IeWqXNvFJd_qv4o4Hgz+q9KGi(tdLDEAsH9)bW6A6wKI>wJNo5^q$2!oCZ^6fMD`5E-FjXZi{}O+`<i%IW9K9wptFVhC^o>GcTm@nGiyyk_5@rd*OI*iXOv+y2tUqAMe84i<&+-ZL%17>oF>QHF!%_N=Fbzi;%TaPW%6GAycejHQl%B#4iS!h91~b;$=oTD5xwG~+VGlwJKm*E9H&TX5qzskB(N$xPt~zsc)rB+o8C+qw4KmbHtevcY+?35(``MJ39^<V26C8ET=csEVC8o`knBJwt^gbn~4>=n9h_cdI%1YmH*8aTA+GDx{qcIrK#b`_=h{S|b8Xz&LMj|n(B$1d@vPevr&4GNRQbaydH;a6vT8VrFdux!7R1cAlR8NtQuxJPQNc9!@Nc9u>2(pPtK$$X2u7*+Gxrg%3bjmyTQQnzLdFLU@I}cOdnMZl&Dat#GDeo+$yz>I(oj+3E*+_Y36Xl&Ply|mK-q}TYXFuhgPblyFlk(0v$~!-ZyrV6VcXXt#ZYBRtXh__e&>XHiAl=H~wXc;GgaO1uLnv2*yRBR+*N(EL!_BgzT(BPhRd@()k@XB=Iq^DcM-Vnxn}Yr=aPN3<$b-Gs{-FOL-0}ZGI7c|?T?Nj-T`U6^+^esWfaUls*XN7$B?4*_C;DQ%Yl3(Eb!h5KCA2LA9SL14g#IDW6K?qLgh6oQ3E6P70h4_*c%AKg#JAdmCw+@~T@j>Q8D7ANx;p`{!fm5ZV7G7I6=1jL4)~4`^59PRegvF?!yXv=1qyA$1Fyc}Ji01De|5On|4(QDNFgM7SAjIUz1=$qo#Aft{9_22_F#LY=bvcL4Z>9KIx~cJb(m)_AS^8ds|aha02@PKy)Av&_r)Tae2*0~$YTzrGS0o7E0#XJ!0`(vr9kfLjW{Pusa>S+B7K*Gl|jXID^=pinrR8c_}Pc#yO?1d;i)SNMOS8ATghhw<J#&{c(;h$e&OA(dG{CI<vG=2k4|J5ax<AKu866R8S(`EEBWkNQdW8t2}#W+b((iiJJRQ#_9&9V|6=T)l5(DyT32cVW9K>Q>f7Qc1T&;2Pww>A(M(UGaCT3KfFE~Fzm$d<#xnVi@qR}>-!Vp>9jtAZ+eHcET9u?tJmuN^E0B=73i;Ctny$<AbmU!!JT1BFS>tjTZ@BkH<n9HQLkXWMA)O`c>RBqyyH(veSBB}tyGNPkPkHwYDZ@#bOP*6mr`9tlQV!9~d$g3QtL+EB<dIr<uKt=jLQG99wUBWw<Z5MLjpIv^H&iay2rR5&`?QT!Ys(Nz#gULSG_)HcFn3cAp(BvX2Sv{E%>tG+8+o=9CCB#MT^i}?gK_PoHdh^*mst(gyh`nf2s-7hfRP)t8e)ih1-U75lY7;<is7y(i&O+0Hi|3IVxx0@@CnT)F!P1EoTicrZ}s^ptPU^3s`FZ`3~&1lYs~epuy(!f3hUP3M_%PQVTBwk_H@RqQonxkDsFbE-+0KoJ`T6&8p1CR`c(;M?F>J$;h2Jp|01OcN_|L(y)jRg2{#ftC2OH|GS!%g8Mk@H0=lKfDp1!$KHO+*hOWYPNRE4qzrotwKaFF6&ry%Q7OfMUJP)2Cg_o4bNDS&$tLR@t|DTA*3PmJugy;LmS%>m2`w*{Xm`3zpBF-nJ8~uxk8D6C463X|W%mAiLZ%~@YU1Hd0LwZD}Hz?DC@}I$aVzQpx20X?Pjxkr%B&b-AAUdc+prH5V>LG~EL8y*_+=a#(%F{q8x^CW8t~04YacyCjmU9b&ew2&6>5>w=J4?jHCyArD5-2t}V=$gbgnm&f)?YeOx2V4{$QX_>f|Tnk#Qpd_XR-V~B;HOuj(8yPdWMv8>>e&9o94Zxjl4U})2|qBY$&5&QC)UuBj)f<gKv#9GP-oi6x?5Mk4}Sud-drF+`DH6aQ{BNfHN5;vwx2`u@48$3{9;I*C%a=IePS@$wp1$go)$EjzZqt*3R@aG7Q<DAN=Q1l&hy<Y%{iDY_dYFfaXqbJ>I0{Mzk&wXajTc^|^W=G8SviJSmS-6EVk-Zn!DJ7$w7P_pr_=?Ot`%j`?UaR<rGqR^mOcm2le|w|zi;RDJ1;Ab)A~luGv~?y9_2{emH6mc6|Z&APV;wRUN+#=eHyx)n8bH(EH<NVIQKUz_L@-A;EyyX4l}Xr^ponYQs&)buT=<z6b03rS}(Qi^=JsWsd)JSrjIZW*i=8z@YZ6-c%5q?bz3jj8*aQW!{GAcw7g=ks-cQ|{cHm9GCcM^2<4i<3SEdTAP3bka-4(8nH2<D5avj*kVU9^ZHtxMdqU$U~g8aSFO!QZFus@L$Ecm4dHsI(ytm#1(`7864G9!ci>&PExRd$8-fkEJBFUYB8wMYAJAIwH&xGB*d%av6(!!kjJ)iJYFM@Ka<B+@_3y*B&YM;b_}5dIY{HxhtjC&wi+-Ri`5F`$L6&k_WWR%FSXv9Q|pcGhBp5naKj%r',
+}
+
+_FONT_FILE, _FONT_DO = {}, {}
+
+def bung_font_nhung():
+    import base64, zlib
+    os.makedirs(FONTS_DIR, exist_ok=True)
+    for ten, z in _FONT_NHUNG.items():
+        p = os.path.join(FONTS_DIR, ten + '.ttf')
+        try:
+            d = zlib.decompress(base64.b85decode(z))
+            if not os.path.exists(p) or os.path.getsize(p) != len(d):
+                with open(p, 'wb') as f: f.write(d)
+        except Exception as e:
+            print(f"⚠️ Không bung được font {ten}: {str(e)[:100]}")
+
+def _cao_font(p):
+    """(usWinAscent + usWinDescent) / em: libass lấy đúng số này làm chiều cao chữ, nên phải dùng nó mới đo ra bề rộng thật."""
+    import struct
+    d = open(p, 'rb').read(); o = struct.unpack('>I', d[12:16])[0] if d[:4] == b'ttcf' else 0; tb = {}
+    for i in range(struct.unpack('>H', d[o + 4:o + 6])[0]):
+        q = o + 12 + i * 16; tb[d[q:q + 4]] = struct.unpack('>I', d[q + 8:q + 12])[0]
+    em = struct.unpack('>H', d[tb[b'head'] + 18:tb[b'head'] + 20])[0]; a, b_ = struct.unpack('>HH', d[tb[b'OS/2'] + 74:tb[b'OS/2'] + 78])
+    return (a + b_) / float(em)
+
+def _do_rong_that(text, size, font):
+    """Đo bề rộng chữ bằng chính file font (chỉ với font trong thư mục Fonts). None = không đo được -> dùng cách ước lượng."""
+    p = _FONT_FILE.get(font)
+    if not p: return None
+    try:
+        if font not in _FONT_DO:
+            from PIL import ImageFont
+            f = ImageFont.truetype(p, 100); _FONT_DO[font] = (f, _cao_font(p) * 100 or float(sum(f.getmetrics())))
+        f, cao = _FONT_DO[font]
+        return f.getlength(text) / cao * size       # libass: cỡ chữ = chiều cao ascent + descent
+    except Exception:
+        _FONT_FILE.pop(font, None); return None
+
+# ---------- mốc thời gian từng chữ ----------
+def _bo_dau(t):
+    import unicodedata
+    t = unicodedata.normalize('NFKD', t.lower().replace('đ', 'd'))
+    return re.sub(r'[\W_]+', '', ''.join(c for c in t if not unicodedata.combining(c)))
+
+def _chuan_tu(t):
+    import unicodedata
+    return re.sub(r'[\W_]+', '', unicodedata.normalize('NFC', t.lower()))
+
+def _be_tu_cjk(words):
+    """Tiếng Nhật / Trung không có dấu cách: tách thành từng ký tự và chia giờ cho từng ký tự."""
+    out = []
+    for s, e, t in words:
+        if len(t) > 1 and any(_la_cjk(c) for c in t):
+            nh = []
+            for c in t:
+                if nh and not (_la_cjk(c) or _la_cjk(nh[-1][-1])): nh[-1] += c
+                elif nh and not c.isalnum(): nh[-1] += c
+                else: nh.append(c)
+            d = (e - s) / len(nh)
+            out += [[s + d * k, s + d * (k + 1), x] for k, x in enumerate(nh)]
+        else: out.append([s, e, t])
+    return out
+
+def _dai_hien(words):
+    return sum(sum(2 if _la_cjk(c) else 1 for c in w[2]) + (0 if _la_cjk(w[2][-1:] or ' ') else 1) for w in words)
+
+def _ngat_cau_hat(words, toi_da=44):
+    """Cắt 1 đoạn AI nghe được thành các câu hát: ngắt ở chỗ ca sĩ nghỉ, ở dấu câu; câu còn quá dài thì cắt ở chỗ nghỉ dài nhất gần giữa câu."""
+    nhom, cur = [], []
+    for w in words:
+        if cur:
+            nghi, cuoi = w[0] - cur[-1][1], cur[-1][2][-1:]
+            if nghi > .65 or (len(cur) >= 2 and cuoi in '.?!;…。？！') or (_dai_hien(cur) >= 20 and cuoi in ',，、' and nghi > .05): nhom.append(cur); cur = []
+        cur.append(w)
+    if cur: nhom.append(cur)
+    def cat(g):
+        L = _dai_hien(g)
+        if L <= toi_da or len(g) < 4: return [g]
+        tot, vt, d = -1e9, len(g) // 2, 0
+        for k in range(1, len(g)):
+            d += _dai_hien([g[k - 1]]); lech = abs(d / float(L) - .5)
+            if lech > .3 and L < toi_da * 2: continue
+            diem = min(1.0, g[k][0] - g[k - 1][1]) * 2 + (.5 if g[k - 1][2][-1:] in ',，、' else 0) + (.25 if g[k][2][:1].isupper() else 0) - lech * 1.2
+            if diem > tot: tot, vt = diem, k
+        return cat(g[:vt]) + cat(g[vt:])
+    return [x for g in nhom for x in cat(g)]
+
+def _don_chu_cau(words):
+    """Bỏ dấu chấm / phẩy thừa ở cuối câu, viết hoa chữ đầu câu cho gọn mắt."""
+    w = words[-1]; t = w[2].rstrip('.,;、。，')
+    if t and not w[2].endswith('...'): w[2] = t
+    t = words[0][2]
+    if t[:1].islower(): words[0][2] = t[:1].upper() + t[1:]
+    for w in words:
+        if re.match(r"i(['’](m|ll|ve|d)\b|$)", w[2]): w[2] = 'I' + w[2][1:]
+    return words
+
+def _sua_chu_dau_cuoi(lines, sp=None):
+    """AI hay kéo chữ ĐẦU câu sang cả đoạn nhạc dạo và chữ CUỐI sang đoạn nghỉ. Chỉ sửa 2 chữ đó, các chữ giữa giữ nguyên mốc nghe được.
+    sp = các đoạn có giọng hát [(đầu, cuối)] dò bằng VAD, hoặc None."""
+    n = 0
+    for L in lines:
+        a, b_ = L[0][0], L[0][1]
+        if sp:
+            trong = [(x, y) for x, y in sp if y > a and x < b_]
+            if trong and trong[0][0] > a + .08: L[0][0] = min(trong[0][0], b_ - .08); n += 1
+        if L[0][1] - L[0][0] > 1.5: L[0][0] = L[0][1] - .8; n += 1
+        a, b_ = L[-1][0], L[-1][1]
+        if sp:
+            trong = [(x, y) for x, y in sp if y > a and x < b_]
+            if trong and trong[-1][1] + .15 < b_: L[-1][1] = max(a + .15, trong[-1][1] + .15); n += 1
+        if L[-1][1] - L[-1][0] > 5: L[-1][1] = L[-1][0] + 5
+    return n
+
+# ---------- ghép LỜI CHUẨN (bạn dán) vào mốc giờ AI nghe được ----------
+def tim_loi_chuan(song_path):
+    p = os.path.splitext(song_path)[0] + '.txt'
+    return p if os.path.exists(p) else ''
+
+_RE_NHAN_DOAN = re.compile(r'^\W*(verse|chorus|bridge|intro|outro|hook|pre[- ]?chorus|post[- ]?chorus|refrain|instrumental|interlude|solo|điệp khúc|đk|phiên khúc|tiền điệp khúc|đoạn|lời|ver|rap)\s*[\divx]*\W*$', re.I)
+
+def doc_loi_chuan(text):
+    """Lời dán từ Suno / web -> list các câu. Bỏ [Verse], (Chorus), 'Điệp khúc:', mốc giờ LRC, dòng trống."""
+    out = []
+    for d in (text or '').replace('\r', '\n').split('\n'):
+        d = re.sub(r'\[[^\]]*\]|<\d+:\d+[^>]*>|\{[^}]*\}|\*\*', ' ', d).strip()
+        if not d or _RE_NHAN_DOAN.match(d) or not re.search(r'\w', d): continue
+        t = [x for x in d.split() if re.search(r'\w', x)]
+        if t: out.append([x[2] for x in _be_tu_cjk([[0, 1, x] for x in t])])
+    return out
+
+def _giong_tu(a, b_, nho={}):
+    k = (a, b_)
+    if k in nho: return nho[k]
+    if a == b_: v = 2.0
+    else:
+        x, y = _bo_dau(a), _bo_dau(b_)
+        if x and x == y: v = 1.5
+        elif min(len(x), len(y)) >= 3 and abs(len(x) - len(y)) <= 3:
+            import difflib
+            q = difflib.SequenceMatcher(None, x, y).ratio(); v = 1.0 if q >= .75 else (.4 if q >= .6 else -1.0)
+        else: v = -1.0
+    if len(nho) > 300000: nho.clear()
+    nho[k] = v
+    return v
+
+def _so_khop(A_, B_, cuc_bo=False):
+    """So 2 dãy chữ (cuc_bo: B chỉ là 1 khúc của A, vd điệp khúc hát lại), trả về {vị trí trong A: vị trí trong B} cho các chữ khớp (giữ đúng thứ tự)."""
+    n, m = len(A_), len(B_)
+    if not n or not m: return {}
+    GA, GB = -.5, -.25
+    truoc, htr, tot = [0.0] * (m + 1), bytearray([3]) * (m + 1), (-1e9, n, m); vet = []
+    for i in range(1, n + 1):
+        cur, hg = [0.0 if cuc_bo else GA * i * .5] + [0.0] * m, bytearray([3]) * (m + 1); a = A_[i - 1]
+        for j in range(1, m + 1):
+            d = _giong_tu(a, B_[j - 1]); s = truoc[j - 1] + d + (.3 if d > 0 and htr[j - 1] == 0 else 0); u = truoc[j] + GA; l = cur[j - 1] + GB
+            if s >= u and s >= l: cur[j] = s; hg[j] = 0
+            elif u >= l: cur[j] = u; hg[j] = 1
+            else: cur[j] = l; hg[j] = 2
+        vet.append(hg); truoc, htr = cur, hg
+        if cuc_bo or i == n:
+            j = max(range(m + 1), key=lambda q: cur[q])
+            if cur[j] > tot[0] or not cuc_bo: tot = (cur[j], i, j)
+    i, j, kq = tot[1], tot[2], {}
+    while i > 0 and j > 0:
+        h = vet[i - 1][j]
+        if h == 0:
+            if _giong_tu(A_[i - 1], B_[j - 1]) > 0: kq[i - 1] = j - 1
+            i -= 1; j -= 1
+        elif h == 1: i -= 1
+        else: j -= 1
+    return kq
+
+def _rai_gio(tu, moc, truoc, sau):
+    """tu = các chữ của 1 câu, moc = {vị trí: (đầu, cuối)} đã biết. Chữ chưa biết giờ thì rải vào khoảng trống giữa các chữ đã biết."""
+    n = len(tu); ks = sorted(moc); out = [None] * n
+    for k in ks: out[k] = [moc[k][0], moc[k][1], tu[k]]
+    toc = sorted((moc[k][1] - moc[k][0]) for k in ks)[len(ks) // 2]; toc = min(.6, max(.16, toc))
+    if ks[0] > 0:
+        e = moc[ks[0]][0]; s = max(truoc, e - toc * ks[0])
+        if e - s < .05 * ks[0]: s = max(0.0, e - .05 * ks[0])
+        for k, w in enumerate(_chia_deu(tu[:ks[0]], s, e)): out[k] = w
+    for a, b_ in zip(ks[:-1], ks[1:]):
+        if b_ - a > 1:
+            s, e = moc[a][1], moc[b_][0]; can = b_ - a - 1
+            if e - s < .08 * can: s = out[a][1] = max(moc[a][0] + .06, e - .16 * can)
+            for k, w in enumerate(_chia_deu(tu[a + 1:b_], s, max(e, s + .05 * can))): out[a + 1 + k] = w
+    if ks[-1] < n - 1:
+        s = moc[ks[-1]][1]; can = n - 1 - ks[-1]; e = min(max(s + .1 * can, sau), s + toc * can * 1.15)
+        for k, w in enumerate(_chia_deu(tu[ks[-1] + 1:], s, e)): out[ks[-1] + 1 + k] = w
+    t = 0.0
+    for w in out: w[0] = max(w[0], t); w[1] = max(w[1], w[0] + .04); t = w[0]
+    return out
+
+def _chia_deu(tu, s, e):
+    ts = [len(t) + 1.5 for t in tu]; tong, cur, out = sum(ts), s, []
+    for t, w in zip(tu, ts): out.append([cur, cur + (e - s) * w / tong, t]); cur = out[-1][1]
+    return out
+
+def ghep_loi_chuan(chuan, ai_lines, _sau=0):
+    """Giữ CHỮ + cách xuống dòng của lời chuẩn, lấy GIỜ từ các chữ AI nghe được. Điệp khúc hát lại mà lời chỉ ghi 1 lần vẫn được ghép.
+    Trả về (các câu, tỉ lệ khớp 0..1, số câu phải bỏ vì không nghe thấy trong bài)."""
+    ai = [w for L in ai_lines for w in _be_tu_cjk(L)]
+    ai = [w for w in ai if _chuan_tu(w[2])]
+    phang = [(i, t) for i, L in enumerate(chuan) for t in L]
+    if not ai or not phang: return [], 0.0, len(chuan)
+    khop = _so_khop([_chuan_tu(t) or t for _, t in phang], [_chuan_tu(w[2]) for w in ai], bool(_sau))
+    dat, dung, p = {}, set(), 0
+    for i, L in enumerate(chuan):
+        mk = {k: khop[p + k] for k in range(len(L)) if p + k in khop}; p += len(L)
+        if mk:          # bỏ các chữ khớp nhầm ở xa cụm chính của câu
+            cum = []
+            for k in sorted(mk):
+                if cum and ai[mk[k]][0] - ai[mk[cum[-1][-1]]][1] < 4: cum[-1].append(k)
+                else: cum.append([k])
+            tot = max(cum, key=len); mk = {k: mk[k] for k in tot}
+            ks = sorted(mk)      # "Người (ơi người) ở": AI sót chữ giữa mà chữ lặp lại -> bám vào chữ đầu nếu ngay sau nó có quãng trống
+            if ks[0] > 0 and len(ks) > 1 and ai[mk[ks[1]]][0] - ai[mk[ks[0]]][1] > .5:
+                for z in range(ks[0]):
+                    if _chuan_tu(L[z]) == _chuan_tu(L[ks[0]]): mk[z] = mk.pop(ks[0]); break
+        if len(mk) >= max(1, (.5 if _sau else .3) * len(L)): dat[i] = mk; dung.update(mk.values())
+    ti_le = sum(len(m) for m in dat.values()) / float(len(phang))
+    out, bo = [], 0
+    ds = sorted(dat)
+    for q, i in enumerate(ds):
+        mk = dat[i]; tr_ = out[-1][-1][1] if out else 0.0; sa = ai[min(dat[ds[q + 1]].values())][0] if q + 1 < len(ds) else 1e9
+        out.append(_rai_gio(chuan[i], {k: (ai[v][0], ai[v][1]) for k, v in mk.items()}, tr_, sa))
+    if not _sau:         # câu có trong lời chuẩn mà AI nghe sót: đặt vào khoảng trống giữa 2 câu kề nếu vừa chỗ
+        them, i = [], 0
+        while i < len(chuan):
+            if i in dat: i += 1; continue
+            j = i
+            while j < len(chuan) and j not in dat: j += 1
+            run = chuan[i:j]; so = sum(len(L) for L in run)
+            a = out[ds.index(i - 1)][-1][1] + .1 if (i - 1) in dat else None; c = out[ds.index(j)][0][0] - .1 if j in dat else None
+            if a is not None and c is not None and .16 * so <= c - a <= max(4.0, 1.3 * so):
+                e = min(c, a + .42 * so + .3 * len(run)); moc = _chia_deu([t for L in run for t in L], a, e); z = 0
+                for L in run: them.append(moc[z:z + len(L)]); z += len(L)
+            else: bo += len(run)
+            i = j
+        out += them
+    if _sau < 6:         # chữ AI nghe được nhưng chưa thuộc câu nào (điệp khúc hát lại, câu hát thêm)
+        khoang = [(L[0][0], L[-1][1]) for L in out]
+        ngoai = lambda w: not any(s - .15 < (w[0] + w[1]) / 2 < e + .15 for s, e in khoang)
+        du, cur = [], []
+        for L in ai_lines:
+            for w in L:
+                if _chuan_tu(w[2]) and ngoai(w):
+                    if cur and any(cur[-1][0] < s < w[0] for s, _ in khoang): du.append(cur); cur = []
+                    cur.append(w)
+        if cur: du.append(cur)
+        for g in du:
+            if len(g) < 3: continue
+            l2, _, _ = ghep_loi_chuan(chuan, [g], _sau + 1)
+            if l2: out += l2
+            else: out += [_don_chu_cau(x) for x in _ngat_cau_hat([list(w) for w in g]) if len(x) >= 2]
+    out.sort(key=lambda L: L[0][0])
+    return out, ti_le, bo
+
+def _ap_loi_chuan(song_path, lines, nhan):
+    p = tim_loi_chuan(song_path)
+    if not p or not lines: return lines
+    chuan = doc_loi_chuan(_doc_text_file(p))
+    if len(chuan) < 2: return lines
+    moi, tl, bo = ghep_loi_chuan(chuan, lines)
+    if tl < .35 or not moi:
+        print(f"⚠️ [{nhan}] File '{os.path.basename(p)}' chỉ khớp {tl:.0%} với giọng hát nghe được (nhầm bài / không phải lời?) -> vẫn dùng lời AI nghe.")
+        return lines
+    print(f"📝 [{nhan}] Đã ghép LỜI CHUẨN '{os.path.basename(p)}': {len(moi)} câu, {tl:.0%} số chữ bám đúng giọng hát" + (f", {bo} câu không nghe thấy trong bài nên bỏ qua." if bo else "."))
+    return moi
+
+# ---------- TỰ TÌM LỜI THẬT: lời gắn trong file nhạc -> kho lời mở LRCLIB (theo tên bài), rồi KIỂM CHỨNG bằng giọng AI nghe được ----------
+class _Tu(list):
+    """[đầu, cuối, chữ] kèm độ chắc chắn .p của AI (0..1)."""
+    p = 1.0
+
+def _doc_the_nhac(path):
+    """Thẻ thông tin trong file nhạc: title, artist, lyrics..."""
+    try:
+        flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+        r = subprocess.run([FFMPEG_EXE, "-nostdin", "-loglevel", "error", "-i", path, "-map_metadata", "0", "-f", "ffmetadata", "-"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags, timeout=30)
+        txt = r.stdout.decode('utf-8', 'ignore').replace('\r', '\n')
+    except Exception: return {}
+    out, khoa, cho = {}, '', False
+    for d in txt.split('\n'):
+        noi = cho; cho = bool(re.search(r'(?<!\\)(\\\\)*\\$', d)); d = d[:-1] if cho else d
+        if noi and khoa: out[khoa] += '\n' + d
+        elif '=' in d and not d.startswith((';', '[')): khoa, v = d.split('=', 1); khoa = khoa.strip().lower(); out[khoa] = v
+    return {k: re.sub(r'\\(.)', r'\1', v) for k, v in out.items()}
+
+_RE_RAC_TEN = re.compile(r'[\(\[【][^)\]】]*(official|lyric|video|audio|mv|m/v|remaster|live|karaoke|cover|hd|4k|feat|ft\.|version|ver\.|visualizer|suno|lời)[^)\]】]*[\)\]】]|\b(official (music )?(video|audio)|lyrics? video|music video|lyrics|karaoke|320 ?kbps|128 ?kbps|mp3|hq|suno)\b', re.I)
+
+def _ten_de_tim(path, the):
+    """Các cặp (tên bài, ca sĩ) để tìm lời, đáng tin nhất đứng trước."""
+    don = lambda t: re.sub(r'\s+', ' ', _RE_RAC_TEN.sub(' ', (t or '').replace('_', ' '))).strip(' -–|.,~')
+    ds = []
+    def them(a, b_=''):
+        a, b_ = don(a), don(b_)
+        if len(_bo_dau(a)) >= 2 and not re.fullmatch(r'(track|bài|bai|song|audio|untitled|nhac|nhạc)?\s*\d*', a, re.I) and (a, b_) not in ds: ds.append((a, b_))
+    if the.get('title'): them(the['title'], the.get('artist', ''))
+    ten = _ten_bai_dep(path); ph = [x for x in re.split(r'\s+[-–—|~]\s+|\s*[|]\s*', don(ten)) if x.strip()]
+    if len(ph) >= 2: them(ph[1], ph[0]); them(ph[0], ph[1])
+    them(' '.join(ph) if ph else ten)
+    if len(ph) >= 2: them(ph[0]); them(ph[1])
+    return ds[:5]
+
+_LOI_MANG_NHO, _MANG_HONG = {}, set()      # _MANG_HONG: bài không tra được vì lỗi mạng -> lần render sau tự tra lại
+def _tai_lrclib(ten, ca_si):
+    k = (ten.lower(), ca_si.lower())
+    if k in _LOI_MANG_NHO: return _LOI_MANG_NHO[k]
+    from urllib.parse import urlencode
+    q = {'track_name': ten, 'artist_name': ca_si} if ca_si else {'q': ten}
+    req = urllib.request.Request('https://lrclib.net/api/search?' + urlencode(q), headers={'User-Agent': f'RenderStudioPro/{APP_VERSION}'})
+    with urllib.request.urlopen(req, timeout=15) as r: kq = json.loads(r.read(8 * 1024 * 1024).decode('utf-8'))
+    _LOI_MANG_NHO[k] = kq if isinstance(kq, list) else []
+    return _LOI_MANG_NHO[k]
+
+def _bu_cau_sot(lines, lrc):
+    """Lời có sẵn mốc giờ (LRC): câu nào AI không nghe thấy thì đặt theo mốc đó, sau khi trừ độ lệch giữa bản nhạc này và bản trong kho."""
+    goc = parse_lrc(lrc); ten = lambda L: _bo_dau(''.join(w[2] for w in L)); lech, dung = [], set()
+    for i, G in enumerate(goc):
+        c = [L for L in lines if ten(L) == ten(G)]
+        if c: L = min(c, key=lambda L: abs(L[0][0] - G[0][0])); lech.append(L[0][0] - G[0][0]); dung.add(i)
+    if len(lech) < 4: return 0
+    giua = sorted(lech)[len(lech) // 2]; sai = sorted(abs(x - giua) for x in lech)
+    if sai[int(len(sai) * .7)] > .6: return 0          # bản nhạc khác nhịp / khác bố cục -> không dùng được mốc của kho
+    n = 0
+    for i, G in enumerate(goc):
+        s = G[0][0] + giua; tu = [x[2] for x in _be_tu_cjk(G)]; e = min(s + .42 * len(tu) + .4, goc[i + 1][0][0] + giua - .05 if i + 1 < len(goc) else 1e9)
+        if s < 0 or any(ten(L) == ten(G) and abs(L[0][0] - s) < 2 for L in lines): continue
+        for L in lines:         # câu sau / câu trước đang chiếm chỗ thì nhường
+            if L[0][0] < e and L[-1][1] > s:
+                if L[0][0] >= s: e = min(e, L[0][0] - .03)
+                else: s = max(s, L[-1][1] + .03)
+        if e - s >= .12 * len(tu): lines.append(_chia_deu(tu, s, e)); n += 1
+    lines.sort(key=lambda L: L[0][0])
+    return n
+
+def _tim_loi_that(song_path, ai, cfg, nhan):
+    """Trả về các câu (lời thật + giờ theo giọng hát) hoặc None nếu không có lời nào khớp với giọng nghe được."""
+    the = _doc_the_nhac(song_path); so_tu = sum(len(L) for L in ai)
+    for k, v in the.items():
+        if k.startswith('lyrics') or k in ('unsyncedlyrics', 'unsynced lyrics', 'syncedlyrics'):
+            ch = doc_loi_chuan(v)
+            if len(ch) >= 2:
+                moi, tl, bo = ghep_loi_chuan(ch, ai)
+                if tl >= .35 and moi:
+                    print(f"📝 [{nhan}] Dùng LỜI GẮN SẴN trong file nhạc: {len(moi)} câu, khớp {tl:.0%} với giọng hát."); return moi
+    if not cfg.get('tim_mang', True): return None
+    _MANG_HONG.discard(song_path)
+    dai, da, ung = do_dai_chinh_xac(song_path), set(), []
+    try:
+        for ten, cs in _ten_de_tim(song_path, the):
+            for x in _tai_lrclib(ten, cs):
+                if not isinstance(x, dict) or x.get('id') in da or x.get('instrumental'): continue
+                da.add(x.get('id')); t = x.get('syncedLyrics') or x.get('plainLyrics') or ''
+                if t: ung.append((abs(float(x.get('duration') or 0) - dai), x, t))
+            if any(d <= 3 for d, _, _ in ung): break
+    except Exception as e:
+        print(f"ℹ️ [{nhan}] Không tra được kho lời LRCLIB ({str(e)[:80]}) -> dùng lời AI nghe, lần render sau sẽ tra lại.")
+        _MANG_HONG.add(song_path)
+        if not ung: return None
+    tot, xem = None, set()
+    for d, x, t in sorted(ung, key=lambda u: u[0])[:12]:
+        ch = doc_loi_chuan(t); dau = _bo_dau(''.join(w for L in ch for w in L))
+        if len(ch) < 3 or dau in xem: continue
+        xem.add(dau); moi, tl, bo = ghep_loi_chuan(ch, ai)
+        phu = sum(len(L) for L in moi) / float(max(1, so_tu))
+        if moi and tl >= (.35 if d <= 3 else .5) and phu > .5 and (tot is None or tl > tot[0] + .02): tot = (tl, moi, x)
+        if tot and tot[0] > .85: break
+    if not tot:
+        print(f"ℹ️ [{nhan}] " + ("Kho lời có bài trùng tên nhưng KHÔNG khớp giọng hát -> không dùng." if ung else "Không thấy bài này trong kho lời.")); return None
+    tl, moi, x = tot; bu = _bu_cau_sot(moi, x['syncedLyrics']) if x.get('syncedLyrics') else 0
+    print(f"🌐 [{nhan}] Đã tìm được LỜI THẬT: '{x.get('trackName')}' - {x.get('artistName')} ({len(moi)} câu, khớp {tl:.0%} với giọng hát" + (f", bù {bu} câu AI nghe sót)." if bu else ")."))
+    return moi
+
+# ---------- Không có lời thật: làm cho lời AI nghe đúng hơn ----------
+def _bau_diep_khuc(lines):
+    """Điệp khúc hát nhiều lần: chữ nào lần này AI nghe không chắc mà lần khác nghe rõ thì lấy chữ nghe rõ."""
+    import difflib
+    ch = [[_bo_dau(w[2]) for w in L] for L in lines]; thay = []
+    for i, L in enumerate(lines):
+        if len(L) < 4: continue
+        for j, K in enumerate(lines):
+            if i == j or len(K) < 4 or abs(len(K) - len(L)) > 3: continue
+            m = difflib.SequenceMatcher(None, ch[i], ch[j], autojunk=False)
+            if m.ratio() < .6: continue
+            for op, a, b_, c, d in m.get_opcodes():
+                cap = zip(range(a, b_), range(c, d)) if (op == 'equal' or (op == 'replace' and b_ - a == d - c)) else ()
+                for x, y in cap:
+                    p, q = getattr(L[x], 'p', 1.0), getattr(K[y], 'p', 1.0)
+                    if _chuan_tu(L[x][2]) != _chuan_tu(K[y][2]) and p < .6 and q > p + .2: thay.append((q, i, x, K[y][2]))
+    n = set()
+    for q, i, x, t in sorted(thay, key=lambda u: u[0]):
+        c = lines[i][x][2]; duoi = re.search(r'[\W_]*$', c).group(); t = re.sub(r'[\W_]+$', '', t)
+        lines[i][x][2] = (t[:1].upper() + t[1:] if c[:1].isupper() else (t if t[:2].isupper() or t == 'I' else t[:1].lower() + t[1:])) + duoi; n.add((i, x))
+    return len(n)
+
+def _nghe_lai_cho_trong(model, audio, lines, kw, lang, nhan):
+    """Quãng dài không có lời mà vẫn dò thấy giọng: nghe lại riêng quãng đó (không qua bộ lọc giọng), chỉ nhận khi AI chắc chắn."""
+    from faster_whisper.vad import get_speech_timestamps, VadOptions
+    tong = len(audio) / 16000.0; moc = [0.0] + [x for L in lines for x in (L[0][0], L[-1][1])] + [tong]; them, tg = [], 0.0
+    for a, b_ in zip(moc[::2], moc[1::2]):
+        if b_ - a < 5 or tg > tong * .5: continue
+        doan = audio[int(max(0, a - .1) * 16000):int((b_ + .1) * 16000)]; a = max(0, a - .1)
+        ts = get_speech_timestamps(doan, VadOptions(threshold=.2, min_speech_duration_ms=200, min_silence_duration_ms=400, speech_pad_ms=100))
+        if sum(t['end'] - t['start'] for t in ts) < 16000: continue
+        tg += b_ - a; k2 = dict(kw, vad_filter=False, language=lang); k2.pop('vad_parameters', None); k2.pop('language_detection_segments', None)
+        segs, _ = model.transcribe(doan, **k2)
+        tot = [s for s in segs if (s.avg_logprob or 0) > -.7 and (s.no_speech_prob or 0) < .6 and (s.compression_ratio or 0) < 2.2]
+        for L in _segs_thanh_dong(tot, 0, lang, lang):
+            if len(L) < 3 or sum(getattr(w, 'p', 0) for w in L) / len(L) < .55: continue
+            for w in L: w[0] += a; w[1] += a
+            them.append(L)
+    if them: print(f"👂 [{nhan}] Nghe lại các quãng trống: tìm thêm được {len(them)} câu hát bị sót.")
+    return sorted(lines + them, key=lambda L: L[0][0])
+
+# ---------- nhớ mốc từng chữ + nhận biết file lời bạn đã sửa ----------
+def _file_moc_chu(srt):
+    return os.path.join(LYRICS_CACHE_DIR, hashlib.md5(os.path.abspath(srt).encode('utf-8', 'ignore')).hexdigest() + '.chu.json')
+
+def _ghi_moc_chu(srt, lines):
+    try:
+        with open(_file_moc_chu(srt), 'w', encoding='utf-8') as f: json.dump([[[round(a, 3), round(b_, 3), t] for a, b_, t in L] for L in lines], f, ensure_ascii=False)
+    except Exception: pass
+
+def _ap_moc_chu(srt, lines):
+    """File .srt chỉ ghi giờ của cả câu; giờ từng chữ app nhớ riêng. Bạn sửa chữ / dời giờ câu nào thì chỉ câu đó được tính lại."""
+    try:
+        with open(_file_moc_chu(srt), encoding='utf-8') as f: cu = json.load(f)
+    except Exception: return lines
+    out = []
+    for L in lines:
+        s, e = L[0][0], L[-1][1]; C = min(cu, key=lambda c: abs(c[0][0] - s), default=None)
+        if C is None or abs(C[0][0] - s) > 1.5: out.append(L); continue
+        tu, goc = [w[2] for w in L], [w[2] for w in C]; dich = s - C[0][0] if abs(s - C[0][0]) > .003 else 0.0
+        C = [[a + dich, b_ + dich, t] for a, b_, t in C]
+        if len(tu) == len(goc): moi = [[c[0], c[1], t] for c, t in zip(C, tu)]
+        else:
+            k = _so_khop([_chuan_tu(t) or t for t in tu], [_chuan_tu(t) or t for t in goc])
+            if not k: out.append(L); continue
+            moi = _rai_gio(tu, {a: (C[b_][0], C[b_][1]) for a, b_ in k.items()}, s, e + .05)
+        out.append(moi if moi[-1][0] < e + .1 else L)
+    return out
+
+def _md5_than(text):
+    than = re.split(r'\n\s*\n', text.replace('\r\n', '\n').replace('\r', '\n').lstrip('﻿'), maxsplit=1)
+    return hashlib.md5(re.sub(r'\s+', ' ', than[1] if len(than) > 1 else '').strip().encode('utf-8')).hexdigest()[:12]
+
+def trang_thai_file_loi(path):
+    """('ban', {}) = file bạn tự đặt; ('sua', meta) = file app tạo nhưng bạn đã sửa; ('app', meta) = app tạo, còn nguyên."""
+    try: text = _doc_text_file(path)
+    except Exception: return 'ban', {}
+    if 'Render Studio Pro - tu nhan dien' not in text[:600]: return 'ban', {}
+    m = re.search(r'rsp-auto v(\d+)([^\]]*)\]', text[:600]); meta = dict(x.split('=', 1) for x in (m.group(2).split() if m else []) if '=' in x); meta['v'] = int(m.group(1)) if m else 0
+    return ('sua' if meta.get('md5') and meta['md5'] != _md5_than(text) else 'app'), meta
+
+def _meta_loi(song_path, cfg, ngon_ngu, task='transcribe', ghi=False):
+    try: st = os.stat(song_path); aud = f"{st.st_size}-{int(st.st_mtime)}"
+    except Exception: aud = '0'
+    p = tim_loi_chuan(song_path); txt = hashlib.md5(open(p, 'rb').read()).hexdigest()[:8] if p else '0'
+    return f"lang={ngon_ngu} model={cfg.get('model', 'large-v3')} engine={cfg.get('engine', 'faster')} task={task} aud={aud} txt={txt} mang={'hong' if ghi and song_path in _MANG_HONG else int(bool(cfg.get('tim_mang', True)))} bo=2 vad=1"
+
+# ---------- phần nhìn: chữ sáng theo giọng + bố cục nhiều dòng ----------
+BO_CUC_LOI = {'cau': 'Từng câu một', 'hai': '2 dòng: câu đang hát + câu sắp hát', 'cuon': '3 dòng cuộn lên (như app nghe nhạc)', 'sole': '2 dòng so le trái / phải (như karaoke)'}
+CHU_THEO_GIONG = {'khong': 'Không (cả câu cùng một màu)', 'sang': 'Từng từ sáng lên khi hát tới', 'quet': 'Quét màu mượt từ trái sang phải', 'hien': 'Hát tới từ nào hiện từ đó'}
+
+def _chu_theo_giong(words, cuts, hoa, t0, kieu, mau_hat, mau_cho, a_cho, a_hat='00'):
+    """Ghép 1 câu có mốc từng chữ thành chuỗi ASS. t0 = giờ bắt đầu hiện của dòng phụ đề."""
+    out, con = [], 0.0
+    ms = lambda t: max(0, int(round((t - t0) * 1000)))
+    for k, (s, e, tx) in enumerate(words):
+        tx = tx.replace('{', '(').replace('}', ')').replace('\\', ''); tx = tx.upper() if hoa else tx
+        if not tx: continue
+        nx = words[k + 1][2] if k + 1 < len(words) else ''
+        sep = '\\N' if k in cuts else ('' if not nx or (_la_cjk(tx[-1]) and _la_cjk(nx[0])) else ' ')
+        if k + 1 < len(words): e = min(max(e, s + .05), max(s + .05, words[k + 1][0]))
+        a = ms(s)
+        if kieu == 'quet':
+            c0, c1 = int(round(a / 10.0)), int(round(ms(e) / 10.0)); c0 = max(c0, int(con)); c1 = max(c1, c0 + 3)
+            out.append((f'{{\\k{c0 - int(con)}}}​' if c0 > con else '') + f'{{\\kf{c1 - c0}}}{tx}' + sep); con = c1
+        elif kieu == 'hien': out.append(f'{{\\alpha&HFF&\\t({a},{a + 160},\\alpha&H{a_hat}&)}}{tx}{sep}')
+        elif kieu == 'sang': out.append(f'{{\\1c{mau_cho}\\1a&H{a_cho}&\\t({max(0, a - 40)},{a + 120},\\1c{mau_hat}\\1a&H{a_hat}&)}}{tx}{sep}')
+        else: out.append(tx + sep)
+    return ''.join(out)
+
+def _bong_mem(size):
+    return f'\\1c&H000000&\\1a&H58&\\3c&H000000&\\3a&H58&\\bord{size * .07:.1f}\\shad0\\blur{max(2.0, size * .13):.1f}'
+
+def _ass_nhieu_dong(items, o):
+    """Dựng phụ đề cho bố cục 'hai' / 'cuon' / 'sole'. o = thông số hình học + màu do tao_ass tính sẵn. Trả về list dòng Dialogue."""
+    kieu, giong, w, h, size = o['bo_cuc'], o['giong'], o['w'], o['h'], o['size']; LEAD, TAIL, NGHI = max(.15, o['lead']), .45, 4.0
+    out, ds = [], [it for it in items if it['words']]
+    khoi, cur = [], []
+    for it in ds:
+        if cur and it['words'][0][0] - cur[-1]['words'][-1][1] > NGHI: khoi.append(cur); cur = []
+        cur.append(it)
+    if cur: khoi.append(cur)
+    def trai(it, t0, kg, them_a='00', mem=False):
+        return _chu_theo_giong(it['words'], it['cuts'], o['hoa'], t0, kg, o['mau_hat'], o['mau_cho'], o['a_cho'], '58' if mem else them_a)
+    def ghi(a, b_, dau, it, t0, kg, a_mem=''):
+        if b_ - a < .03: return
+        ta, tb = _ass_time(a), _ass_time(b_); fs = size * it['scale']; co = f"\\fs{fs:.0f}" if it['scale'] < .999 else ''
+        if o['mem']: out.append(f"Dialogue: 0,{ta},{tb},Lyric,,0,0,0,,{{{dau}{co}{_bong_mem(fs)}{a_mem}}}" + trai(it, t0, kg if kg == 'hien' else 'khong', mem=True))
+        out.append(f"Dialogue: 1,{ta},{tb},Lyric,,0,0,0,,{{{dau}{co}{o['blur']}" + '%s}' % o['_mau'] + trai(it, t0, kg))
+    cach = size * o['chung'] * (1.42 if o['vien'] == 'hop' else 1.30); x, y = o['x'], o['y']; kg = giong if giong != 'khong' else 'khong'
+    truoc_het = 0.0
+    for g in khoi:
+        n = len(g); dau_ = [it['words'][0][0] for it in g]; cuoi_ = [it['words'][-1][1] for it in g]; c = []
+        for k in range(n): c.append(max(truoc_het if not c else c[-1] + .12, dau_[k] - LEAD))
+        het = max(cuoi_) + TAIL; c.append(het); truoc_het = het
+        if kieu == 'sole':
+            rong = o['rong'] / 2.0
+            for k, it in enumerate(g):
+                hien = c[0] if k < 2 else max(c[k - 1] + .1, min(max(cuoi_[k - 2] + .3, c[k - 1] + .1), c[k] - .05)); tat = min(cuoi_[k] + .3, het)
+                if k + 2 < n: tat = min(tat, max(c[k + 1] + .05, cuoi_[k] + .02)) if c[k + 1] > cuoi_[k] + .3 else max(cuoi_[k] + .1, hien + .3)
+                tr_ = k % 2 == 0; px, py, an = (x - rong, y - cach / 2, 4) if tr_ else (x + rong, y + cach / 2, 6)
+                if n == 1: px, py, an = x, y, 5
+                kg2 = 'quet' if kg == 'khong' else kg; o['_mau'] = o['dau_quet'] if kg2 == 'quet' else ''
+                ghi(hien, max(tat, hien + .3), f"\\an{an}\\pos({px:.0f},{py:.0f})\\fad(220,180)", it, hien, kg2)
+            continue
+        z_phu, a_sap, a_qua = .80, '68', '98'
+        for k, it in enumerate(g):
+            T = lambda a, b_: int(1000 * min(.40, max(.05, (b_ - a) * .6)))
+            def doan(a, b_, y0, y1, z0, z1, dau_a, cuoi_a, hat, vao):
+                ra = b_ >= het - .01; t = T(a, b_); dk = f"\\an5\\move({x:.0f},{y0:.0f},{x:.0f},{y1:.0f},0,{t})\\fscx{z0}\\fscy{z0}\\t(0,{t},.6,\\fscx{z1}\\fscy{z1})" + (f"\\fad({240 if vao else 0},{280 if ra else 0})" if vao or ra else '')
+                bm = lambda v: {'00': '58', 'FF': 'FF'}.get(v, 'C4')
+                mem_a = f"\\alpha&H{bm(dau_a)}&\\t(0,{t},\\alpha&H{bm(cuoi_a)}&)"
+                if hat and kg != 'khong':
+                    o['_mau'] = (o['dau_quet'] if kg == 'quet' else '') + f"\\3a&H70&\\t(0,{t},\\3a&H{o['a_vien']}&)"; ghi(a, b_, dk, it, a, kg, mem_a if kg != 'hien' else '')
+                else:
+                    m0, m1 = (o['mau_cho'] if dau_a == a_sap else o['mau_hat']), (o['mau_hat'] if cuoi_a != a_sap else o['mau_cho'])
+                    o['_mau'] = f"\\1c{m0}\\alpha&H{dau_a}&\\t(0,{t},\\1c{m1}\\alpha&H{cuoi_a}&" + (f"\\3a&H{o['a_vien']}&" if cuoi_a == '00' else '') + ')'; ghi(a, b_, dk, it, a, 'khong', mem_a)
+            p, q = int(100 * z_phu), 100; an_truoc = kg == 'hien'       # hát tới đâu hiện tới đó -> không cho thấy trước câu sau
+            if k > 0 and not an_truoc:
+                a = c[k - 1]; dau_khoi = k == 1; doan(a, c[k], y + cach * (1.0 if dau_khoi else 1.55), y + cach, p, p, a_sap if dau_khoi else 'FF', a_sap, False, dau_khoi)
+            doan(c[k], c[k + 1], y + (0 if k == 0 or an_truoc else cach), y, q if k == 0 else p, q, '00' if k == 0 else a_sap, '00', True, k == 0)
+            if k + 1 < n:
+                if kieu == 'cuon': doan(c[k + 1], c[k + 2], y, y - cach, q, p, '00', a_qua, False, False)
+                else: doan(c[k + 1], min(c[k + 2], c[k + 1] + .40), y, y - cach * .8, q, p, '00', 'FF', False, False)
+                if kieu == 'cuon' and k + 2 < n: doan(c[k + 2], min(c[k + 3], c[k + 2] + .4), y - cach, y - cach * 1.55, p, p, a_qua, 'FF', False, False)
+    return out
 
 # ---------------------------- TẠO PHỤ ĐỀ ASS ----------------------------
 # Hiệu ứng chữ: MỘT danh sách duy nhất (mỗi hiệu ứng gồm cả lúc vào, lúc đang hiện và lúc ra)
@@ -1386,6 +1964,7 @@ HIEU_UNG_KY_TU = ('gochu', 'maychu', 'domino', 'songkt', 'baytan')     # hiệu 
 HIEU_UNG_DI_CHUYEN = ('len', 'xuong', 'trai', 'phai', 'nay')           # hiệu ứng tự dời vị trí (dùng \move)
 HIEU_UNG_RA = ('baylen', 'cuonlen')                                     # hiệu ứng có phần biến mất riêng
 KIEU_VIEN = {
+    'mem': 'Bóng mềm (chữ sạch, đọc rõ trên mọi nền)',
     'vien': 'Viền (chọn màu viền)',
     'vien_day': 'Viền dày (chọn màu viền)',
     'bong': 'Bóng đổ, không viền (chọn màu bóng)',
@@ -1397,12 +1976,25 @@ KIEU_VIEN = {
 }
 _RAINBOW = ['#FF4D8D', '#FFD400', '#4ADE80', '#22D3EE', '#A78BFA', '#FF8A00']
 
-def _p(vao, vien, mau, mv='#000000', mb='#000000', font='Arial', co=6.0, dam=True, hoa=False, ng=False, vt='duoi', het='khong'):
-    return dict(vao=vao, kieu_vien=vien, mau=mau, mau_vien=mv, mau_bong=mb,
+def _p(vao, vien, mau, mv='#000000', mb='#000000', font='Arial', co=6.0, dam=True, hoa=False, ng=False, vt='duoi', het='khong', bc='cau', giong='khong'):
+    return dict(bo_cuc=bc, giong=giong, vao=vao, kieu_vien=vien, mau=mau, mau_vien=mv, mau_bong=mb,
                 font=font, co_chu=co, dam=dam, in_hoa=hoa, nghieng=ng, vi_tri=vt, het=het)
 
 # Thư viện kiểu chữ: mỗi kiểu = 1 hiệu ứng chữ + viền + màu + font (cỡ chữ chỉ dùng 4.5 / 6 / 7 / 8)
 MAU_CO_SAN = {
+    'Trắng điện ảnh': _p('mo', 'mem', '#FFFFFF', font='RSP Modern Bold', dam=False, co=8.0),
+    'Cuộn 3 dòng trắng': _p('mo', 'mem', '#FFFFFF', font='RSP Modern Bold', dam=False, bc='cuon', giong='sang', vt='giua', co=8.0),
+    'Cuộn 3 dòng vàng': _p('mo', 'mem', '#FFD400', font='RSP Modern Bold', dam=False, bc='cuon', giong='quet', vt='giua', co=8.0),
+    '2 dòng sáng từng từ': _p('mo', 'mem', '#FFD400', font='RSP Modern Bold', dam=False, bc='hai', giong='sang', co=8.0),
+    '2 dòng trắng nhẹ': _p('mo', 'mem', '#FFFFFF', font='RSP Modern', dam=False, bc='hai', co=8.0),
+    'Karaoke so le xanh': _p('mo', 'vien', '#22D3EE', mv='#0B1E3A', font='RSP Modern Bold', dam=False, bc='sole', giong='quet', co=8.0),
+    'Quét vàng từng câu': _p('mo', 'mem', '#FFD400', font='RSP Modern Bold', dam=False, giong='quet', co=8.0),
+    'Hiện từng từ': _p('ngay', 'mem', '#FFFFFF', font='RSP Modern Bold', dam=False, giong='hien', vt='giua', co=8.0),
+    'Tình ca nghiêng': _p('mo', 'mem', '#FFE4EC', font='RSP Serif Italic', dam=False, co=8.0),
+    'Tình ca 2 dòng hồng': _p('mo', 'mem', '#FF9FC2', font='RSP Serif Italic', dam=False, bc='hai', giong='quet', co=8.0),
+    'Oldies vàng kem': _p('mo', 'mem', '#FDE6B0', font='RSP Serif Italic', dam=False, giong='sang', co=8.0),
+    'Poster IN HOA': _p('phongto', 'mem', '#FFFFFF', font='RSP Poster', dam=False, hoa=True, vt='giua', giong='sang', co=10.0),
+    'Neon cuộn hồng': _p('mo', 'neon', '#FF4D8D', mv='#FF2D95', font='RSP Modern Bold', dam=False, bc='cuon', giong='sang', vt='giua', co=8.0),
     'Mờ dần trắng': _p('mo', 'bong', '#FFFFFF', font='Segoe UI'),
     'Mờ dần vàng viền': _p('mo', 'vien', '#FFD400'),
     'Chữ rỗng xanh ngọc': _p('mo', 'rong', '#22D3EE', mv='#22D3EE', font='Segoe UI', co=7.0),
@@ -1514,7 +2106,7 @@ def lay_ds_font():
     # Trả về {tên font: nhãn hiển thị}: font riêng (thả vào Render_Workspace/Fonts) -> font gợi ý đã cài -> các font còn lại
     custom = {}
     try:
-        os.makedirs(FONTS_DIR, exist_ok=True)
+        bung_font_nhung()
         for n in sorted(os.listdir(FONTS_DIR)):
             if n.lower().endswith(('.ttf', '.otf', '.ttc')):
                 ten = _ten_font_file(os.path.join(FONTS_DIR, n))
@@ -1523,7 +2115,7 @@ def lay_ds_font():
     except Exception:
         pass
     _FONT_CUSTOM.clear()
-    _FONT_CUSTOM.update(custom.keys())
+    _FONT_CUSTOM.update(custom.keys()); _FONT_FILE.clear(); _FONT_FILE.update(custom); _FONT_DO.clear()
     he_thong = _ds_font_he_thong()
     goi_y = [f for f in FONT_GOI_Y if f in he_thong] if he_thong else list(FONT_GOI_Y)
     con_lai = sorted(he_thong - set(goi_y) - set(custom), key=lambda s: s.lower())
@@ -1591,6 +2183,8 @@ def _rong_ky_tu(ch):
     return 0.54
 
 def uoc_luong_rong(text, size, font, dam):
+    that = _do_rong_that(text, size, font)
+    if that is not None: return that * (1.06 if dam else 1.0)
     he = 1.05
     f = (font or '').lower()
     for k, v in _FONT_RONG:
@@ -1743,6 +2337,10 @@ def tao_ass(all_lines, cfg, w, h, ass_path):
         hu = 'mo'
     if hu in HIEU_UNG_RA:
         het = 'khong'                        # hiệu ứng có phần biến mất riêng sẽ lo phần cuối câu
+    bo_cuc, giong = cfg.get('bo_cuc', 'cau'), cfg.get('giong', 'khong')
+    if bo_cuc not in BO_CUC_LOI: bo_cuc = 'cau'
+    if giong not in CHU_THEO_GIONG: giong = 'khong'
+    if giong != 'khong' and hu in HIEU_UNG_KY_TU + ('chopmau', 'chop'): hu = 'mo'      # hai thứ cùng đổi màu từng chữ thì ưu tiên chạy theo giọng hát
     che_do_ky_tu = hu if hu in HIEU_UNG_KY_TU else None
     vien = cfg.get('kieu_vien', 'vien')
     hoa = bool(cfg.get('in_hoa'))
@@ -1759,7 +2357,7 @@ def tao_ass(all_lines, cfg, w, h, ass_path):
         outline = round(size * 0.12, 1)
     elif vien == 'bong':
         outline, shadow, back = 0, round(size * 0.07, 1), _ass_mau(mb_hex, '50')
-    elif vien == 'khong':
+    elif vien in ('khong', 'mem'):
         outline, shadow = 0, 0
     elif vien == '3d':
         outline, shadow, back = round(size * 0.05, 1), round(size * 0.09, 1), _ass_mau(mb_hex, '00')
@@ -1809,9 +2407,10 @@ def tao_ass(all_lines, cfg, w, h, ass_path):
     except Exception: LEAD = 0.0
     TAIL, NOI_LIEN = 0.35, 1.0
     # --- câu quá dài: chia dòng / thu nhỏ / tách thành nhiều lần hiện, để không tràn khỏi khung hay đè lên logo, khung ---
-    mode_cd = cfg.get('cau_dai', 'thunho')
+    mode_cd, max_chu_ = cfg.get('cau_dai', 'thunho'), int(cfg.get('max_chu', 0) or 0)
     if mode_cd not in CAU_DAI:
         mode_cd = 'chia'
+    if bo_cuc != 'cau': mode_cd = 'tach' if max_chu_ else 'thunho'      # nhiều câu cùng hiện -> mỗi câu đúng 1 dòng
     try: pct_rong = float(cfg.get('max_rong', 85))
     except Exception: pct_rong = 85.0
     avail = w * max(30.0, min(100.0, pct_rong)) / 100.0
@@ -1822,10 +2421,29 @@ def tao_ass(all_lines, cfg, w, h, ass_path):
     try: max_chu = max(0, int(cfg.get('max_chu', 0) or 0))
     except Exception: max_chu = 0
     items = []
+    # Một cỡ chữ CHUNG cho cả video: thu vừa đủ để hầu hết các câu nằm gọn 1 dòng (video dọc khỏi bị cắt vụn từng 2-3 từ)
+    chung = 1.0
+    if mode_cd == 'thunho' and (bo_cuc != 'cau' or vien == 'mem') and not max_chu:
+        dai = sorted(uoc_luong_rong(noi_chu(L).upper() if hoa else noi_chu(L), size, font, bool(bold)) for L in all_lines if L)
+        if dai: chung = max(.4, min(1.0, avail / max(1.0, dai[int(len(dai) * .9 - .01)])))
     for L in sorted(all_lines, key=lambda L: L[0][0]):
-        items.extend(_xep_cau(L, mode_cd, avail, size, font, bool(bold), hoa, max_chu))
+        items.extend(_xep_cau(L, mode_cd, avail, size * chung, font, bool(bold), hoa, max_chu))
+    for it in items: it['scale'] *= chung
     lines = [it['words'] for it in items]
 
+    mau_hat, mem = _ass_c(fill_hl), vien == 'mem'
+    trang_ = fill_hl.upper() in ('#FFFFFF', '#FFE4EC', '#FDE6B0')
+    mau_cho, a_cho = _ass_c(fill_hl if trang_ else fill_chua), ('74' if trang_ else '28')
+    if vien == 'rong': a_cho = 'FF'
+    dau_quet = f'\\2c{mau_cho}\\2a&H{a_cho}&\\1c{mau_hat}\\1a&H00&'
+    if bo_cuc != 'cau':
+        cach = size * chung * 1.3
+        yd = {2: h - mv - size * .6 - cach * (1 if bo_cuc in ('hai', 'cuon') else .5), 8: mv + size * .6 + cach * (1 if bo_cuc == 'cuon' else (.5 if bo_cuc == 'sole' else 0)), 5: ay if lyric_tuy_chinh else (h - cach) / 2 if bo_cuc == 'hai' else h / 2}[align]
+        out = _ass_nhieu_dong(items, dict(bo_cuc=bo_cuc, giong=giong, w=w, h=h, size=size, chung=chung, lead=LEAD, hoa=hoa, vien=vien, mem=mem, x=ax, y=yd, rong=avail, blur=f'\\blur{blur0}' if blur0 else '',
+                                          mau_hat=mau_hat, mau_cho=mau_cho, a_cho=a_cho, dau_quet=dau_quet, a_vien=out_a))
+        with open(ass_path, 'w', encoding='utf-8-sig') as f:
+            f.write(head + "\n".join(out) + "\n")
+        return len(items)
     out, prev_end, n = [], 0.0, len(lines)
     for i, words in enumerate(lines):
         it = items[i]
@@ -1869,7 +2487,7 @@ def tao_ass(all_lines, cfg, w, h, ass_path):
         if blur0:
             hd += '\\blur' + str(blur0)
         if hu == 'mo':
-            hd += '\\fad(250,250)'
+            hd += '\\fad(170,220)'
         elif hu == 'ngay':
             pass
         elif hu in ('len', 'xuong', 'trai', 'phai'):
@@ -1972,12 +2590,18 @@ def tao_ass(all_lines, cfg, w, h, ass_path):
             continue
         plain = ''.join(txt)
         noi_dung = _ky_tu_tags(plain, che_do_ky_tu) if che_do_ky_tu else plain
+        nen_mem = noi_dung
+        if giong != 'khong':
+            noi_dung = ('{' + dau_quet + '}' if giong == 'quet' else '') + _chu_theo_giong(words, it['cuts'], hoa, start, giong, mau_hat, mau_cho, a_cho)
+            if giong == 'hien': nen_mem = _chu_theo_giong(words, it['cuts'], hoa, start, giong, mau_hat, mau_cho, a_cho, '58')
         t0s, t1s = _ass_time(start), _ass_time(end)
         if hu == 'phanchieu' and align != 8:
             ry = int(min(h - 8, cy + cao_dong + 4))
             fsr = f"\\fs{max(8, int(size * it['scale']))}" if it['scale'] < 0.999 else ''
             out.append(f"Dialogue: 0,{t0s},{t1s},Lyric,,0,0,0,,{{\\an5\\pos({cx},{ry})\\frx180\\blur3\\fad(200,250)\\alpha&H8C&{fsr}}}{plain}")
-        out.append(f"Dialogue: 0,{t0s},{t1s},Lyric,,0,0,0,," + ('{' + hd + '}' if hd else '') + noi_dung)
+        if mem:
+            out.append(f"Dialogue: 0,{t0s},{t1s},Lyric,,0,0,0,,{{{hd}{_bong_mem(size * it['scale'])}}}" + nen_mem)
+        out.append(f"Dialogue: 1,{t0s},{t1s},Lyric,,0,0,0,," + ('{' + hd + '}' if hd else '') + noi_dung)
     with open(ass_path, 'w', encoding='utf-8-sig') as f:
         f.write(head + "\n".join(out) + "\n")
     return len(out)
@@ -2015,7 +2639,7 @@ def tao_loi_cho_du_an(ds_bai, cfg, w, h, ass_path, nhan, on_status=None):
     print(f"🎤 [{nhan}] Đã tạo {n} dòng lời cho {so_bai_co_loi}/{len(ds_bai)} bài.")
     return n
 
-def ghep_loi_vao_video(f_loop, f_nhac, f_ass, thu_muc_tam, output_path, chat_luong, flags, tong_dur, on_pct, nhan, font='', song=None, nhip=None, so_khung=0, kich_thuoc=(0, 0), fps_song=30, van_ban=None, khung=None, chan_loi=None):
+def ghep_loi_vao_video(f_loop, f_nhac, f_ass, thu_muc_tam, output_path, chat_luong, flags, tong_dur, on_pct, nhan, font='', song=None, nhip=None, so_khung=0, kich_thuoc=(0, 0), fps_song=30, van_ban=None, khung=None, chan_loi=None, sub=None):
     """Dựng lại video cuối: lớp sáng theo nhịp -> sóng nhạc -> lời bài hát (ưu tiên GPU NVENC, lỗi thì CPU). on_pct(nhãn, %). Trả về True nếu xong.
     f_ass = '' -> không có lời. song = NguonSong (hoặc None). nhip = danh sách từ lop_nhip()."""
     cwd = os.path.abspath(thu_muc_tam)
@@ -2036,7 +2660,10 @@ def ghep_loi_vao_video(f_loop, f_nhac, f_ass, thu_muc_tam, output_path, chat_luo
         dong += d2; base += inp; idx += len(nhip)
     if song:
         base += song.dau_vao()
-        dong.append(song.bo_loc(idx, lb, "sng")); lb = "sng"
+        dong.append(song.bo_loc(idx, lb, "sng")); lb = "sng"; idx += 1
+    if sub:
+        d2, inp, lb = loc_sub(sub, lb, idx)
+        dong.append(d2); base += inp; idx += 1
     def _fc(dung_font):
         thu_muc_font = fd if dung_font else ''
         # ffmpeg chạy trong thư mục tạm -> tên file .ass tương đối, không dính dấu ':' của ổ đĩa
@@ -2053,7 +2680,7 @@ def ghep_loi_vao_video(f_loop, f_nhac, f_ass, thu_muc_tam, output_path, chat_luo
            ("CPU (libx264)", True, x264)]
     if co_fd:
         thu.append(("CPU (không chỉ định thư mục font)", False, x264))
-    viec = " + ".join([t for t, c in (("khung", khung), ("hiệu ứng nhịp", nhip), ("sóng nhạc", song), ("văn bản", van_ban), ("lời", f_ass)) if c])
+    viec = " + ".join([t for t, c in (("khung", khung), ("hiệu ứng nhịp", nhip), ("sóng nhạc", song), ("subscribe", sub), ("văn bản", van_ban), ("lời", f_ass)) if c])
     for ten, f_dir, venc in thu:
         try:
             if os.path.exists(out_abs): os.remove(out_abs)
@@ -2933,6 +3560,46 @@ KIEU_SONG.update({
     'nui_hong':    _s('Đồi hoàng hôn', 'nui', ['#FFD400', '#FF2D78'], .28, 70, 86),
 })
 
+# ---------- Sóng nhạc theo thể loại ----------
+_GO, _HH = ['#FDE68A', '#F59E0B', '#B45309'], ['#FFD400', '#FF7A18', '#FF2D78']
+KIEU_SONG.update({
+    'radio_go': _s('Radio gỗ cổ', 've', ['#FFB347', '#FF6A00'], .58, 38, 64), 'may_hat': _s('Máy hát loa kèn', 've', ['#F5C542', '#B7791F'], .92, 24, 52),
+    'jukebox': _s('Máy jukebox', 've', ['#FF3B6B', '#FFB000', '#4ADE80', '#22D3EE'], 1.28, 19, 50), 'dia_45': _s('Đĩa nhạc xưa + bìa', 've', ['#E4572E', '#F3A712', '#A8C686', '#669BBC'], .40, 46, 74),
+    'soc_retro': _s('Sóng sọc thập niên 70', 've', ['#E4572E', '#F3A712', '#F7E1A0', '#7FB7BE', '#2A6F7F'], .26, 70, 84), 'mic_co': _s('Micro cổ điển', 've', ['#FDE68A', '#F59E0B'], .86, 26, 52),
+    'ampli': _s('Ampli guitar', 've', ['#FFB000', '#FF5A00'], .74, 30, 60), 'day_dan': _s('Sáu dây đàn rung', 've', ['#FDE68A', '#F59E0B', '#FCA5A5'], .26, 64, 76), 'guitar_dien': _s('Guitar điện', 've', ['#FF3B3B', '#FF8A00'], .40, 50, 72),
+    'duong_chieu': _s('Con đường hoàng hôn', 've', _HH, .50, 46, 68), 'guitar_go': _s('Guitar gỗ', 've', _GO, .40, 52, 72),
+    'nhan_tim': _s('Trái tim bằng cột sóng', 've', ['#FF8FB8', '#FF2D78', '#E11D48'], .92, 24, 48), 'tim_hang': _s('Hàng trái tim', 've', ['#FFC2D9', '#FF4D8D', '#FFC2D9'], .20, 56, 78), 'tim_doi': _s('Nhịp tim + trái tim', 've', ['#FF4D8D', '#FF9FC2'], .34, 56, 72),
+    'thu_tinh': _s('Lá thư tình', 've', ['#FF4D8D', '#FFB3CF'], 1.0, 22, 50), 'hoa_hong': _s('Bông hồng nở', 've', ['#FF8FA9', '#E11D48', '#7F1D2E'], 1, 22, 48),
+    'mu_cao_boi': _s('Mũ cao bồi', 've', ['#F59E0B', '#92400E'], .64, 32, 62), 'banh_xe': _s('Bánh xe gỗ', 've', _GO, 1, 24, 48), 'hang_rao': _s('Hàng rào gỗ', 've', ['#D6A26A', '#A9713D', '#D6A26A'], .26, 66, 86),
+    'bien_go': _s('Biển gỗ Now Playing', 've', ['#FDE68A', '#F59E0B'], .50, 36, 34), 'xuong_rong': _s('Sa mạc xương rồng', 've', _HH, .36, 60, 82),
+    'piano_song': _s('Phím piano lượn sóng', 've', ['#FDE68A', '#F59E0B'], .28, 62, 78), 'khuong_nhac': _s('Khuông nhạc nhảy nốt', 've', ['#FFFFFF', '#FDE68A'], .28, 62, 76), 'saxo': _s('Kèn saxophone', 've', ['#FFE08A', '#D69E2E'], 1.0, 22, 52),
+    'ly_cafe': _s('Ly cà phê bốc khói', 've', ['#FDE2C4', '#F5B78A'], 1.0, 20, 54), 'cua_so': _s('Cửa sổ đêm mưa', 've', ['#FDE68A', '#F9A8D4', '#93C5FD'], .72, 32, 56),
+    'ban_dj': _s('Bàn DJ', 've', ['#22D3EE', '#D946EF'], .44, 48, 74), 'synthwave': _s('Synthwave lưới neon', 've', ['#FFD400', '#FF2D95', '#00D5FF'], .50, 50, 68), 'cau_disco': _s('Quả cầu disco', 've', ['#F9A8D4', '#A5F3FC', '#FDE68A'], 1, 22, 44),
+    'tia_set': _s('Tia sét', 've', ['#A5F3FC', '#60A5FA'], .30, 60, 72), 'graffiti': _s('Cột graffiti', 've', ['#FF2D78', '#FFD400', '#22D3EE', '#A3E635'], .36, 50, 76), 'lua_rock': _s('Ngọn lửa rock', 've', ['#FFF3B0', '#FFB000', '#FF4D00', '#B91C1C'], .34, 62, 84),
+    'den_long': _s('Đèn lồng đung đưa', 've', ['#FF3B3B', '#FFB000'], .34, 60, 22), 'hoa_sen': _s('Hoa sen nở', 've', ['#FFE4EF', '#FF8FB8', '#EC4899'], .62, 30, 64), 'bien_dua': _s('Biển chiều hàng dừa', 've', _HH, .50, 46, 66),
+    'den_day': _s('Dây đèn lấp lánh', 've', ['#FF3B3B', '#FFD400', '#4ADE80', '#60A5FA', '#F472B6'], .18, 96, 10), 'cay_thong': _s('Cây thông Noel', 've', ['#4ADE80', '#15803D'], 1.18, 19, 54), 'la_cay': _s('Cành lá xanh', 've', ['#BBF7D0', '#4ADE80', '#15803D'], .24, 62, 80),
+    'reggae': _s('Cột reggae', 'thanh', ['#16A34A', '#FACC15', '#DC2626'], .32, 48, n=33, day=.62, tron=1, rang=.4), 'go_am': _s('Thanh gỗ ấm', 'thanh', ['#FDE68A', '#D97706', '#FDE68A'], .28, 50, n=37, day=.6, tron=1, rang=.5),
+    'the_go': _s('Thẻ đang phát nâu cổ', 'thanh', ['#FDE68A', '#F59E0B'], .40, 42, 76, n=34, day=.55, tron=1, rang=.6, the='#3B2414'), 'the_kem': _s('Thẻ đang phát kem retro', 'thanh', ['#C2410C', '#E4572E'], .40, 42, 76, n=34, day=.55, tron=1, rang=.6, the='#FBF0D9'),
+})
+THE_LOAI_SONG = {
+    'Oldies': ['radio_go', 'may_hat', 'jukebox', 'dia_45', 'soc_retro', 'mic_co', 'the_kem', 'the_go', 'cassette', 'loa_dai', 'kim_vu', 'dia_vang', 'dia_phat'],
+    'Soft rock': ['ampli', 'day_dan', 'guitar_dien', 'duong_chieu', 'go_am', 'loa_thung', 'kim_vu', 'lua_chay', 'nui_hong', 'ban_nguyet', 'dia_mau'],
+    'Love song': ['nhan_tim', 'tim_hang', 'tim_doi', 'thu_tinh', 'hoa_hong', 'tim_song', 'nut_tim', 'the_hong', 'cham_song', 'neon_hong', 'nhip_tim', 'now_dam'],
+    'Country': ['guitar_go', 'mu_cao_boi', 'banh_xe', 'hang_rao', 'bien_go', 'xuong_rong', 'co_song', 'go_am', 'the_go', 'day_dan', 'duong_chieu', 'sao_song'],
+    'Acoustic': ['guitar_go', 'la_cay', 'day_dan', 'go_am', 'co_song', 'ly_cafe', 'thanh_trang', 'cham_song', 'tai_nghe'],
+    'Jazz & Blues': ['saxo', 'piano_song', 'mic_co', 'khuong_nhac', 'dan_piano', 'vang_xanh', 'soi_vang', 'the_vang', 'kim_vu', 'dia_vang'],
+    'Pop': ['nhan_tim', 'cau_disco', 'now_dam', 'now_vien', 'now_doc', 'cot_neon', 'nang_trang', 'guong', 'vong_kep', 'cham_luoi', 'sao_song', 'ca_bai'],
+    'Rock & Metal': ['tia_set', 'lua_rock', 'guitar_dien', 'ampli', 'neon_do', 'lua_chay', 'tia_no', 'loa_thung', 'cot_xam', 'graffiti'],
+    'EDM & Dance': ['ban_dj', 'synthwave', 'cau_disco', 'neon_xanh', 'neon_hong', 'neon_tim', 'vong_neon', 'cot_neon', 'cot_day_cv', 'led', 'vong_cv', 'luc_giac', 'cot_3d', 'vong_cung'],
+    'Hip hop & Rap': ['graffiti', 'loa_dai', 'cassette', 'ban_dj', 'micro', 'cot_dinh', 'ma_vach', 'dia_mau', 'led', 'now_thanh'],
+    'Lofi & Chill': ['cua_so', 'ly_cafe', 'cassette', 'tai_nghe', 'bien_dua', 'dai_lua', 'song_bien', 'thanh_pho', 'nui_hong', 'the_kinh', 'vong_tiendo', 'dia_phat'],
+    'Piano & Cổ điển': ['piano_song', 'dan_piano', 'khuong_nhac', 'soi_vang', 'song_bien', 'nang_xam', 'dna', 'vang_xanh', 'hoa_hong'],
+    'Bolero & Trữ tình': ['den_long', 'hoa_sen', 'radio_go', 'may_hat', 'hoa_hong', 'dia_vang', 'soi_vang', 'the_go', 'cham_song', 'bien_dua'],
+    'Reggae & Biển': ['reggae', 'bien_dua', 'song_bien', 'dai_lua', 'nui_xanh', 'day_dan', 'ban_nguyet'],
+    'Giáng sinh': ['den_day', 'cay_thong', 'khuong_nhac', 'sao_song', 'vong_trang', 'den_long'],
+    'Now Playing': ['now_thanh', 'now_dam', 'now_vien', 'now_doc', 'bien_go', 'dia_45', 'dia_phat', 'the_kinh', 'the_trang', 'the_hong', 'the_xanh', 'the_vang', 'the_go', 'the_kem', 'vong_tiendo', 'cassette', 'nut_led', 'nut_cot', 'nut_song', 'nut_tim', 'nut_toigian'],
+}
+
 def _song_cac_bai(an, ds_bai, so):
     """Độ lớn theo thời gian của từng bài (để vẽ dạng sóng cả bài)."""
     import numpy as np
@@ -3183,6 +3850,300 @@ def _ve_net(o, i, t):
         n = 110; v = muc(n, True); rs = np.random.RandomState(2); rr, gg = rs.uniform(.5, 1, n), rs.uniform(-.2, .2, n)
         for q in range(n):
             x, L = W * (q + .5) / n, H * (.16 + .80 * v[q]) * rr[q]; g = gg[q] + .22 * sin(t * 1.9 + q * .22); x2, y2 = x + L * sin(g), H - L * cos(g); day([(x, H), (x + L * .45 * sin(g * .4), H - L * .5), (x2, y2)], mau(1 - v[q]), W * .0045); tron(x2, y2, W * .0042, mau(0))
+    elif k == 'radio_go':
+        def nen(e):
+            e.rounded_rectangle([0, H * .03, W - 1, H * .94], radius=H * .16, fill=(104, 58, 28, 255), outline=(60, 32, 14, 255), width=int(H * .018)); e.rounded_rectangle([W * .02, H * .065, W * .98, H * .90], radius=H * .13, outline=(168, 104, 56, 255), width=int(H * .014))
+            for x in (.12, .80): e.rectangle([W * x, H * .94, W * (x + .08), H * .99], fill=(50, 26, 12, 255))
+            e.rounded_rectangle([W * .055, H * .14, W * .47, H * .83], radius=H * .07, fill=(58, 36, 20, 255)); e.rounded_rectangle([W * .52, H * .14, W * .945, H * .47], radius=H * .05, fill=(252, 234, 190, 255), outline=(60, 32, 14, 255), width=int(H * .014))
+            f1 = _font_song(H * .046, True)
+            for q, n_ in enumerate(('88', '92', '96', '100', '104', '108')): x = W * (.555 + q * .071); e.text((x, H * .235), n_, font=f1, fill=(96, 48, 20, 255), anchor='mm')
+            for q in range(26): x = W * (.555 + q * .0142); e.line([(x, H * .33), (x, H * (.40 if q % 5 == 0 else .37))], fill=(96, 48, 20, 255), width=2)
+            for x in (.59, .875): e.ellipse([W * x - H * .085, H * .62, W * x + H * .085, H * .79], fill=(232, 200, 140, 255), outline=(60, 32, 14, 255), width=int(H * .014))
+        tinh(nen); v = muc(13, True)
+        for q in range(13): x = W * (.078 + q * .0293); h_ = H * (.03 + .27 * v[q]); hop(x, H * .19, x + W * .017, H * .78, W * .01, (150, 112, 70, 255)); hop(x, H * .485 - h_, x + W * .017, H * .485 + h_, W * .01, mau(q / 12.0))
+        x = W * (.555 + .355 * ti); day([(x, H * .17), (x, H * .44)], (220, 38, 38, 255), H * .014)
+        for x, g in ((.59, t * .5), (.875, -2 + 2.4 * float(v.mean()) * 2)): day([(W * x, H * .705), (W * x + H * .07 * sin(g), H * .705 - H * .07 * cos(g))], (90, 48, 20, 255), H * .018)
+        chu(ten, W * .7325, H * .555, H * .075, True, 'mm', (253, 230, 180, 255), rong=W * .41)
+    elif k == 'may_hat':
+        v = muc(5); g = t * 3.4
+        d.rounded_rectangle([W * .08, H * .72, W * .86, H * .95], radius=H * .03, fill=(112, 62, 30, 255), outline=(64, 34, 14, 255), width=int(H * .012)); d.rounded_rectangle([W * .13, H * .765, W * .81, H * .905], radius=H * .02, outline=(190, 126, 70, 255), width=int(H * .010)); d.rectangle([W * .04, H * .95, W * .90, H * .985], fill=(70, 38, 18, 255))
+        cx, cy, rx, ry = W * .44, H * .675, W * .33, H * .075; d.ellipse([cx - rx, cy - ry + H * .015, cx + rx, cy + ry + H * .015], fill=(10, 10, 12, 255)); d.ellipse([cx - rx, cy - ry, cx + rx, cy + ry], fill=(30, 30, 36, 255))
+        for q in (.85, .70, .55): d.ellipse([cx - rx * q, cy - ry * q, cx + rx * q, cy + ry * q], outline=(62, 62, 72, 255), width=2)
+        for q in (0, math.pi): d.polygon([(cx, cy), (cx + rx * .97 * cos(g + q), cy + ry * .97 * sin(g + q)), (cx + rx * .97 * cos(g + q + .32), cy + ry * .97 * sin(g + q + .32))], fill=(74, 74, 86, 255))
+        d.ellipse([cx - rx * .32, cy - ry * .32, cx + rx * .32, cy + ry * .32], fill=(200, 50, 40, 255)); tron(cx, cy, W * .010, (240, 240, 240, 255))
+        day([(W * .30, H * .665), (W * .25, H * .54), (W * .33, H * .46), (W * .44, H * .455)], mau(.8), W * .030)
+        z = 1 + .05 * nhip; ax, ay, px, py = .80, -.60, .60, .80; nx, ny = W * .42, H * .47; dai_ = W * .36 * (1 + .02 * nhip); tren, duoi = [], []
+        for u in np.linspace(0, 1, 14): w_ = W * (.016 + .225 * u ** 2.3 * z); x, y = nx + ax * dai_ * u, ny + ay * dai_ * u; tren.append((x - px * w_, y - py * w_)); duoi.append((x + px * w_, y + py * w_))
+        giua = [((x1 + x2) / 2, (y1 + y2) / 2) for (x1, y1), (x2, y2) in zip(tren, duoi)]; d.polygon(tren + duoi[::-1], fill=mau(.80)); d.polygon(tren + giua[::-1], fill=mau(.35)); mx, my = giua[-1]
+        for R, e_, f in ((.243, .085, mau(0)), (.205, .064, mau(1, 255, .60)), (.10, .030, mau(1, 255, .32))): d.polygon([(mx + W * (e_ * cos(a_) * ax + R * z * sin(a_) * px), my + W * (e_ * cos(a_) * ay + R * z * sin(a_) * py)) for a_ in np.linspace(0, P, 40)], fill=f)
+        m = float(b[1:30].mean()) * o.nhay
+        for q in range(4): u = (t * .5 + q * .25) % 1.0; _ve_icon(d, 'not', W * (.80 + .15 * u + .02 * sin(u * 9 + q)), H * (.24 - .20 * u + .10 * (q % 2)), W * .075, mau(q % 2, 255 * min(1, u * 5) * (1 - u) * min(1, .25 + m * 3)))
+    elif k == 'jukebox':
+        v = muc(9); R = W * .46; c = W / 2
+        def vom(r, f, y1, e): e.pieslice([c - r, W * .49 - r, c + r, W * .49 + r], 180, 360, fill=f); e.rectangle([c - r, W * .48, c + r, y1], fill=f)
+        vom(R * 1.04, (70, 34, 18, 255), H * .95, d)
+        for q in range(4): vom(R * (.98 - q * .075), mau(q / 3.0, 255, .45 + .55 * min(1, float(v[q * 2]) * 1.6)), H * (.93 - q * .012), d); vom(R * (.98 - q * .075 - .035), (70, 34, 18, 255), H * (.92 - q * .012), d)
+        vom(R * .66, (18, 16, 26, 255), H * .46, d); n = 11; v2 = muc(n, True)
+        for q in range(n): h_ = H * (.012 + .13 * v2[q]); x = c + (q - 5) * W * .052; hop(x - W * .017, H * .30 - h_, x + W * .017, H * .30 + h_, W * .02, mau(q / 10.0))
+        hop(c - W * .33, H * .48, c + W * .33, H * .57, W * .02, (253, 244, 214, 255)); chu(ten, c, H * .525, W * .062, True, 'mm', (90, 30, 20, 255), rong=W * .60)
+        hop(c - W * .33, H * .60, c + W * .33, H * .89, W * .03, (36, 20, 14, 255))
+        for q in range(9): x = c + (q - 4) * W * .071; hop(x - W * .016, H * .62, x + W * .016, H * .87, W * .01, mau(q / 8.0, 255, .35 + .65 * float(v[q])))
+        hop(W * .02, H * .94, W * .98, H * .995, W * .02, (50, 24, 12, 255))
+    elif k == 'dia_45':
+        if 'dia' not in o.chu_nho_anh: o.chu_nho_anh['dia'] = _ve_dia(int(H * .88), 'than')
+        n = max(30, int(o.an['fps'] * 4)); q_ = i % n
+        if ('d', q_) not in o.chu_nho_anh: o.chu_nho_anh[('d', q_)] = o.chu_nho_anh['dia'].rotate(-360.0 * q_ / n, resample=Image.BILINEAR)
+        im.alpha_composite(o.chu_nho_anh[('d', q_)], (int(H * .48), int(H * .06))); hop(0, 0, H, H - 1, H * .03, (250, 240, 214, 255))
+        for q in range(4): r = H * (.82 - q * .13); d.pieslice([-r, H - r, r, H + r], 270, 360, fill=mau(q / 3.0))
+        d.pieslice([-H * .30, H * .70, H * .30, H * 1.30], 270, 360, fill=(250, 240, 214, 255)); chu('STEREO', H * .95, H * .08, H * .07, True, 'rm', (120, 60, 30, 255)); d.rectangle([0, H * .995, H, H], fill=(0, 0, 0, 0))
+        x0 = H * 1.46; chu('NOW PLAYING', x0, H * .16, H * .10, True, f=mau(.33)); chu(ten, x0, H * .34, H * .112, True, rong=W - x0 - 4); v = muc(20, True); o_ = (W * .98 - x0) / 20
+        for q in range(20): h_ = H * (.01 + .13 * v[q]); hop(x0 + q * o_ + o_ * .2, H * .62 - h_, x0 + (q + 1) * o_ - o_ * .2, H * .62 + h_, o_, mau(q / 19.0))
+        tiendo(x0, W * .97, H * .84, H * .012, (250, 240, 214, 255)); chu(g_, x0, H * .94, H * .075, False); chu(t_, W * .97, H * .94, H * .075, False, 'rm')
+    elif k == 'soc_retro':
+        x = np.linspace(0, 1, 60); bien = np.clip(np.sin(x * math.pi) * 6, 0, 1); m = float(b[1:14].mean()) * o.nhay
+        for q in range(5):
+            y = H * (.20 + q * .15) + H * (.05 + .20 * min(1, m)) * np.sin(x * 9 + t * 1.9 + q * .28) * np.sin(x * math.pi) ** .7; day_ = H * .075 * (1 + .5 * float(b[4 + q * 9]))
+            d.polygon([(W * a_, b_ - day_ * c_) for a_, b_, c_ in zip(x, y, bien)] + [(W * a_, b_ + day_ * c_) for a_, b_, c_ in zip(x[::-1], y[::-1], bien[::-1])], fill=mau(q / 4.0))
+    elif k == 'mic_co':
+        c, y0 = W / 2, H * .40; v = muc(41, True)
+        for q in range(41): g = P * .5 * (q / 20.0 - 1) * .92; r = H * .39; r2 = r + H * (.01 + .17 * v[q]); day([(c + r * sin(g), y0 - r * cos(g)), (c + r2 * sin(g), y0 - r2 * cos(g))], mau(abs(q / 20.0 - 1)), W * .013)
+        hop(c - W * .03, H * .66, c + W * .03, H * .90, 3, (150, 154, 168, 255)); hop(c - W * .17, H * .885, c + W * .17, H * .955, H * .03, (110, 114, 128, 255)); hop(c - W * .17, H * .10, c + W * .17, H * .70, W * .15, (206, 210, 222, 255), (96, 100, 114, 255), W * .010)
+        for q in range(-3, 4): hop(c + q * W * .042 - W * .012, H * (.145 + .012 * q * q), c + q * W * .042 + W * .012, H * .385, W * .01, (58, 60, 72, 255)); hop(c + q * W * .042 - W * .012, H * .455, c + q * W * .042 + W * .012, H * (.655 - .012 * q * q), W * .01, (58, 60, 72, 255))
+        hop(c - W * .185, H * .39, c + W * .185, H * .45, W * .01, mau(.6)); tron(c, H * .42, W * .022, (255, 246, 210, 255))
+    elif k == 'ampli':
+        def nen(e):
+            e.rounded_rectangle([W * .40, 0, W * .60, H * .10], radius=H * .03, outline=(60, 62, 72, 255), width=int(H * .028)); e.rounded_rectangle([0, H * .05, W - 1, H * .97], radius=H * .05, fill=(26, 26, 32, 255), outline=(70, 72, 84, 255), width=int(H * .012)); e.rounded_rectangle([W * .03, H * .09, W * .97, H * .25], radius=H * .02, fill=(224, 196, 130, 255)); e.rounded_rectangle([W * .03, H * .28, W * .97, H * .93], radius=H * .02, fill=(48, 44, 44, 255))
+            for q in range(0, 64): e.line([(W * (.035 + q * .0147), H * .285), (W * (.035 + q * .0147), H * .925)], fill=(64, 58, 56, 255), width=2)
+            for x, y in ((.02, .07), (.98, .07), (.02, .95), (.98, .95)): e.ellipse([W * x - H * .03, H * y - H * .03, W * x + H * .03, H * y + H * .03], fill=(160, 164, 178, 255))
+        tinh(nen); v = muc(6)
+        for q in range(6): x = W * (.10 + q * .115); tron(x, H * .17, H * .048, (30, 30, 36, 255)); g = -2.3 + 4.6 * min(1, float(v[q]) * 1.4); day([(x, H * .17), (x + H * .042 * sin(g), H * .17 - H * .042 * cos(g))], tr, H * .012)
+        tron(W * .90, H * .17, H * .030, (255, int(40 + 120 * nhip), 40, 255)); n = 23; v = muc(n, True)
+        for q in range(n): h_ = H * (.012 + .25 * v[q]); x = W * (.5 + (q - 11) * .0385); hop(x - W * .0125, H * .59 - h_, x + W * .0125, H * .59 + h_, W * .012, mau(abs(q - 11) / 11.0))
+        hop(W * .30, H * .84, W * .70, H * .915, H * .01, (224, 196, 130, 255)); chu(ten, W * .5, H * .878, H * .052, True, 'mm', (40, 30, 20, 255), rong=W * .37)
+    elif k == 'day_dan':
+        for q in range(1, 9): day([(W * q / 9.0, H * .06), (W * q / 9.0, H * .94)], (255, 255, 255, 46), H * .012)
+        x = np.linspace(0, 1, 90)
+        for q in range(6):
+            m = min(1.0, float(b[2 + q * 7:9 + q * 7].mean()) * 1.7 * o.nhay); y0 = H * (.12 + q * .152); y = y0 + H * .085 * m * np.sin(x * math.pi) * np.sin(x * math.pi * (2 + q % 3)) * cos(t * (31 + q * 5)); c = mau(q / 5.0); pts = [(W * a_, b_) for a_, b_ in zip(x, y)]
+            day(pts, c[:3] + (int(40 + 90 * m),), H * .050); day(pts, c, H * (.026 - q * .0026))
+    elif k in ('guitar_go', 'guitar_dien'):
+        go = k == 'guitar_go'; v = muc(30)
+        if not go:
+            for q in range(30): h_ = H * (.03 + .42 * v[q]); x = W * (.42 + q * .0192); hop(x - W * .005, H * .5 - h_, x + W * .005, H * .5 + h_, W * .006, mau(q / 29.0, 120))
+        def nen(e):
+            e.rectangle([W * .36, H * .455, W * .87, H * .565], fill=(74, 44, 24, 255))
+            for q in range(13): x = W * (.87 - .50 * (1 - .5 ** (q / 7.0)) / (1 - .5 ** (12 / 7.0))); e.line([(x, H * .455), (x, H * .565)], fill=(206, 210, 220, 255), width=3)
+            for q in (2, 4, 6, 8): x = W * (.852 - q * .038); e.ellipse([x - H * .014, H * .496, x + H * .014, H * .524], fill=(240, 240, 235, 255))
+            e.polygon([(W * .87, H * .45), (W * .905, H * .40), (W * .995, H * .42), (W * .985, H * .60), (W * .905, H * .62), (W * .87, H * .57)], fill=(94, 54, 28, 255) if go else mau(.15, 255, .8))
+            for q in range(3):
+                for y in (.385, .635): e.ellipse([W * (.915 + q * .028) - H * .018, H * y - H * .018, W * (.915 + q * .028) + H * .018, H * y + H * .018], fill=(216, 220, 230, 255))
+            if go:
+                for z, f in ((1.0, (110, 60, 24, 255)), (.95, (222, 160, 86, 255)), (.90, (236, 180, 106, 255))): e.ellipse([W * .155 - H * .48 * z, H * .51 - H * .48 * z, W * .155 + H * .48 * z, H * .51 + H * .48 * z], fill=f) if False else None
+                for z, f in ((0, (104, 56, 22, 255)), (H * .020, (228, 168, 92, 255))):
+                    e.ellipse([z + W * .005, H * .03 + z, W * .005 + H * .96 - z, H * .99 - z], fill=f); e.ellipse([W * .22 + z, H * .13 + z, W * .22 + H * .76 - z, H * .89 - z], fill=f); e.rectangle([W * .18, H * (.17 if z == 0 else .20), W * .31, H * (.85 if z == 0 else .82)], fill=f)
+                e.ellipse([W * .315 - H * .155, H * .355, W * .315 + H * .155, H * .665], fill=(120, 66, 28, 255)); e.ellipse([W * .315 - H * .125, H * .385, W * .315 + H * .125, H * .635], fill=(30, 18, 10, 255)); e.rounded_rectangle([W * .105, H * .38, W * .128, H * .64], radius=4, fill=(64, 36, 18, 255))
+            else:
+                pt = [(.03, .50), (.04, .22), (.12, .08), (.22, .12), (.30, .24), (.37, .18), (.43, .12), (.425, .24), (.385, .38), (.385, .64), (.42, .80), (.40, .90), (.33, .84), (.28, .80), (.20, .92), (.10, .93), (.04, .78)]
+                a_ = np.array(pt + pt[:3]); u = np.linspace(1, len(pt) + 1, 160); j_ = np.minimum(u.astype(int), len(pt)); f_ = (u - j_)[:, None]; p0, p1, p2, p3 = a_[j_ - 1], a_[j_], a_[np.minimum(j_ + 1, len(a_) - 1)], a_[np.minimum(j_ + 2, len(a_) - 1)]
+                cu = .5 * (2 * p1 + (p2 - p0) * f_ + (2 * p0 - 5 * p1 + 4 * p2 - p3) * f_ ** 2 + (3 * p1 - p0 - 3 * p2 + p3) * f_ ** 3); e.polygon([(W * x, H * y) for x, y in cu], fill=mau(.1), outline=(30, 10, 10, 255)); e.polygon([(W * x, H * y) for x, y in ((.13, .62), (.36, .60), (.37, .70), (.30, .74), (.20, .80))], fill=(250, 246, 236, 255))
+                for x in (.20, .29): e.rounded_rectangle([W * x, H * .40, W * x + W * .022, H * .62], radius=4, fill=(24, 24, 28, 255), outline=(200, 204, 214, 255), width=3)
+                e.rounded_rectangle([W * .115, H * .41, W * .135, H * .61], radius=4, fill=(190, 194, 206, 255)); e.rectangle([W * .36, H * .455, W * .42, H * .565], fill=(74, 44, 24, 255))
+                for x in (.24, .28): e.ellipse([W * x - H * .025, H * .695, W * x + H * .025, H * .745], fill=(30, 30, 36, 255))
+        if go: tinh(nen)
+        else:
+            if 'gt' not in o.chu_nho_anh: a = Image.new('RGBA', (W, H), (0, 0, 0, 0)); nen(ImageDraw.Draw(a)); o.chu_nho_anh['gt'] = a
+            im.alpha_composite(o.chu_nho_anh['gt']); d = ImageDraw.Draw(im)
+        x = np.linspace(0, 1, 50)
+        for q in range(6): m = min(1, float(b[2 + q * 7:9 + q * 7].mean()) * 1.6 * o.nhay); y = H * (.470 + q * .016) + H * .030 * m * np.sin(x * math.pi) * cos(t * (37 + q * 6)); day([(W * (.118 + .76 * a_), b_) for a_, b_ in zip(x, y)], (245, 240, 225, 255), 3)
+        if go:
+            for q in range(3): r = H * (.17 + .10 * q); a_ = max(0.0, min(1, float(b[1:12].mean()) * 2.6 * o.nhay - q * .5)); lop = [W * .315 - r, H * .51 - r, W * .315 + r, H * .51 + r]; d.arc(lop, -62, -20, fill=mau(0, 255 * a_), width=int(H * .016)); d.arc(lop, 20, 62, fill=mau(0, 255 * a_), width=int(H * .016))
+    elif k == 'duong_chieu':
+        y0, c = H * .56, W / 2; R = H * .40; d.pieslice([c - R, y0 - R, c + R, y0 + R], 180, 360, fill=mau(0)); n = 36; v = muc(n, True, .9)
+        for q in range(n): h_ = H * (.02 + .50 * v[q]) * (.45 + .55 * abs(q - 17.5) / 17.5); x = W * q / n; d.rectangle([x, y0 - h_, x + W / n * .72, y0], fill=mau(.35 + .6 * abs(q - 17.5) / 17.5))
+        d.polygon([(c - W * .02, y0), (c + W * .02, y0), (W * .80, H), (W * .20, H)], fill=(34, 34, 44, 255)); d.line([(0, y0), (W, y0)], fill=mau(1), width=int(H * .012))
+        for q in range(6): u = ((q / 6.0 + t * .45) % 1.0) ** 2.2; u2 = min(1, u + .02 + .10 * u); y1, y2 = y0 + (H - y0) * u, y0 + (H - y0) * u2; d.polygon([(c - W * .016 * u, y1), (c + W * .016 * u, y1), (c + W * .016 * u2, y2), (c - W * .016 * u2, y2)], fill=(255, 236, 150, 255))
+        for k_ in (-1, 1): day([(c + k_ * W * .02, y0), (c + k_ * W * .30, H)], mau(.5), H * .012)
+    elif k == 'nhan_tim':
+        n = 25; v = np.convolve(np.pad(muc(n, True), 2, mode='edge'), np.array([1, 2, 3, 2, 1]) / 9.0, 'valid'); c, yc = W / 2, H * .48
+        for q in range(n):
+            x = abs(q - 12) / 12.4; top = .34 + .42 * math.sqrt(max(0, 1 - (2 * x - 1) ** 2)); bot = .95 - 1.12 * x ** 1.22; l = .52 + .48 * min(1, v[q] * 1.5) * (1 + .12 * nhip); X = c + (q - 12) / 12.4 * W * .46
+            y1, y2 = yc - top * H * .58 * l, yc + bot * H * .52 * l; hop(X - W * .0125, y1, X + W * .0125, max(y2, y1 + W * .025), W * .02, mau(x * .7 + .1))
+    elif k == 'tim_hang':
+        n = 15; v = muc(n, True)
+        for q in range(n): s_ = H * (.22 + .62 * v[q]); _ve_icon(d, 'tim', W * (q + .5) / n, H * .5 - H * .10 * v[q] * abs(sin(t * 3 + q)), min(s_, W / n * 1.12), mau(q / (n - 1.0)))
+    elif k == 'tim_doi':
+        s_ = o.an['song'][i].astype(np.float32) / 127.0; to = max(.12, float(np.abs(s_).max())); bien = min(1.0, .12 + float(b[1:40].mean()) * 2.2 * o.nhay); n = 60; y = np.interp(np.linspace(0, 200, n), np.arange(256), np.convolve(np.pad(s_, 2, mode='edge'), np.ones(5) / 5, 'valid')) / to * bien * np.sin(np.linspace(0, math.pi, n))
+        for k_ in (-1, 1):
+            pts = [(W / 2 + k_ * (H * .52 + (W / 2 - H * .54) * q / (n - 1.0)), H * .5 + H * .30 * y[q] * k_) for q in range(n)]; day(pts, mau(0, 70), H * .050); day(pts, mau(0), H * .022)
+        z = H * (.70 + .22 * nhip); _ve_icon(d, 'tim', W / 2, H * .5, z * 1.12, mau(1, 110)); _ve_icon(d, 'tim', W / 2, H * .5, z, mau(0)); d.ellipse([W / 2 - z * .30, H * .5 - z * .26, W / 2 - z * .14, H * .5 - z * .12], fill=(255, 255, 255, 190))
+    elif k == 'thu_tinh':
+        for q in range(8):
+            u = (t * .38 + q * .125) % 1.0; a_ = min(1, u * 6) * (1 - u); s_ = W * (.06 + .05 * (q % 3)) * (1 + .4 * nhip); _ve_icon(d, 'tim', W * (.5 + .36 * sin(q * 2.4 + u * 2.2)), H * (.58 - .55 * u), s_, mau(q % 2, 255 * min(1, a_ * 1.8)))
+        d.polygon([(W * .10, H * .60), (W * .5, H * .36), (W * .90, H * .60)], fill=(236, 214, 190, 255)); hop(W * .17, H * .42, W * .83, H * .90, W * .02, (255, 255, 255, 255)); v = muc(13, True)
+        for q in range(13): h_ = H * (.008 + .065 * v[q]); x = W * (.5 + (q - 6) * .043); hop(x - W * .012, H * .55 - h_, x + W * .012, H * .55 + h_, W * .02, mau(q % 2 * .5))
+        d.polygon([(W * .10, H * .60), (W * .5, H * .80), (W * .10, H * .97)], fill=(250, 232, 212, 255)); d.polygon([(W * .90, H * .60), (W * .5, H * .80), (W * .90, H * .97)], fill=(250, 232, 212, 255)); d.polygon([(W * .10, H * .975), (W * .5, H * .70), (W * .90, H * .975)], fill=(255, 243, 228, 255)); day([(W * .10, H * .97), (W * .5, H * .705), (W * .90, H * .97)], (222, 196, 168, 255), W * .006); _ve_icon(d, 'tim', W * .5, H * .775, W * .13 * (1 + .15 * nhip), mau(0, 255, .9))
+    elif k == 'hoa_hong':
+        c = W / 2; cy = H * .46
+        for k_ in (-1, 1): d.polygon([(c, H * .80), (c + k_ * W * .20, H * .72), (c + k_ * W * .40, H * .86), (c + k_ * W * .20, H * .95)], fill=(34, 120, 62, 255)); day([(c, H * .80), (c + k_ * W * .34, H * .855)], (22, 84, 42, 255), W * .008)
+        for q, (so_, r0, rp) in enumerate(((9, .235, .175), (8, .190, .155), (7, .140, .135), (5, .090, .110), (3, .045, .080))):
+            m = min(1.0, float(b[2 + q * 9:11 + q * 9].mean()) * 1.7 * o.nhay); r = W * r0 * (.92 + .28 * m)
+            for e_ in range(so_): g = e_ * P / so_ + q * .5 + .10 * sin(t * .9 + q); x, y = c + r * cos(g), cy + r * sin(g); rr = W * rp; tron(x, y, rr, mau(1 - q * .22)); tron(x - rr * .05 * cos(g), y - rr * .05 * sin(g) , rr * .93, mau(.86 - q * .2))
+        tron(c, cy, W * .045, mau(0))
+    elif k == 'mu_cao_boi':
+        n = 27; v = muc(n, True); c = W / 2
+        for q in range(n): h_ = H * (.02 + .30 * v[q]); x = W * (.04 + .92 * q / (n - 1.0)); hop(x - W * .011, H * .97 - h_, x + W * .011, H * .97, W * .012, mau(abs(q - 13) / 13.0))
+        dy = -H * .035 * nhip; y = lambda a_: H * a_ + dy
+        d.polygon([(W * .02, y(.40)), (W * .10, y(.36)), (W * .24, y(.47)), (W * .40, y(.53)), (W * .60, y(.53)), (W * .76, y(.47)), (W * .90, y(.36)), (W * .98, y(.40)), (W * .86, y(.56)), (W * .66, y(.655)), (W * .50, y(.675)), (W * .34, y(.655)), (W * .14, y(.56))], fill=(146, 86, 40, 255))
+        d.polygon([(W * .27, y(.50)), (W * .31, y(.16)), (W * .38, y(.06)), (W * .47, y(.10)), (W * .50, y(.15)), (W * .53, y(.10)), (W * .62, y(.06)), (W * .69, y(.16)), (W * .73, y(.50)), (W * .60, y(.56)), (W * .40, y(.56))], fill=(176, 108, 54, 255)); day([(W * .50, y(.15)), (W * .495, y(.28)), (W * .50, y(.36))], (126, 72, 32, 255), W * .010)
+        d.polygon([(W * .277, y(.42)), (W * .40, y(.475)), (W * .60, y(.475)), (W * .723, y(.42)), (W * .73, y(.50)), (W * .60, y(.56)), (W * .40, y(.56)), (W * .27, y(.50))], fill=(70, 38, 18, 255)); s_ = W * .034; d.polygon([(c + s_ * (1 if q % 2 == 0 else .45) * sin(q * P / 10), y(.517) - s_ * (1 if q % 2 == 0 else .45) * cos(q * P / 10)) for q in range(10)], fill=(255, 214, 90, 255))
+    elif k == 'banh_xe':
+        c = W / 2; v = muc(30); v = np.concatenate([v[::-1], v]); g0 = t * .5
+        for q in range(60): g = q * P / 60; r2 = W * (.375 + .11 * v[q]); day([(c + W * .37 * sin(g), c - W * .37 * cos(g)), (c + r2 * sin(g), c - r2 * cos(g))], mau(q % 30 / 29.0), W * .012)
+        for q in range(12): g = q * P / 12 + g0; day([(c + W * .06 * sin(g), c - W * .06 * cos(g)), (c + W * .31 * sin(g), c - W * .31 * cos(g))], (176, 112, 58, 255), W * .026)
+        for r, w_, f in ((.345, .050, (134, 80, 38, 255)), (.350, .010, (84, 48, 22, 255)), (.300, .008, (84, 48, 22, 255))): d.ellipse([c - W * r, c - W * r, c + W * r, c + W * r], outline=f, width=int(W * w_))
+        tron(c, c, W * .085, (134, 80, 38, 255), (84, 48, 22, 255), W * .010); tron(c, c, W * (.030 + .015 * nhip), mau(0))
+    elif k == 'hang_rao':
+        n = 25; v = muc(n, True); o_ = W / n; rs = np.random.RandomState(6); m_ = rs.uniform(.82, 1.05, n)
+        for y in (.62, .84): d.rectangle([0, H * y, W, H * (y + .060)], fill=(140, 92, 50, 255))
+        for q in range(n): y = H * (.66 - .56 * v[q]); x0, x1 = q * o_ + o_ * .14, (q + 1) * o_ - o_ * .14; d.polygon([(x0, H), (x0, y + o_ * .34), ((x0 + x1) / 2, y), (x1, y + o_ * .34), (x1, H)], fill=mau(q / (n - 1.0), 255, min(1, m_[q])));  tron((x0 + x1) / 2, H * .65, o_ * .06, (80, 48, 24, 255)); tron((x0 + x1) / 2, H * .87, o_ * .06, (80, 48, 24, 255))
+    elif k == 'bien_go':
+        dx = W * .010 * sin(t * 1.7); y0 = H * .20
+        for x in (.18, .82): day([(W * x, 0), (W * x + dx, y0 + H * .05)], (196, 160, 110, 255), W * .010)
+        for q in range(3): hop(W * .03 + dx, y0 + q * H * .262, W * .97 + dx, y0 + q * H * .262 + H * .255, H * .03, [(150, 94, 48, 255), (138, 84, 42, 255), (146, 90, 46, 255)][q], (84, 48, 22, 255), H * .010)
+        for q, (y, x1, x2) in enumerate(((.27, .10, .40), (.40, .55, .92), (.55, .08, .30), (.66, .62, .90), (.80, .20, .52), (.90, .60, .86))): day([(W * x1 + dx, H * y), (W * x2 + dx, H * (y + .012))], (116, 70, 34, 255), 3)
+        for x in (.18, .82): tron(W * x + dx, y0 + H * .06, W * .012, (60, 36, 18, 255))
+        chu('NOW PLAYING', W * .5 + dx, H * .325, H * .115, True, 'mm', mau(0)); chu(ten, W * .5 + dx, H * .575, H * .155, True, 'mm', (255, 250, 236, 255), rong=W * .84); v = muc(25, True)
+        for q in range(25): h_ = H * (.010 + .085 * v[q]); x = W * (.5 + (q - 12) * .033) + dx; hop(x - W * .010, H * .845 - h_, x + W * .010, H * .845 + h_, W * .01, mau(abs(q - 12) / 12.0))
+    elif k == 'xuong_rong':
+        y0 = H * .90; R = H * .46; cx = W * .5; d.pieslice([cx - R, y0 - R * 1.1, cx + R, y0 + R * .9], 180, 360, fill=mau(0)); n = 44; v = muc(n, True)
+        for q in range(n): h_ = H * (.03 + .62 * v[q]); x = W * q / n; d.rectangle([x, y0 - h_, x + W / n * .70, y0], fill=mau(.25 + .75 * abs(q - n / 2.0) / (n / 2.0)))
+        d.rectangle([0, y0, W, H], fill=(60, 30, 34, 255))
+        for x, s_ in ((.13, 1.0), (.86, .80), (.30, .48)):
+            X, z, f = W * x, H * .60 * s_, (26, 74, 50, 255); w_ = z * .14; hop(X - w_, y0 - z, X + w_, y0 + 2, w_, f)
+            for k_, yy, u in ((-1, .42, .30), (1, .56, .26)): hop(min(X, X + k_ * z * .34), y0 - z * yy - w_ * .7, max(X, X + k_ * z * .34), y0 - z * yy + w_ * .7, w_ * .7, f); hop(X + k_ * z * .34 - w_ * .7, y0 - z * (yy + u), X + k_ * z * .34 + w_ * .7, y0 - z * yy + w_ * .7, w_ * .7, f)
+    elif k == 'piano_song':
+        n = 35; v = muc(n); o_ = W / n; f_ = lambda x: H * (.20 + .11 * sin(x / W * 7.5 + t * 1.2) * (1 + 1.2 * nhip * .5)); cao = H * .56
+        for q in range(n): x0, x1 = q * o_ + 1, (q + 1) * o_ - 1; nh = v[q] > .42; y0, y1 = f_(x0) + (H * .035 if nh else 0), f_(x1) + (H * .035 if nh else 0); d.polygon([(x0, y0), (x1, y1), (x1, y1 + cao), (x0, y0 + cao)], fill=mau(v[q]) if nh else (252, 251, 246, 255), outline=(70, 70, 80, 255))
+        for q in range(n - 1):
+            if q % 7 not in (2, 6): x = (q + 1) * o_; a_ = o_ * .29; d.polygon([(x - a_, f_(x - a_) - 1), (x + a_, f_(x + a_) - 1), (x + a_, f_(x + a_) + cao * .60), (x - a_, f_(x - a_) + cao * .60)], fill=(20, 20, 26, 255))
+        pts = [(W * q / 40.0, f_(W * q / 40.0) - H * .012) for q in range(41)]; day(pts, mau(.7), H * .030)
+    elif k == 'khuong_nhac':
+        f_ = lambda x: H * .055 * sin(x * 5.5 + t * 1.3); x = np.linspace(0, 1, 40)
+        for q in range(5): day([(W * a_, H * (.30 + q * .10) + f_(a_)) for a_ in x], mau(0, 200), H * .010)
+        n = 16; v = muc(n, True)
+        for q in range(n):
+            u = (q + .5) / n; X, Y = W * u, H * (.74 - .48 * min(1, v[q] * 1.3)) + f_(u); c = mau(.2 + .8 * min(1, v[q] * 1.4)); rx, ry = H * .058, H * .042; len_ = Y > H * .5; d.ellipse([X - rx, Y - ry, X + rx, Y + ry], fill=c); y2 = Y - H * .25 if len_ else Y + H * .25; xs = X + rx * .9 if len_ else X - rx * .9; day([(xs, Y), (xs, y2)], c, H * .014)
+            if q % 4 == 1: day([(xs, y2), (xs + H * .07, y2 + H * .07 * (1 if len_ else -1))], c, H * .020)
+    elif k == 'saxo':
+        a_ = float(b[2:20].mean()) * o.nhay
+        for q in range(5): u = (t * .55 + q * .2) % 1.0; _ve_icon(d, 'not', W * (.83 + .12 * sin(u * 6 + q)), H * (.42 - .40 * u), W * .10 * (1 + .5 * nhip), mau(q % 2, 255 * min(1, u * 5) * (1 - u) * min(1, .3 + a_ * 3)))
+        pt = [(.17, .10), (.24, .07), (.31, .10), (.34, .20), (.37, .45), (.41, .70), (.48, .84), (.59, .88), (.68, .80), (.71, .66), (.72, .52)]; a2 = np.array([pt[0]] + pt + [pt[-1]] * 2); u = np.linspace(1, len(pt), 70); j_ = np.minimum(u.astype(int), len(pt) - 1); f_ = (u - j_)[:, None]; p0, p1, p2, p3 = a2[j_ - 1], a2[j_], a2[j_ + 1], a2[j_ + 2]
+        cu = .5 * (2 * p1 + (p2 - p0) * f_ + (2 * p0 - 5 * p1 + 4 * p2 - p3) * f_ ** 2 + (3 * p1 - p0 - 3 * p2 + p3) * f_ ** 3)
+        for lop in (0, 1):
+            for q, (x, y) in enumerate(cu): r = W * (.014 + .066 * (q / 69.0) ** 1.25); tron(x * W + (W * .012 if lop == 0 else 0), y * H + (W * .012 if lop == 0 else 0), r, mau(.95, 255, .75) if lop == 0 else mau(.55 - .45 * abs(q / 69.0 - .5)))
+        z = 1 + .06 * nhip; d.ellipse([W * (.73 - .155 * z), H * (.47 - .065 * z), W * (.73 + .155 * z), H * (.47 + .065 * z)], fill=mau(0)); d.ellipse([W * (.73 - .115 * z), H * (.47 - .042 * z), W * (.73 + .115 * z), H * (.47 + .042 * z)], fill=mau(1, 255, .45)); d.polygon([(W * .10, H * .115), (W * .18, H * .08), (W * .19, H * .12), (W * .11, H * .145)], fill=(24, 24, 28, 255))
+        for q in range(6): x, y = cu[16 + q * 6]; m = b[4 + q * 7]; tron(x * W, y * H, W * (.020 + .012 * min(1, m)), (255, 250, 230, 255), mau(1, 255, .7), W * .005)
+    elif k == 'ly_cafe':
+        for q in range(3):
+            m = min(1.0, float(b[2 + q * 12:14 + q * 12].mean()) * 2 * o.nhay); u = np.linspace(0, 1, 26); x = W * (.36 + q * .13) + W * (.012 + .045 * m) * np.sin(u * 8 - t * 3 + q * 1.4) * u; y = H * (.44 - (.18 + .22 * m) * u); pts = list(zip(x, y))
+            for s_ in range(0, 24, 3): day(pts[s_:s_ + 5], (255, 255, 255, int(215 * (1 - s_ / 25.0))), W * .026)
+        d.ellipse([W * .10, H * .85, W * .86, H * .95], fill=(236, 224, 208, 255)); d.arc([W * .64, H * .50, W * .90, H * .76], -100, 110, fill=mau(.8), width=int(W * .04)); d.rounded_rectangle([W * .20, H * .46, W * .74, H * .88], radius=W * .10, fill=mau(.8)); d.rectangle([W * .20, H * .46, W * .74, H * .60], fill=mau(.8)); d.ellipse([W * .20, H * .425, W * .74, H * .505], fill=mau(.2)); d.ellipse([W * .225, H * .435, W * .715, H * .495], fill=(92, 52, 28, 255)); v = muc(9, True)
+        for q in range(9): h_ = H * (.010 + .095 * v[q]); x = W * (.47 + (q - 4) * .045); hop(x - W * .013, H * .68 - h_, x + W * .013, H * .68 + h_, W * .02, (124, 66, 34, 255))
+    elif k == 'cua_so':
+        def nen(e):
+            e.rounded_rectangle([0, 0, W - 1, H * .95], radius=H * .03, fill=(92, 60, 42, 255)); e.rectangle([W * .04, H * .05, W * .96, H * .89], fill=(24, 28, 58, 255)); e.ellipse([W * .70, H * .11, W * .70 + H * .19, H * .30], fill=(255, 244, 206, 255)); e.ellipse([W * .675, H * .09, W * .675 + H * .18, H * .27], fill=(24, 28, 58, 255)); e.rounded_rectangle([-2, H * .92, W, H - 1], radius=H * .02, fill=(120, 80, 56, 255))
+        tinh(nen); n = 18; v = muc(n, True); rs = np.random.RandomState(3); rr = rs.uniform(.5, 1, n); cs = rs.rand(n, 12, 2); o_ = W * .92 / n
+        for q in range(n):
+            x0 = W * .04 + q * o_; y = H * (.84 - .52 * v[q] * rr[q]); d.rectangle([x0, y, x0 + o_ - 2, H * .89], fill=(46, 50, 92, 255)); yy, e_ = y + H * .03, 0
+            while yy < H * .86 and e_ < 12:
+                for z in range(2):
+                    if cs[q, e_, z] > .45: d.rectangle([x0 + o_ * (.18 + z * .38), yy, x0 + o_ * (.42 + z * .38), yy + H * .030], fill=mau(cs[q, e_, z]))
+                yy += H * .062; e_ += 1
+        rs = np.random.RandomState(9)
+        for q in range(46): x, p_, s_ = rs.rand(), rs.rand(), rs.uniform(.8, 1.5); y = (p_ + t * s_) % 1.0; X, Y = W * (.05 + .90 * x), H * (.05 + .78 * y); d.line([(X, Y), (X - W * .003, Y + H * .045)], fill=(170, 190, 235, 255), width=2)
+        d.rectangle([W * .488, H * .05, W * .512, H * .89], fill=(92, 60, 42, 255)); d.rectangle([W * .04, H * .455, W * .96, H * .485], fill=(92, 60, 42, 255))
+    elif k == 'ban_dj':
+        def nen(e): e.rounded_rectangle([0, H * .02, W - 1, H * .98], radius=H * .07, fill=(24, 25, 34, 255), outline=(84, 88, 106, 255), width=int(H * .012)); e.rounded_rectangle([W * .375, H * .09, W * .625, H * .91], radius=H * .03, fill=(38, 40, 54, 255))
+        tinh(nen)
+        for x, s_, u in ((.19, 1, 0), (.81, -1, 1)):
+            c, cy, R = W * x, H * .43, H * .31; g = t * 3.4 * s_; tron(c, cy, R * (1.06 + .05 * nhip), mau(u, 90)); tron(c, cy, R, (14, 14, 20, 255), mau(u), H * .016)
+            for q in (.80, .62): d.ellipse([c - R * q, cy - R * q, c + R * q, cy + R * q], outline=(56, 58, 74, 255), width=3)
+            tron(c, cy, R * .40, mau(u)); day([(c + R * .45 * sin(g), cy - R * .45 * cos(g)), (c + R * .92 * sin(g), cy - R * .92 * cos(g))], tr, H * .020); v = muc(4)
+            for q in range(4): hop(c + (q - 2) * H * .155 + H * .012, H * .81, c + (q - 1) * H * .155 - H * .012, H * .91, H * .015, mau(u, 255, .25 + .75 * min(1, float(v[q]) * 1.7)))
+        v = muc(10)
+        for q in range(10):
+            for e_ in range(9): d.rectangle([W * (.39 + q * .0225), H * (.53 - e_ * .045), W * (.407 + q * .0225), H * (.563 - e_ * .045)], fill=mau(q / 9.0) if e_ < v[q] * 9.5 else (58, 60, 78, 255))
+        for q in range(3): x = W * (.42 + q * .08); d.rectangle([x - 3, H * .62, x + 3, H * .80], fill=(70, 72, 92, 255)); y = H * (.78 - .14 * min(1, float(v[q * 3]) * 1.4)); hop(x - W * .016, y - H * .022, x + W * .016, y + H * .022, H * .01, tr)
+        x = W * (.5 + .07 * sin(t * 1.2)); d.rectangle([W * .41, H * .862, W * .59, H * .870], fill=(70, 72, 92, 255)); hop(x - W * .010, H * .83, x + W * .010, H * .902, H * .01, tr)
+    elif k == 'synthwave':
+        y0, c, R = H * .56, W / 2, H * .46
+        for q in range(26): yy = y0 - R + R * q / 26.0; hw = math.sqrt(max(0, R * R - (y0 - yy) ** 2)); u = q / 25.0; (d.rectangle([c - hw, yy, c + hw, yy + R / 26.0 * (1.02 if u < .45 else 1.0 - (u - .45) * 1.1)], fill=mau(u * .5)) if hw > 1 else None)
+        n = 40; v = muc(n, True)
+        for q in range(n): h_ = H * (.012 + .44 * v[q]) * (.30 + .70 * abs(q - 19.5) / 19.5); x = W * q / n; d.rectangle([x, y0 - h_, x + W / n * .66, y0], fill=mau(.5 + .5 * abs(q - 19.5) / 19.5, 235))
+        d.rectangle([0, y0, W, H], fill=(20, 8, 44, 220)); d.line([(0, y0), (W, y0)], fill=mau(.5), width=int(H * .014))
+        for q in range(-9, 10): d.line([(c + q * W * .035, y0), (c + q * W * .16, H)], fill=mau(.5, 210), width=3)
+        for q in range(7): u = ((q + t * 1.6) % 7 / 7.0) ** 2.3; d.line([(0, y0 + (H - y0) * u), (W, y0 + (H - y0) * u)], fill=mau(.5, 120 + 120 * u), width=int(2 + 4 * u))
+    elif k == 'cau_disco':
+        c, cy, R = W / 2, H * .52, W * .27; m = float(b[1:30].mean()) * o.nhay
+        for q in range(14): g = q * P / 14 + t * .5; L = W * (.30 + .20 * min(1, float(b[2 + q * 3]) * 1.6)); d.polygon([(c + R * .6 * cos(g - .02), cy + R * .6 * sin(g - .02)), (c + L * cos(g - .07), cy + L * sin(g - .07)), (c + L * cos(g + .07), cy + L * sin(g + .07)), (c + R * .6 * cos(g + .02), cy + R * .6 * sin(g + .02))], fill=mau(q % 3 / 2.0, 130))
+        d.line([(c, 0), (c, cy - R)], fill=(190, 194, 206, 255), width=int(W * .010)); hop(c - W * .03, cy - R - W * .02, c + W * .03, cy - R + W * .02, 4, (190, 194, 206, 255)); tron(c, cy, R, (60, 64, 84, 255)); nh = 11; rs = np.random.RandomState(8); ng = rs.rand(nh, 40)
+        for e_ in range(nh):
+            p0, p1 = math.pi * e_ / nh, math.pi * (e_ + 1) / nh; y1, y2 = cy - R * cos(p0), cy - R * cos(p1); r1, r2 = R * sin(p0), R * sin(p1); ns = max(6, int(20 * sin((p0 + p1) / 2)))
+            for q in range(ns):
+                a1, a2 = (q + t * 1.4) % ns / ns * math.pi, ((q + t * 1.4) % ns + .90) / ns * math.pi
+                if a2 > math.pi: continue
+                sg = .5 + .5 * sin(ng[e_, q] * 40 + t * 5 + q); l_ = .35 + .65 * sg ** 3 * (.6 + m); cl = mau(ng[e_, q]); z = min(1, l_); d.polygon([(c - r1 * cos(a1), y1 + 1), (c - r1 * cos(a2), y1 + 1), (c - r2 * cos(a2), y2 - 1), (c - r2 * cos(a1), y2 - 1)], fill=tuple(int(70 + (u_ - 70) * z) for u_ in cl[:3]) + (255,))
+    elif k == 'tia_set':
+        rs = np.random.RandomState(i // 3)
+        for q in range(3):
+            n = 34; m = .08 + .95 * min(1.0, float(b[1 + q * 10:14 + q * 10].mean()) * 1.6 * o.nhay); x = np.linspace(0, 1, n); y = rs.uniform(-1, 1, n) * np.where(np.arange(n) % 2 == 0, 1, -1) * np.sin(x * math.pi) ** .5 * m; y = np.abs(y) * np.where(np.arange(n) % 2 == 0, 1, -1) * .9; pts = [(W * a_, H * (.5 + .46 * b_)) for a_, b_ in zip(x, y)]
+            c = mau(q / 2.0); d.line(pts, fill=c[:3] + (70,), width=int(H * .050)); d.line(pts, fill=c if q else (255, 255, 255, 255), width=int(H * (.018 if q == 0 else .012)))
+    elif k == 'graffiti':
+        n = 14; v = muc(n); o_ = W / n; den_ = (18, 18, 24, 255); y0 = H * .84; V = [(q * o_ + o_ * .10, (q + 1) * o_ - o_ * .10, y0 - H * (.07 + .72 * v[q])) for q in range(n)]; vi = H * .022
+        for q, (x0, x1, y) in enumerate(V): hop(x0 - vi, y - vi, x1 + vi, y0 + vi, o_ * .22, den_); (hop((x0 + x1) / 2 - o_ * .10 - vi * .8, y0 - 6, (x0 + x1) / 2 + o_ * .10 + vi * .8, y0 + H * (.05 + .10 * ((q * 7) % 5) / 5.0) + vi, o_ * .2, den_) if q % 2 == 0 else None)
+        for q, (x0, x1, y) in enumerate(V):
+            c = mau(q / (n - 1.0)); hop(x0, y, x1, y0, o_ * .18, c); (hop((x0 + x1) / 2 - o_ * .10, y0 - 10, (x0 + x1) / 2 + o_ * .10, y0 + H * (.05 + .10 * ((q * 7) % 5) / 5.0), o_ * .2, c) if q % 2 == 0 else None); hop(x0 + o_ * .12, y + o_ * .14, x0 + o_ * .24, min(y0 - 4, y + o_ * .9), o_ * .1, (255, 255, 255, 225))
+    elif k == 'lua_rock':
+        n = 24; v = muc(n, True); o_ = W / (n + 1.0)
+        for lop in range(4):
+            z = 1 - lop * .24; c = mau(1 - lop / 3.0)
+            for q in range(n): h_ = H * (.10 + .86 * v[q] * (.80 + .20 * sin(t * 11 + q * 1.7 + lop))) * z; x = (q + 1) * o_; w_ = o_ * 1.05 * (z * .6 + .4); g = o_ * .55 * sin(t * 7 + q * 1.3); d.polygon([(x - w_, H), (x - w_ * .85, H - h_ * .34), (x - w_ * .30 + g * .4, H - h_ * .70), (x + g, H - h_), (x + w_ * .42 + g * .3, H - h_ * .62), (x + w_ * .85, H - h_ * .30), (x + w_, H)], fill=c)
+    elif k == 'den_long':
+        n = 7; f_ = lambda u: H * (.05 + .13 * math.sin(u * math.pi)); day([(W * q / 30.0, f_(q / 30.0)) for q in range(31)], (120, 60, 30, 255), H * .014); v = muc(n, True)
+        for q in range(n):
+            u = (q + .5) / n; g = .13 * sin(t * 1.6 + q) * (1 + v[q]); x, y = W * u, f_(u); L = H * .10; X, Y = x + L * sin(g), y + L; R = min(H * .26, W / n * .40) * (.86 + .26 * v[q]); d.line([(x, y), (X, Y)], fill=(150, 80, 40, 255), width=int(H * .010)); cy = Y + R * .80
+            d.ellipse([X - R * 1.10, cy - R * .90, X + R * 1.10, cy + R * .90], fill=mau(1, 30 + 90 * v[q])); d.ellipse([X - R, cy - R * .80, X + R, cy + R * .80], fill=mau(0, 255, .60 + .40 * min(1, float(v[q]) * 1.6)))
+            for z in (.62, .24): d.ellipse([X - R * z, cy - R * .80, X + R * z, cy + R * .80], outline=mau(1), width=int(H * .010))
+            hop(X - R * .42, cy - R * .92, X + R * .42, cy - R * .70, 4, mau(1)); hop(X - R * .42, cy + R * .70, X + R * .42, cy + R * .92, 4, mau(1))
+            for z in (-.18, 0, .18): d.line([(X + R * z, cy + R * .92), (X + R * z * 1.5 + R * .25 * g * 4, cy + R * 1.45)], fill=mau(.6), width=int(H * .010))
+    elif k == 'hoa_sen':
+        c, y0 = W / 2, H * .86; m = min(1.0, float(b[1:22].mean()) * 1.8 * o.nhay)
+        d.ellipse([W * .06, H * .80, W * .94, H * .99], fill=(30, 110, 74, 255)); d.ellipse([W * .14, H * .825, W * .86, H * .965], fill=(46, 140, 94, 255))
+        for lop, (so_, L, w_, mo_) in enumerate(((9, .80, .105, 1.18), (7, .72, .100, .92), (5, .62, .092, .60), (3, .50, .080, .30))):
+            for e_ in sorted(range(so_), key=lambda z: -abs(z - (so_ - 1) / 2.0)):
+                u = (e_ - (so_ - 1) / 2.0) / max(1, (so_ - 1) / 2.0); l_ = H * L * (.82 + .22 * m + .10 * float(b[3 + (e_ * 5 + lop * 9) % 50])); g = u * mo_ * (.80 + .30 * m); pts = []
+                for s_ in np.linspace(0, 1, 12): r = W * w_ * math.sin(s_ ** .8 * math.pi) ** .9; pts.append((s_ * l_, r))
+                P1 = [(c + a_ * sin(g) + r * cos(g), y0 - a_ * cos(g) + r * sin(g)) for a_, r in pts] + [(c + a_ * sin(g) - r * cos(g), y0 - a_ * cos(g) - r * sin(g)) for a_, r in pts[::-1]]; d.polygon(P1, fill=mau(1 - lop * .27 - .10 * (1 - abs(u))), outline=mau(1, 255, .80))
+        tron(c, y0 - H * .10, W * .035, (255, 214, 90, 255))
+    elif k == 'bien_dua':
+        y0, c, R = H * .60, W * .55, H * .38; tron(c, y0, R, mau(0)); d.rectangle([0, y0, W, H], fill=mau(1, 255, .38)); v = muc(9)
+        for q in range(9): y = y0 + (H - y0) * (q + .5) / 9.0; w_ = W * (.05 + .34 * v[q]) * (1 - q * .04); dx = W * .02 * sin(t * 2.2 + q * 1.1); hop(c - w_ + dx, y - H * .010, c + w_ + dx, y + H * .010, H * .01, mau(q / 10.0))
+        for x0, s_, k_ in ((.10, 1.0, 1), (.235, .74, 1), (.93, .86, -1)):
+            f = (28, 20, 34, 255); bx, L = W * x0, H * .78 * s_; tx, ty = bx + k_ * H * .13 * s_, H * .94 - L; day([(bx, H * .99), (bx + k_ * H * .03 * s_, H * .94 - L * .5), (tx, ty)], f, H * .028 * s_)
+            for q in range(7): g = -.35 + q * (math.pi + .7) / 6.0 + .07 * sin(t * 1.5 + q) * (1 + nhip); r = H * .27 * s_; px = [(tx + r * u * cos(g), ty - r * u * sin(g) * .72 + r * .50 * u * u) for u in (0, .35, .7, 1.0)]; d.line(px, fill=f, width=int(H * .034 * s_), joint='curve')
+        d.rectangle([0, H * .965, W * .34, H], fill=(28, 20, 34, 255)); d.rectangle([W * .86, H * .965, W, H], fill=(28, 20, 34, 255))
+    elif k == 'den_day':
+        n = 15; v = muc(n); f_ = lambda u: H * (.10 + .20 * abs(math.sin(u * math.pi * 4))); day([(W * q / 96.0, f_(q / 96.0)) for q in range(97)], (34, 84, 54, 255), H * .030)
+        for q in range(n):
+            u = (q + .5) / n; x, y = W * u, f_(u) + H * .05; s_ = min(1.0, .25 + float(v[q]) * 1.5); r = H * .105; c = mau((q % 5) / 4.0); cy = y + H * .20; tron(x, cy, r * (1.25 + .45 * s_), c[:3] + (int(70 * s_),)); hop(x - r * .45, y, x + r * .45, y + H * .09, 3, (60, 64, 60, 255)); d.polygon([(x - r * .80, cy - r * .35), (x + r * .80, cy - r * .35), (x + r * .55, cy + r * .75), (x, cy + r * 1.55), (x - r * .55, cy + r * .75)], fill=mau((q % 5) / 4.0, 255, .40 + .60 * s_)); d.ellipse([x - r * .80, cy - r * .95, x + r * .80, cy + r * .55], fill=mau((q % 5) / 4.0, 255, .40 + .60 * s_)); d.ellipse([x - r * .42, cy - r * .55, x - r * .08, cy - r * .10], fill=(255, 255, 255, int(120 + 120 * s_)))
+    elif k == 'cay_thong':
+        c = W / 2; n = 13; v = muc(n); hop(c - W * .05, H * .90, c + W * .05, H * .99, 4, (112, 66, 34, 255)); bong_ = [(255, 70, 70), (255, 212, 60), (96, 165, 250), (244, 114, 182)]
+        for q in range(n): y = H * (.16 + q * .058); w_ = W * (.05 + .034 * q) * (.62 + .60 * min(1, float(v[n - 1 - q]) * 1.3)); hop(c - w_, y, c + w_, y + H * .043, H * .022, mau(q / (n - 1.0))); u = sin(q * 2.3) * .72; tron(c + w_ * u, y + H * .022, W * .020, bong_[q % 4] + (255,)); (tron(c - w_ * u * .6, y + H * .022, W * .016, bong_[(q + 2) % 4] + (255,)) if q > 3 else None)
+        s_ = W * .085 * (1 + .25 * nhip); tron(c, H * .085, min(s_ * 1.2, H * .083), (255, 226, 110, 60)); d.polygon([(c + s_ * (1 if q % 2 == 0 else .45) * sin(q * P / 10), H * .085 - s_ * (1 if q % 2 == 0 else .45) * cos(q * P / 10)) for q in range(10)], fill=(255, 220, 80, 255))
+    elif k == 'la_cay':
+        n = 22; v = muc(n, True); f_ = lambda u: H * (.5 + .07 * sin(u * 7 + t * .9)); day([(W * (.01 + .98 * q / 60.0), f_(q / 60.0)) for q in range(61)], mau(1, 255, .7), H * .026)
+        for q in range(n):
+            for k_ in (-1, 1): u = (q + .5 + .22 * k_) / n; x, y = W * (.02 + .96 * u), f_(u); L = H * (.10 + .34 * v[q]); g = .55 + .08 * sin(t * 2 + q); ex, ey = x + L * sin(g), y + k_ * L * cos(g); mx, my = (x + ex) / 2, (y + ey) / 2; nx, ny = -(ey - y) * .26, (ex - x) * .26; d.polygon([(x, y), (mx + nx - (ex - x) * .12, my + ny - (ey - y) * .12), (mx + nx * .8 + (ex - x) * .15, my + ny * .8 + (ey - y) * .15), (ex, ey), (mx - nx * .8 + (ex - x) * .15, my - ny * .8 + (ey - y) * .15), (mx - nx - (ex - x) * .12, my - ny - (ey - y) * .12)], fill=mau(.15 + .75 * ((q * 5 + k_) % 7) / 6.0)); d.line([(x, y), (ex, ey)], fill=mau(1, 160, .7), width=2)
     return _thu_anh(im, o)
 
 def _thu_anh(im, o):
@@ -4778,6 +5739,290 @@ def _khong_dau(t):
     t = unicodedata.normalize('NFKD', (t or '').lower().replace('đ', 'd'))
     return re.sub(r'[^a-z0-9]+', '', t)
 
+# =========================================================================
+# NHÃN DÁN SUBSCRIBE: nút đăng ký động. Vẽ sẵn 1 đoạn ngắn (nền trong suốt) rồi cho hiện lại theo lịch -> rất nhẹ.
+# =========================================================================
+KIEU_SUB = {      # mã: (tên, tỉ lệ cao/rộng, cỡ mặc định % bề ngang, màu gốc)
+    'sub_do': ('Nút đỏ bấm chuột', .34, 30, '#FF0033'), 'sub_chuong': ('Nút + chuông rung', .30, 36, '#FF0033'), 'sub_bo3': ('Like • Subscribe • Chuông', .26, 46, '#FF0033'),
+    'sub_the': ('Thẻ kênh + nút', .26, 48, '#FF0033'), 'sub_trang': ('Thẻ trắng bo tròn', .24, 46, '#FF0033'), 'sub_neon': ('Neon phát sáng', .36, 34, '#FF2D95'),
+    'sub_3d': ('Nút 3D nhấn xuống', .40, 30, '#FF0033'), 'sub_vang': ('Vàng kim lấp lánh', .32, 34, '#E0A526'), 'sub_tim': ('Dễ thương + trái tim', .50, 30, '#FF4D8D'),
+    'sub_go': ('Gõ từng chữ', .28, 36, '#FF0033'), 'sub_phao': ('Bấm nổ pháo giấy', .62, 32, '#FF0033'), 'sub_bangron': ('Băng rôn trượt vào', .20, 48, '#FF0033'),
+    'sub_mui': ('Mũi tên chỉ xuống', .60, 28, '#FF0033'), 'sub_chuonglon': ('Chuông lớn báo mới', 1.0, 14, '#FFC400'), 'sub_vong': ('Huy hiệu chữ xoay', 1.0, 18, '#FF0033'),
+    'sub_glitch': ('Nhiễu glitch', .30, 36, '#FFFFFF'), 'sub_chamsong': ('Nút lan sóng', .50, 30, '#FF0033'), 'sub_cot': ('Cột Like - Share - Sub', 2.1, 9, '#FF0033'),
+    'sub_game': ('Phong cách game', .36, 34, '#22C55E'), 'sub_kinh': ('Kính mờ trong suốt', .28, 36, '#FFFFFF'),
+}
+SUB_CHU = {'en': ('SUBSCRIBE', 'SUBSCRIBED'), 'vi': ('ĐĂNG KÝ', 'ĐÃ ĐĂNG KÝ')}
+SUB_KHI = {'lap': 'Lặp lại đều đặn', 'dau': '1 lần ở đầu video', 'cuoi': '1 lần ở cuối video'}
+
+SUB_ANH = {'logo': 'Giống Logo kênh', 'rieng': 'Ảnh riêng', 'chu': 'Chữ cái đầu của tên'}
+
+def sub_mac_dinh():
+    return {'kieu': None, 'mau': '', 'chu': 'en', 'kenh': '', 'co': 0, 'khi': 'lap', 'hien': 5, 'moi': 60, 'x': 50.0, 'y': 30.0, 'anh_kieu': 'logo', 'anh': ''}
+
+def sub_co(v):
+    return dict(v) if v and v.get('kieu') in KIEU_SUB else None
+
+def _em(x): x = min(1.0, max(0.0, x)); return 1 - (1 - x) ** 3
+def _bat(x):      # vọt quá rồi về (nảy nhẹ)
+    x = min(1.0, max(0.0, x)); c = 1.9
+    return 1 + (c + 1) * (x - 1) ** 3 + c * (x - 1) ** 2
+
+def _anh_chuong(co, mau, goc=0.0):
+    from PIL import Image, ImageDraw
+    n = max(8, int(co)); Q = 3; N = n * Q
+    im = Image.new('RGBA', (N, N), tuple(mau[:3]) + (0,)); d = ImageDraw.Draw(im)
+    d.ellipse([N * .45, N * .03, N * .55, N * .15], fill=mau); d.pieslice([N * .24, N * .10, N * .76, N * .66], 180, 360, fill=mau); d.rectangle([N * .24, N * .37, N * .76, N * .62], fill=mau)
+    d.polygon([(N * .24, N * .58), (N * .76, N * .58), (N * .90, N * .76), (N * .10, N * .76)], fill=mau); d.pieslice([N * .39, N * .70, N * .61, N * .92], 0, 180, fill=mau)
+    if goc: im = im.rotate(goc, resample=Image.BICUBIC, center=(N / 2, N * .08))
+    return im.resize((n, n), Image.LANCZOS)
+
+def _ve_tay_like(d, x, y, s, mau):
+    d.rounded_rectangle([x - s * .48, y - s * .06, x - s * .24, y + s * .42], radius=s * .05, fill=mau)
+    d.polygon([(x - s * .17, y + s * .0), (x + s * .02, y - s * .46), (x + s * .14, y - s * .46), (x + s * .16, y - s * .30), (x + s * .09, y - s * .08), (x + s * .20, y)], fill=mau)
+    d.rounded_rectangle([x - s * .17, y - s * .08, x + s * .46, y + s * .42], radius=s * .13, fill=mau)
+
+def _ve_chia_se(d, x, y, s, mau):
+    d.polygon([(x + s * .06, y - s * .40), (x + s * .48, y - s * .02), (x + s * .06, y + s * .34), (x + s * .06, y + s * .13), (x - s * .20, y + s * .16), (x - s * .46, y + s * .38), (x - s * .34, y + s * .02), (x - s * .10, y - s * .17), (x + s * .06, y - s * .19)], fill=mau)
+
+def _ve_con_tro(d, x, y, s):
+    p = [(0, 0), (0, .80), (.19, .63), (.32, .93), (.46, .87), (.33, .58), (.58, .57)]
+    q = [(x + a * s, y + b * s) for a, b in p]
+    d.polygon(q, fill=(255, 255, 255, 255)); d.line(q + q[:2], fill=(15, 15, 20, 255), width=max(2, int(s * .055)), joint='curve')
+
+def ve_sub(cfg, W, H, t, D, logo=None, nho=None):
+    """Vẽ 1 khung (t giây trong đoạn dài D giây) -> ảnh RGBA W x H."""
+    from PIL import Image, ImageDraw, ImageFilter
+    nho = {} if nho is None else nho
+    kieu = cfg['kieu']; goc = KIEU_SUB[kieu][3]
+    mau_h = cfg.get('mau') or goc; m = _rgb(mau_h) + (255,)
+    sang = sum(m[:3]) > 560 or (m[1] > 170 and m[0] > 200)
+    tr, den = (255, 255, 255, 255), (17, 17, 22, 255)
+    chu_nut = den if sang else tr
+    c1, c2 = SUB_CHU.get(cfg.get('chu'), SUB_CHU['en'])
+    kenh = (cfg.get('kenh') or '').strip() or ('Tên kênh của bạn' if cfg.get('chu') == 'vi' else 'Your Channel')
+    Q = 2; w, h = W * Q, H * Q
+    im = Image.new('RGBA', (w, h), m[:3] + (0,)); d = ImageDraw.Draw(im)
+    tv, tr_ra, tc = .55, .40, min(1.9, max(.9, D * .42))      # lúc vào, lúc ra, lúc bấm
+    da = t >= tc; sau = t - tc                                  # đã bấm chưa, bao lâu rồi
+    nhan = max(0.0, 1 - abs(sau) / .13)                         # độ lún của nút lúc bấm
+    P = 2 * math.pi
+    def chu(tx, x, y, co, f=tr, neo='mm', dam=True, rong=0, **kw):
+        k = (tx, int(co), dam, int(rong))
+        if k not in nho:
+            co_ = int(co); ft = _font_song(co_, dam, tx)
+            while rong and d.textlength(tx, font=ft) > rong and co_ > 10: co_ -= 2; ft = _font_song(co_, dam, tx)
+            nho[k] = ft
+        d.text((x, y), tx, font=nho[k], fill=f, anchor=neo, **kw)
+    def hop(x0, y0, x1, y1, r, f=None, vien=None, dv=1):
+        if x1 - x0 > 1 and y1 - y0 > 1: d.rounded_rectangle([x0, y0, x1, y1], radius=min(r, (x1 - x0) / 2, (y1 - y0) / 2), fill=f, outline=vien, width=max(1, int(dv)))
+    def nut(x0, y0, x1, y1, r=None, f=None, co=None, f_chu=None, xam=True):
+        """Nút subscribe: lún khi bấm, bấm xong đổi màu + đổi chữ."""
+        k = 1 - .07 * nhan; cx, cy = (x0 + x1) / 2, (y0 + y1) / 2; a, b = (x1 - x0) / 2 * k, (y1 - y0) / 2 * k
+        hop(cx - a, cy - b, cx + a, cy + b, (r if r is not None else b) * 1.0, ((70, 72, 82, 255) if (da and xam) else (f or m)))
+        chu(c2 if da else c1, cx, cy, (co or (y1 - y0) * .44) * k, tr if (da and xam) else (f_chu or chu_nut), rong=(x1 - x0) * .84)
+        return cx, cy
+    def chuong(x, y, co, f, t0=0.0):
+        u = t - t0
+        g = 26 * math.sin(u * 26) * math.exp(-u * 2.2) if u > 0 else 0
+        a = _anh_chuong(co, f, g); im.alpha_composite(a, (max(0, int(x - co / 2)), max(0, int(y - co / 2))))
+    def con_tro(x, y, s):
+        u = _em((t - .55) / max(.2, tc - .65)); roi = _em((t - tc - .35) / .4)
+        if t > .5 and roi < 1: _ve_con_tro(d, x + (1 - u) * w * .30 + roi * w * .1, y + (1 - u) * h * .7 + nhan * s * .04 + roi * h * .9, s * (1 - .12 * nhan))
+    def phu(ham):      # vẽ phần bán trong suốt lên lớp riêng rồi chồng lên (vẽ thẳng sẽ đục lỗ hình bên dưới)
+        l = Image.new('RGBA', (w, h), (255, 255, 255, 0)); ham(ImageDraw.Draw(l)); im.alpha_composite(l)
+    def vong_bam(x, y, R, f=tr):
+        if 0 < sau < .5: r = R * _em(sau / .5); phu(lambda e: e.ellipse([x - r, y - r, x + r, y + r], outline=f[:3] + (int(220 * (1 - sau / .5)),), width=max(2, int(R * .07))))
+    def bong(r=.02):      # bóng đổ mềm dưới toàn bộ hình
+        nonlocal im, d
+        n = im.resize((w // 4, h // 4), Image.BILINEAR).getchannel('A').filter(ImageFilter.GaussianBlur(h * r / 4)).resize((w, h), Image.BILINEAR).point(lambda v: int(v * .42))
+        b = Image.new('RGBA', (w, h), (0, 0, 0, 0)); b.putalpha(n); g = Image.new('RGBA', (w, h), (0, 0, 0, 0)); g.paste(b, (0, int(h * .025))); im = Image.alpha_composite(g, im); d = ImageDraw.Draw(im)
+    truot = None      # (dx, dy) trượt vào thay vì phóng to
+    if kieu == 'sub_do':
+        x, y = nut(w * .08, h * .18, w * .92, h * .78); bong(); vong_bam(w * .74, h * .55, h * .4); con_tro(w * .74, h * .52, h * .42)
+    elif kieu == 'sub_chuong':
+        nut(w * .03, h * .16, w * .73, h * .84, r=h * .12); hop(w * .77, h * .16, w * .97, h * .84, h * .12, (245, 245, 248, 255) if not da else m); chuong(w * .87, h * .49, int(h * .46), den if not da else chu_nut, tc + .15)
+        bong(); vong_bam(w * .58, h * .6, h * .4); con_tro(w * .58, h * .56, h * .42)
+    elif kieu == 'sub_bo3':
+        t1, t3 = tc - .5, tc + .55
+        l = t > t1; hop(w * .02, h * .16, w * .19, h * .84, h, (59, 130, 246, 255) if l else (245, 245, 248, 255)); s = h * .40 * (1 + .35 * max(0, 1 - abs(t - t1 - .08) / .16)); _ve_tay_like(d, w * .105, h * .5, s, tr if l else (70, 72, 82, 255))
+        nut(w * .22, h * .16, w * .78, h * .84); b_ = t > t3; hop(w * .81, h * .16, w * .98, h * .84, h, (255, 196, 0, 255) if b_ else (245, 245, 248, 255)); chuong(w * .895, h * .49, int(h * .42), tr if b_ else (70, 72, 82, 255), t3); bong()
+        ds = [(.35, .9, 1.5), (t1, .125, .55), (tc, .58, .58), (t3, .91, .55), (t3 + .5, 1.05, 1.5)]      # con trỏ đi lần lượt qua 3 nút
+        for (a, xa, ya), (b, xb, yb) in zip(ds, ds[1:]):
+            if a <= t < b: u = (3 * ((t - a) / (b - a)) ** 2 - 2 * ((t - a) / (b - a)) ** 3); _ve_con_tro(d, w * (xa + (xb - xa) * u), h * (ya + (yb - ya) * u), h * .42)
+    elif kieu in ('sub_the', 'sub_trang'):
+        toi = kieu == 'sub_the'; hop(2, h * .08, w - 2, h * .92, h * .16 if toi else h, (18, 19, 26, 240) if toi else (255, 255, 255, 250))
+        R = h * .30; cx, cy = h * .52, h * .5; d.ellipse([cx - R * 1.10, cy - R * 1.10, cx + R * 1.10, cy + R * 1.10], fill=m)
+        if logo is not None:
+            kk = ('logo', int(R))
+            if kk not in nho:
+                a = logo.convert('RGBA'); q = min(a.size); a = a.crop(((a.width - q) // 2, (a.height - q) // 2, (a.width + q) // 2, (a.height + q) // 2)).resize((int(R * 2), int(R * 2)), Image.LANCZOS)
+                che = Image.new('L', a.size, 0); ImageDraw.Draw(che).ellipse([0, 0, a.width - 1, a.height - 1], fill=255); n_ = Image.new('RGBA', a.size, (255, 255, 255, 255)); n_.alpha_composite(a); n_.putalpha(che); nho[kk] = n_
+            im.alpha_composite(nho[kk], (int(cx - R), int(cy - R)))
+        else: chu(kenh[0].upper(), cx, cy, R * 1.15, chu_nut)
+        f1 = tr if toi else den; chu(kenh, h * 1.0, h * .39, h * .22, f1, 'lm', rong=w * .60 - h * 1.0); chu('Like  •  Share  •  Subscribe' if cfg.get('chu') != 'vi' else 'Thích  •  Chia sẻ  •  Đăng ký', h * 1.0, h * .64, h * .125, (160, 163, 175, 255) if toi else (110, 112, 122, 255), 'lm', dam=False, rong=w * .60 - h * 1.0)
+        nut(w * .63, h * .28, w * .955, h * .72, co=h * .19); bong(); vong_bam(w * .86, h * .56, h * .35); con_tro(w * .86, h * .54, h * .40); truot = (-.35, 0)
+    elif kieu == 'sub_neon':
+        s_ = .72 + .28 * math.sin(t * 5); tat = t < .9 and (int(t * 18) % 3 == 0)
+        lop = Image.new('RGBA', (w, h), m[:3] + (0,)); e = ImageDraw.Draw(lop); e.rounded_rectangle([w * .08, h * .20, w * .92, h * .80], radius=h * .30, outline=m, width=int(h * .035)); ft = _font_song(h * .25, True, c2 if da else c1); e.text((w / 2, h * .5), c2 if da else c1, font=ft, fill=m, anchor='mm')
+        q = lop.resize((w // 4, h // 4), Image.BILINEAR).filter(ImageFilter.GaussianBlur(h * .045 / 4)).resize((w, h), Image.BILINEAR)
+        for _ in range(2): im.alpha_composite(q)
+        im.alpha_composite(lop); im.putalpha(im.getchannel('A').point(lambda v: int(v * ((.35 if tat else 1) * s_ + (0 if tat else .0)))))
+        l2 = Image.new('RGBA', (w, h), (255, 255, 255, 0)); e = ImageDraw.Draw(l2); e.rounded_rectangle([w * .08 + h * .010, h * .21, w * .92 - h * .010, h * .79], radius=h * .29, outline=(255, 255, 255, 235), width=int(h * .012)); e.text((w / 2, h * .5), c2 if da else c1, font=ft, fill=(255, 255, 255, 245), anchor='mm')
+        if not tat: im.alpha_composite(l2)
+        d = ImageDraw.Draw(im); truot = (0, 0)
+    elif kieu == 'sub_3d':
+        ha = h * .13 * max(0.0, 1 - abs(sau - .05) / .16); toi_ = tuple(int(v * .55) for v in ((70, 72, 82) if da else m[:3])) + (255,); f = (92, 95, 108, 255) if da else m
+        hop(w * .07, h * .25, w * .93, h * .90, h * .20, toi_); hop(w * .07, h * .10 + ha, w * .93, h * .74 + ha, h * .20, f); hop(w * .10, h * .13 + ha, w * .90, h * .34 + ha, h * .16, tuple(min(255, int(v + (255 - v) * .30)) for v in f[:3]) + (255,))
+        chu(c2 if da else c1, w / 2, h * .42 + ha, h * .28, tr if da else chu_nut, rong=w * .74, stroke_width=int(h * .012), stroke_fill=toi_); bong(); con_tro(w * .74, h * .50 + ha * .6, h * .36)
+    elif kieu == 'sub_vang':
+        import numpy as np
+        if 'nen' not in nho:
+            g = _dai_mau(['#FFF3B0', mau_h, '#FFF8D6', mau_h, '#FFE88A'], np.broadcast_to(((np.arange(w)[None, :] + np.arange(h)[:, None] * .6) / (w + h * .6)), (h, w))); nho['nen'] = Image.fromarray(g).convert('RGBA')
+        che = Image.new('L', (w, h), 0); ImageDraw.Draw(che).rounded_rectangle([w * .06, h * .16, w * .94, h * .84], radius=h * .34, fill=255); im.paste(nho['nen'], (0, 0), che); d = ImageDraw.Draw(im)
+        hop(w * .075, h * .21, w * .925, h * .79, h * .3, (22, 18, 10, 255)); chu(c2 if da else c1, w / 2, h * .5, h * .30, (255, 226, 140, 255), rong=w * .74)
+        u = ((t - .7) % 1.6) / .7
+        if u < 1:
+            b = Image.new('L', (w, h), 0); x = w * (-.2 + 1.4 * u); ImageDraw.Draw(b).polygon([(x, 0), (x + w * .09, 0), (x + w * .09 - h * .4, h), (x - h * .4, h)], fill=150); from PIL import ImageChops; lop = Image.new('RGBA', (w, h), (255, 255, 255, 255)); lop.putalpha(ImageChops.multiply(b, che)); im.alpha_composite(lop)
+        bong()
+        for q, (x, y) in enumerate(((.10, .2), (.90, .28), (.80, .82), (.22, .84))):
+            s = h * .17 * max(0.0, math.sin(t * 4 + q * 1.7)); d.polygon([(w * x + s * r * math.cos(a * P / 8), h * y + s * r * math.sin(a * P / 8)) for a, r in enumerate((1, .18) * 4)], fill=tr) if s > 2 else None
+    elif kieu == 'sub_tim':
+        nut(w * .08, h * .34, w * .92, h * .80, xam=False); bong()
+        for q in range(9):
+            u = (t * .55 + q * .111) % 1.0 if t > tc else 0
+            if u > 0 and sau > q * .08: s = h * (.10 + .07 * (q % 3)) * min(1, u * 5); d_ = int(235 * (1 - u)); phu(lambda e: _ve_icon(e, 'tim', w * (.10 + .80 * ((q * 37) % 90) / 90.0) + w * .02 * math.sin(u * 9 + q), h * (.52 - .48 * u), s, (255, 130, 170, d_) if q % 2 else (255, 60, 110, d_)))
+        vong_bam(w * .72, h * .62, h * .3); con_tro(w * .72, h * .58, h * .30)
+    elif kieu == 'sub_go':
+        hop(w * .02, h * .12, w * .98, h * .88, h * .14, (15, 16, 22, 235)); hop(w * .02, h * .12, w * .045, h * .88, 2, m); n_ = int(max(0, t - .45) / .075); s_ = (c1 if n_ < len(c1) + 8 else c1)[:n_]
+        ft = _font_song(h * .36, True, c1); L = d.textlength(c1, font=ft); x0 = (w - L) / 2 + w * .01; d.text((x0, h * .5), s_, font=ft, fill=tr, anchor='lm')
+        if int(t * 2.4) % 2 == 0 or n_ < len(c1): x = x0 + d.textlength(s_, font=ft) + h * .03; d.rectangle([x, h * .31, x + h * .035, h * .69], fill=m)
+        if n_ > len(c1) + 3: u = _em((n_ - len(c1) - 3) / 5.0); d.rectangle([x0, h * .74, x0 + L * u, h * .78], fill=m)
+        bong()
+    elif kieu == 'sub_phao':
+        nut(w * .08, h * .36, w * .92, h * .70); bong(.012); con_tro(w * .70, h * .56, h * .24)
+        if sau > 0:
+            rs = random.Random(4); lg = Image.new('RGBA', (w, h), (255, 255, 255, 0)); e = ImageDraw.Draw(lg)
+            for q in range(46):
+                g, v, c = rs.uniform(0, P), rs.uniform(.35, 1.0), ['#FF4D8D', '#FFD400', '#4ADE80', '#22D3EE', '#A78BFA'][q % 5]; r = v * _em(sau / .9); x, y = w / 2 + w * .50 * r * math.cos(g), h * .5 + h * .50 * r * math.sin(g) + h * .16 * sau ** 2; a = 255 * max(0, 1 - sau / 1.6); s = h * .022; z = abs(math.cos(sau * 7 + q)); 
+                if a > 4: e.polygon([(x - s, y - s * 1.6 * z), (x + s, y - s * 1.6 * z + s * .5), (x + s, y + s * 1.6 * z + s * .5), (x - s, y + s * 1.6 * z)], fill=_rgb(c) + (int(a),))
+            im.alpha_composite(lg)
+    elif kieu == 'sub_bangron':
+        u = _em(t / .6); L = w * u; d.polygon([(0, h * .12), (L, h * .12), (max(0, L - h * .30), h * .88), (0, h * .88)], fill=m); u2 = _em((t - .18) / .6); L2 = w * .30 * u2; d.polygon([(0, h * .12), (L2, h * .12), (max(0, L2 - h * .30), h * .88), (0, h * .88)], fill=(18, 19, 26, 255))
+        a = int(255 * _em((t - .5) / .3)); ch = _anh_chuong(int(h * .50), tr, 24 * math.sin(t * 22) * math.exp(-((t - .9) % 1.8) * 2.6) if t > .9 else 0); 
+        if a > 250: im.alpha_composite(ch, (int(w * .085), int(h * .24)))
+        chu(c1, w * .33, h * .37, h * .33, tuple(int(p + (q - p) * a / 255.0) for p, q in zip(m, chu_nut)), 'lm', rong=w * .58); chu(kenh if (cfg.get('kenh') or '').strip() else ('for more videos' if cfg.get('chu') != 'vi' else 'để xem thêm video mới'), w * .33, h * .68, h * .18, tuple(int(p + (q - p) * a * .88 / 255.0) for p, q in zip(m[:3], chu_nut)) + (255,), 'lm', dam=False, rong=w * .56); truot = (0, 0)
+    elif kieu == 'sub_mui':
+        for q in range(3): y = h * (.05 + q * .12) + h * .05 * math.sin(t * 7); a = int(255 * (.35 + .65 * max(0, math.sin(t * 7 - q * .9)))); d.line([(w * .42, y), (w * .5, y + h * .10), (w * .58, y)], fill=m[:3] + (a,), width=int(h * .035), joint='curve')
+        nut(w * .06, h * .52, w * .94, h * .90); bong(.012); con_tro(w * .74, h * .74, h * .25)
+    elif kieu == 'sub_chuonglon':
+        for q in range(2):
+            u = ((t - .5) * .8 + q * .5) % 1.0
+            if t > .6: r = w * (.26 + .22 * u); d.ellipse([w / 2 - r, h / 2 - r, w / 2 + r, h / 2 + r], outline=m[:3] + (int(190 * (1 - u)),), width=int(w * .014))
+        R = w * .30; d.ellipse([w / 2 - R, h / 2 - R, w / 2 + R, h / 2 + R], fill=m); u = (t - .6) % 1.7; a = _anh_chuong(int(w * .36), chu_nut, 24 * math.sin(u * 26) * math.exp(-u * 2.4) if t > .6 else 0); im.alpha_composite(a, (int(w * .32), int(h * .33))); bong(.012)
+        s = w * .115 * _bat((t - tc) / .35) if da else 0
+        if s > 3: d.ellipse([w * .70 - s, h * .28 - s, w * .70 + s, h * .28 + s], fill=(255, 30, 50, 255), outline=tr, width=int(w * .012)); chu('1', w * .70, h * .28, s * 1.25)
+    elif kieu == 'sub_vong':
+        R = w * .46; c = w / 2; d.ellipse([c - R, c - R, c + R, c + R], fill=(16, 17, 24, 240), outline=m, width=int(w * .014)); tx = (c1 + ' • ') * (2 if len(c1) > 8 else 3); ft = _font_song(w * .085, True, tx)
+        for q, k in enumerate(tx):
+            g = q / len(tx) * 360 + t * 42; n_ = int(w * .13); kk = ('v', k)
+            if kk not in nho: a = Image.new('RGBA', (n_, n_), (255, 255, 255, 0)); ImageDraw.Draw(a).text((n_ / 2, n_ / 2), k, font=ft, fill=tr, anchor='mm'); nho[kk] = a
+            a = nho[kk].rotate(-g, resample=Image.BICUBIC); im.alpha_composite(a, (int(c + R * .80 * math.sin(math.radians(g)) - n_ / 2), int(c - R * .80 * math.cos(math.radians(g)) - n_ / 2)))
+        r = w * (.23 + .012 * math.sin(t * 6)) * (1 - .1 * nhan); d.ellipse([c - r, c - r, c + r, c + r], fill=m)
+        if da: s = _bat(sau / .35); d.line([(c - r * .42 * s, c + r * .02), (c - r * .10 * s, c + r * .34 * s), (c + r * .46 * s, c - r * .32 * s)], fill=chu_nut, width=int(w * .035), joint='curve')
+        else: chuong(c, c, int(w * .24), chu_nut, .6)
+        bong(.008)
+    elif kieu == 'sub_glitch':
+        tx = c2 if da else c1; ft = _font_song(h * .42, True, tx); manh = 1 if (t % 1.3) < .28 or abs(sau) < .15 else .12; rs = random.Random(int(t * 15)); d.rectangle([w * .02, h * .16, w * .98, h * .84], fill=(10, 10, 14, 225))
+        for dx, c in ((-.022, (0, 240, 255, 230)), (.022, (255, 0, 60, 230)), (0, m)): d.text((w / 2 + w * dx * manh * rs.uniform(.6, 1.6), h * .5 + h * .05 * manh * rs.uniform(-1, 1) * (dx != 0)), tx, font=ft, fill=c, anchor='mm')
+        if manh == 1:
+            for _ in range(5): y0 = int(rs.uniform(.16, .78) * h); bh = int(rs.uniform(.03, .10) * h); a = im.crop((0, y0, w, y0 + bh)); im.paste((0, 0, 0, 0), (0, y0, w, y0 + bh)); im.paste(a, (int(rs.uniform(-.05, .05) * w), y0))
+            d = ImageDraw.Draw(im)
+    elif kieu == 'sub_chamsong':
+        for q in range(3):
+            u = ((t - .4) * .75 + q / 3.0) % 1.0
+            if t > .5: ex, ey = w * .36 + w * .13 * u, h * .20 + h * .28 * u; hop(w / 2 - ex, h / 2 - ey, w / 2 + ex, h / 2 + ey, h, None, m[:3] + (int(200 * (1 - u)),), h * .016)
+        nut(w * .14, h * .30, w * .86, h * .70); bong(.012); con_tro(w * .70, h * .54, h * .30)
+    elif kieu == 'sub_cot':
+        for q in range(3):
+            u = _bat((t - .12 * q) / .45); tb = tc - .45 + q * .45; on = t > tb; R = w * .40 * max(0.0, u) * (1 + .16 * max(0, 1 - abs(t - tb - .06) / .14)); cy = w * .42 + q * w * .63; f = [(59, 130, 246, 255), (16, 185, 129, 255), m][q] if on else (28, 30, 38, 235)
+            if R < 3: continue
+            R *= .80; d.ellipse([w / 2 - R, cy - R, w / 2 + R, cy + R], fill=f, outline=(255, 255, 255, 230), width=int(w * .022))
+            if q == 0: _ve_tay_like(d, w / 2, cy, R * 1.0, tr)
+            elif q == 1: _ve_chia_se(d, w / 2, cy, R * 1.0, tr)
+            else: chuong(w / 2, cy, max(8, int(R * 1.1)), chu_nut if on else tr, tb)
+        bong(.006); truot = (0, 0)
+    elif kieu == 'sub_game':
+        o = h * .045; ha = h * .09 if 0 <= sau < .16 else 0; f = (92, 95, 108, 255) if da else m; toi_ = tuple(int(v * .5) for v in f[:3]) + (255,)
+        def khoi(x0, y0, x1, y1, f): d.rectangle([x0 + o, y0, x1 - o, y1], fill=f); d.rectangle([x0, y0 + o, x1, y1 - o], fill=f)
+        khoi(w * .05, h * .12, w * .95, h * .92, den); khoi(w * .05 + o, h * .12 + o + ha, w * .95 - o, h * .92 - o, toi_); khoi(w * .05 + o, h * .12 + o + ha, w * .95 - o, h * .74 + ha, f); d.rectangle([w * .05 + o * 2.2, h * .12 + o * 1.8 + ha, w * .95 - o * 2.2, h * .12 + o * 2.7 + ha], fill=(255, 255, 255, 110))
+        chu(c2 if da else c1, w / 2, h * .47 + ha, h * .28, tr, rong=w * .74, stroke_width=int(h * .03), stroke_fill=den)
+        if 0 < sau < .9: chu('+1', w * .86, h * (.34 - .28 * _em(sau / .9)), h * .22, (255, 226, 70, int(255 * (1 - sau / .9) ** .5)), stroke_width=int(h * .02), stroke_fill=den)
+    else:      # sub_kinh
+        hop(w * .03, h * .14, w * .97, h * .86, h, m[:3] + (70,)); hop(w * .03, h * .14, w * .97, h * .86, h, None, (255, 255, 255, 215), h * .022); u = _em(sau / .5) if da else 0
+        if u: che = Image.new('L', (w, h), 0); ImageDraw.Draw(che).rounded_rectangle([w * .03, h * .14, w * .97, h * .86], radius=h * .36, fill=235); che.paste(0, (int(w * (.03 + .94 * u)), 0, w, h)); im.paste((255, 255, 255, 235), (0, 0), che); d = ImageDraw.Draw(im)
+        chuong(h * .55, h * .48, int(h * .38), den if u > .2 else tr, tc); chu(c2 if da else c1, w * .57, h * .5, h * .28, den if u > .5 else tr, rong=w * .66); bong(.015)
+    im = im.reduce(2)
+    # ---- vào / ra chung cho mọi kiểu
+    vao, ra = min(1.0, t / tv), min(1.0, max(0.0, (D - t) / tr_ra))
+    z, mo, dx, dy = 1.0, 1.0, 0.0, 0.0
+    if truot is None: z *= .93 * max(.02, _bat(vao)); mo *= min(1, vao * 3)
+    elif truot != (0, 0): dx, dy = truot[0] * W * (1 - _em(vao)), truot[1] * H * (1 - _em(vao)); mo *= min(1, vao * 2)
+    if ra < 1: z *= .25 + .75 * _em(ra); mo *= ra
+    if abs(z - 1) > .004 or dx or dy:
+        n = im.resize((max(2, int(W * z)), max(2, int(H * z))), Image.BILINEAR); im = Image.new('RGBA', (W, H), m[:3] + (0,)); x0, y0 = int((W - n.width) / 2 + dx), int((H - n.height) / 2 + dy)
+        im.paste(n, (x0, y0))
+    if mo < .995: im.putalpha(im.getchannel('A').point(lambda v: int(v * mo)))
+    return im
+
+def sub_kich_thuoc(cfg, vw, vh):
+    _, tl, rong, _ = KIEU_SUB[cfg['kieu']]
+    co = float(cfg.get('co') or 0) or (rong if vw >= vh else min(86, rong * 1.8))
+    sw = vw * max(4.0, min(100.0, co)) / 100.0; sh = sw * tl
+    if sh > vh * .9: sw, sh = sw * vh * .9 / sh, vh * .9
+    return max(24, int(sw) // 2 * 2), max(16, int(sh) // 2 * 2)
+
+def chuan_bi_sub(cfg, vw, vh, fps, t0, t1, thu_muc, ten, file_logo='', mot_lan=False):
+    """Vẽ sẵn đoạn subscribe + lịch hiện. Trả về dict cho loc_sub, hoặc None nếu video quá ngắn."""
+    D = max(3.0, min(20.0, float(cfg.get('hien') or 5)))
+    if t1 - t0 < D + .3: D = t1 - t0 - .3
+    if D < 2.4: return None
+    khi, buoc = cfg.get('khi', 'lap'), max(D + .5, float(cfg.get('moi') or 60))
+    if mot_lan: moc = [t0 + .2]
+    elif khi == 'cuoi': moc = [max(t0, t1 - D - 1.0)]
+    else:
+        a = min(t0 + 3.0, t1 - D - .1); moc = [a]
+        while khi == 'lap' and moc[-1] + buoc + D < t1: moc.append(moc[-1] + buoc)
+    sw, sh = sub_kich_thuoc(cfg, vw, vh); k = min(1.0, 900.0 / max(sw, sh)); W, H = max(16, int(sw * k) // 2 * 2), max(16, int(sh * k) // 2 * 2)
+    kieu_anh = cfg.get('anh_kieu', 'logo')      # ảnh tròn trong thẻ: theo logo kênh / ảnh riêng / chỉ chữ cái đầu
+    file_logo = cfg.get('anh') or '' if kieu_anh == 'rieng' else (file_logo if kieu_anh == 'logo' else '')
+    logo = None
+    if file_logo and os.path.exists(file_logo):
+        try:
+            from PIL import Image
+            with Image.open(file_logo) as g: logo = g.convert('RGBA')
+        except Exception: logo = None
+    flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+    f_clip = os.path.join(thu_muc, f"{ten}.mkv")
+    pr = subprocess.Popen([FFMPEG_EXE, "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{W}x{H}", "-framerate", str(fps), "-i", "pipe:0", "-pix_fmt", "yuva420p", "-c:v", "ffv1", "-level", "3", "-g", "1", f_clip],
+                          stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags)
+    nho = {}
+    try:
+        for i in range(int(D * fps)): pr.stdin.write(ve_sub(cfg, W, H, i / float(fps), D, logo, nho).tobytes())
+        pr.stdin.write(bytes(W * H * 4))      # khung cuối trong suốt, giữ tới lần hiện sau
+    finally:
+        pr.stdin.close(); pr.wait()
+    if pr.returncode != 0: raise RuntimeError("không dựng được nhãn dán subscribe")
+    ds = os.path.abspath(os.path.join(thu_muc, f"{ten}_ds.txt"))
+    with open(ds, 'w', encoding='utf-8') as g:
+        g.write("ffconcat version 1.0\n")
+        for j, a in enumerate(moc): g.write(f"file '{os.path.basename(f_clip)}'\n" + (f"duration {moc[j + 1] - a:.6f}\n" if j + 1 < len(moc) else ''))
+    return {'file': ds, 'a': moc[0], 'b': moc[-1] + D + .1, 'w': sw, 'h': sh, 'x': float(cfg.get('x', 50)), 'y': float(cfg.get('y', 30)), 'so': len(moc)}
+
+def loc_sub(goi, vao, idx):
+    inp = ["-threads", "1", "-f", "concat", "-safe", "0", "-i", goi['file']]
+    return (f"[{idx}:v]setpts=PTS-STARTPTS+{goi['a']:.3f}/TB,scale={goi['w']}:{goi['h']}:flags=bicubic,format=yuva420p[sbk];[{vao}][sbk]overlay=x='main_w*{goi['x'] / 100:.4f}-overlay_w/2':y='main_h*{goi['y'] / 100:.4f}-overlay_h/2'"
+            f":eof_action=repeat:enable='gte(t,{goi['a']:.3f})*lt(t,{goi['b']:.3f})'[sbo]"), inp, "sbo"
+
 def _gop_nhac_gia(tong, fps):
     return nhac_gia(max(2, int(math.ceil(tong * fps)) + 2), fps)
 
@@ -4823,7 +6068,16 @@ def tao_thumb_dong(loai, ma):
     W, H, fps = 176, 99, 12
     try:
         flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
-        if loai.startswith('vb_'):
+        if loai == 'sub':
+            tl, Q, D = KIEU_SUB[ma][1], 2, 4.6
+            w = W * Q * .92
+            if w * tl > H * Q * .92: w = H * Q * .92 / tl
+            w, h_ = int(w) // 2 * 2, int(w * tl) // 2 * 2
+            ds, nho = [], {}
+            for i in range(int(D * fps)):
+                k = ve_sub({'kieu': ma}, w, h_, i / float(fps), D, None, nho); nen = Image.new('RGB', (W * Q, H * Q), (51, 58, 72))
+                nen.paste(k, ((W * Q - w) // 2, (H * Q - h_) // 2), k); ds.append(nen.resize((W, H), Image.LANCZOS))
+        elif loai.startswith('vb_'):
             v = {**vb_mac_dinh(), 'chu': 'Văn bản', 'mau_chu': 'vangvien', 'co': 30, 'x': 50, 'y': 50, 'vao': 'khong', 'ra': 'khong'}
             tg = {'vb_mau': 1.0 / fps, 'vb_vao': 2.2, 'vb_lap': 4.3, 'vb_ra': 1.9}[loai]
             if loai == 'vb_mau': v['mau_chu'] = ma
@@ -4964,7 +6218,7 @@ def tao_preview_loi(cfg, text, video_path=''):
     return False, "ffmpeg không dựng được bản xem thử: " + loi
 
 
-def tao_preview_tong(cfg, text, video_path='', khung='', logo='', logo_pos='tr', logo_size=12, bo_cuc=None, tag='pv', cfg_song=None, hieu_ung_video=None, nhac='', van_ban=None):
+def tao_preview_tong(cfg, text, video_path='', khung='', logo='', logo_pos='tr', logo_size=12, bo_cuc=None, tag='pv', cfg_song=None, hieu_ung_video=None, nhac='', van_ban=None, cfg_sub=None):
     """Dựng bản XEM TRƯỚC TỔNG HỢP đúng như khi render: video nền + khung PNG + logo (+ lời nếu bật).
     Không bật lời -> ảnh tĩnh (rất nhanh). Có lời -> clip ngắn tự lặp.
     Trả về (True, đường_dẫn, 'img'|'video') hoặc (False, thông_báo_lỗi, '')."""
@@ -4988,7 +6242,7 @@ def tao_preview_tong(cfg, text, video_path='', khung='', logo='', logo_pos='tr',
     co_song = bool(cfg_song and cfg_song.get('kieu') in KIEU_SONG)
     ds_hu = [m for m in (hieu_ung_video or []) if m in HIEU_UNG_VIDEO]
     ds_vb = vb_co_chu(van_ban)
-    dong_video = co_loi or co_song or bool(ds_hu) or bool(ds_vb) or bool(ds_khung_xem)      # có thứ chuyển động -> dựng clip ngắn thay vì ảnh tĩnh
+    dong_video = co_loi or co_song or bool(ds_hu) or bool(ds_vb) or bool(ds_khung_xem) or bool(sub_co(cfg_sub))      # có thứ chuyển động -> dựng clip ngắn thay vì ảnh tĩnh
     if (co_loi or ds_vb) and not ffmpeg_co_loc_ass():
         return False, "Bản ffmpeg đang dùng không có bộ lọc 'ass' (libass) nên không dựng được lời / văn bản.", ''
 
@@ -5001,7 +6255,7 @@ def tao_preview_tong(cfg, text, video_path='', khung='', logo='', logo_pos='tr',
     ass_name = f"{tag}_{stamp}.ass"
     out_name = f"{tag}_{stamp}.mp4" if dong_video else f"{tag}_{stamp}.jpg"
 
-    tong = max(6.0, 2.2 * len(ds_khung_xem))
+    tong = max(6.0, 2.2 * len(ds_khung_xem), min(20.0, float(cfg_sub.get('hien') or 5)) + 1.0 if sub_co(cfg_sub) else 0)
     if co_loi:
         dong = [l.strip() for l in (text or '').splitlines() if l.strip()][:3]
         if not dong:
@@ -5012,7 +6266,7 @@ def tao_preview_tong(cfg, text, video_path='', khung='', logo='', logo_pos='tr',
             d = max(2.0, 0.42 * len(toks))
             lines.append(_chia_thoi_gian(toks, t, t + d))
             t += d + 0.15
-        tong = min(14.0, max(4.0, t + 0.9))
+        tong = max(tong if sub_co(cfg_sub) else 0, min(14.0, max(4.0, t + 0.9)))
         cfg2 = dict(cfg); cfg2['lech'] = 0
         tao_ass(lines, cfg2, pw, ph, os.path.join(PREVIEW_DIR, ass_name))
 
@@ -5064,6 +6318,9 @@ def tao_preview_tong(cfg, text, video_path='', khung='', logo='', logo_pos='tr',
             nguon = NguonSong(cfg_song, pw, ph, an, ds_bai)
             inputs += nguon.dau_vao()
             fc += ";" + nguon.bo_loc(idx, label, "sng"); label, idx = "sng", idx + 1
+    if sub_co(cfg_sub):
+        goi_s = chuan_bi_sub(cfg_sub, pw, ph, fps_pv, 0.0, tong, os.path.abspath(PREVIEW_DIR), f"{tag}_{stamp}_s", logo, mot_lan=True)
+        if goi_s: d_s, ex, label = loc_sub(goi_s, label, idx); fc += ";" + d_s; inputs += ex; idx += 1
 
     if ds_vb:       # bản xem trước ngắn: luôn cho thấy đủ lúc vào - đang hiện - lúc ra
         ds_xem = [{**v, 'khi': 'suot'} if v.get('khi', 'suot') == 'suot' else {**v, 'khi': 'dau', 'hien': min(float(v.get('hien') or 6), tong - .6)} for v in ds_vb]
@@ -5101,7 +6358,8 @@ def tao_thumb_mot(ten, p, ds_font):
     cfg = dict(p)
     if cfg.get('font') not in ds_font:
         cfg['font'] = 'Arial'
-    cfg.update(co_chu=18.0, vi_tri='giua', lech=0, _v=3)
+    nhieu = cfg.get('bo_cuc', 'cau') != 'cau'
+    cfg.update(co_chu=15.0 if nhieu else 18.0, vi_tri='giua', lech=0, _v=4, max_rong=94)
     key = _h.md5(_j.dumps(cfg, sort_keys=True).encode()).hexdigest()[:16]
     tdir = os.path.abspath(os.path.join(PREVIEW_DIR, 'thumbs'))
     os.makedirs(tdir, exist_ok=True)
@@ -5110,8 +6368,10 @@ def tao_thumb_mot(ten, p, ds_font):
     if os.path.exists(os.path.join(tdir, png)):
         return ten, url
     flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
-    tss = 0.62
+    tss = 2.75 if nhieu else 0.62
     mau = [[[0.2, 1.0, 'Hôm'], [1.0, 2.2, 'nay']]]
+    if cfg.get('giong', 'khong') != 'khong': mau = [[[0.0, .3, 'Hôm'], [.3, .5, 'nay'], [1.4, 2.0, 'nhớ'], [2.0, 2.4, 'em']]]
+    if nhieu: mau = [[[.2, 1, 'Ngày'], [1, 1.9, 'mưa'], [1.9, 2, 'rơi']], [[2, 2.3, 'Hôm'], [2.3, 2.6, 'nay'], [3.2, 3.6, 'nhớ'], [3.6, 4, 'em']], [[4.1, 5, 'Nhớ'], [5, 5.5, 'nhiều'], [5.5, 6, 'lắm']]]
     tao_ass(mau, cfg, 240, 135, os.path.join(tdir, ass))
     fd = chon_fontsdir(cfg.get('font'))
     for dd in ([fd, ''] if fd else ['']):
@@ -5205,7 +6465,7 @@ def fmt_mmss(total):
     m, sec = divmod(rest, 60)
     return f"{h}:{m:02d}:{sec:02d}" if h else f"{m:02d}:{sec:02d}"
 
-def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, ds_nhac_suno, file_intro, file_outro, target_seconds, output_dir, hieu_ung, tg_hieu_ung, v_speed, che_do_nhac, chat_luong, update_status_func=None, index=0, file_khung="", che_do_video="gop", cfg_loi=None, ds_nhac_chuan=None, file_logo="", logo_pos="tr", logo_size=12, bo_cuc=None, cfg_song=None, hieu_ung_video=None, van_ban=None, khung_lich=None):
+def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, ds_nhac_suno, file_intro, file_outro, target_seconds, output_dir, hieu_ung, tg_hieu_ung, v_speed, che_do_nhac, chat_luong, update_status_func=None, index=0, file_khung="", che_do_video="gop", cfg_loi=None, ds_nhac_chuan=None, file_logo="", logo_pos="tr", logo_size=12, bo_cuc=None, cfg_song=None, hieu_ung_video=None, van_ban=None, khung_lich=None, cfg_sub=None):
     project_temp = None
     try:
         flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
@@ -5238,7 +6498,7 @@ def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, d
         ds_vb = vb_co_chu(van_ban)
         if ds_vb and not ffmpeg_co_loc_ass():
             print(f"⚠️ [DỰ ÁN {safe_name}] Bản ffmpeg đang dùng không có bộ lọc 'ass' -> bỏ qua văn bản."); ds_vb = []
-        co_lop_nhac = co_song or bool(ds_nhip) or bool(ds_vb) or bool(khung_trong_lich(khung_lich))      # sóng nhạc / hiệu ứng theo nhịp: phải dựng lại toàn bộ video ở bước cuối
+        co_lop_nhac = co_song or bool(ds_nhip) or bool(ds_vb) or bool(khung_trong_lich(khung_lich)) or bool(sub_co(cfg_sub))      # sóng nhạc / hiệu ứng theo nhịp: phải dựng lại toàn bộ video ở bước cuối
         def _map(p):
             # Có lời / sóng nhạc: chừa 2-12% cho bước tạo lời và 50-99% cho bước dựng lại video cuối (rất tốn thời gian)
             return (12 + (p - 5) * 38.0 / 87.0) if (co_loi or co_lop_nhac) else p
@@ -5568,26 +6828,33 @@ def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, d
             except Exception as e:
                 song_nguon, nhip_lop, ly_do_khong_song = None, [], str(e)[:80]
                 print(f"⚠️ [DỰ ÁN {safe_name}] Không vẽ được sóng nhạc, xuất video không có sóng:\n{traceback.format_exc()[-600:]}")
+        sub_goi = None
+        if sub_co(cfg_sub):
+            try:
+                sub_goi = chuan_bi_sub(cfg_sub, w, h, chung_fps, khoang_vb[0], khoang_vb[1], project_temp, 'sub', file_logo)
+                if sub_goi: print(f"🔔 [DỰ ÁN {safe_name}] Nút subscribe '{KIEU_SUB[cfg_sub['kieu']][0]}' hiện {sub_goi['so']} lần")
+                else: print(f"⚠️ [DỰ ÁN {safe_name}] Video quá ngắn nên không hiện nút subscribe.")
+            except Exception: print(f"⚠️ [DỰ ÁN {safe_name}] Không dựng được nút subscribe:\n{traceback.format_exc()[-400:]}")
         if ds_vb and not vb_lop:      # phân tích nhạc lỗi: vẫn giữ chữ, chỉ bỏ phần đập theo nhịp thật
             try: vb_lop = tao_van_ban(ds_vb, w, h, tong_thoi_gian_nhac, project_temp, khoang=khoang_vb)
             except Exception: print(f"⚠️ [DỰ ÁN {safe_name}] Không dựng được văn bản:\n{traceback.format_exc()[-400:]}")
-        lop_nhac = bool(song_nguon or nhip_lop or vb_lop or khung_lop)
+        lop_nhac = bool(song_nguon or nhip_lop or vb_lop or khung_lop or sub_goi)
 
         def _dung_cuoi(dich, ass):
             """Dựng lại video cuối với sóng nhạc / hiệu ứng nhịp / lời. Sóng lỗi thì thử lại chỉ với lời. Trả về True nếu ra file."""
             nonlocal ly_do_khong_song
-            nhan_buoc = " + ".join([t for t, c in (("khung", khung_lop), ("sóng nhạc", song_nguon or nhip_lop), ("văn bản", vb_lop), ("lời", ass)) if c])
+            nhan_buoc = " + ".join([t for t, c in (("khung", khung_lop), ("sóng nhạc", song_nguon or nhip_lop), ("subscribe", sub_goi), ("văn bản", vb_lop), ("lời", ass)) if c])
             def _on(ten, pct): stage_final(index, f"Ghép {nhan_buoc} - {ten}", "pink-400", pct)
             font_loi = (cfg_loi or {}).get('font') if ass else ''
             if lop_nhac:
                 if ghep_loi_vao_video(F_LOOP, F_NHAC_TAM, ass, project_temp, dich, chat_luong, flags, du_kien_tong_dur, _on, safe_name, font_loi,
-                                      song=song_nguon, nhip=nhip_lop, so_khung=so_khung, kich_thuoc=(w, h), fps_song=fps_song, van_ban=vb_lop, khung=khung_lop, chan_loi=chan_loi):
+                                      song=song_nguon, nhip=nhip_lop, so_khung=so_khung, kich_thuoc=(w, h), fps_song=fps_song, van_ban=vb_lop, khung=khung_lop, chan_loi=chan_loi, sub=sub_goi):
                     if song_nguon and song_nguon.loi: ly_do_khong_song = song_nguon.loi
                     return True
                 ly_do_khong_song = "ghép lỗi, xem log.txt"
                 if vb_lop and (song_nguon or nhip_lop):      # thử lại không có sóng, vẫn giữ chữ
-                    if ghep_loi_vao_video(F_LOOP, F_NHAC_TAM, ass, project_temp, dich, chat_luong, flags, du_kien_tong_dur, _on, safe_name, font_loi, van_ban=vb_lop, khung=khung_lop, kich_thuoc=(w, h), chan_loi=chan_loi): return True
-            return bool(ass or khung_lop) and ghep_loi_vao_video(F_LOOP, F_NHAC_TAM, ass, project_temp, dich, chat_luong, flags, du_kien_tong_dur, _on, safe_name, font_loi, khung=khung_lop, kich_thuoc=(w, h), chan_loi=chan_loi)
+                    if ghep_loi_vao_video(F_LOOP, F_NHAC_TAM, ass, project_temp, dich, chat_luong, flags, du_kien_tong_dur, _on, safe_name, font_loi, van_ban=vb_lop, khung=khung_lop, kich_thuoc=(w, h), chan_loi=chan_loi, sub=sub_goi): return True
+            return bool(ass or khung_lop or sub_goi) and ghep_loi_vao_video(F_LOOP, F_NHAC_TAM, ass, project_temp, dich, chat_luong, flags, du_kien_tong_dur, _on, safe_name, font_loi, khung=khung_lop, kich_thuoc=(w, h), chan_loi=chan_loi, sub=sub_goi)
 
         da_ghep_loi = False
         xuat_hai_ban = bool(loi_ok and cfg_loi and cfg_loi.get('xuat_ca_hai'))
@@ -5740,7 +7007,7 @@ import time, json, hashlib, asyncio, webbrowser, copy
 import urllib.request
 from urllib.parse import urljoin
 
-APP_VERSION = "9.2.1"
+APP_VERSION = "9.3.0"
 # Link tới file version.json trên mạng (xem hướng dẫn: GitHub raw / hosting bất kỳ, phải là HTTPS)
 UPDATE_URL = "https://raw.githubusercontent.com/duongcamphong/renstudio/main/version.json"
 LAUNCHER_VERSION = int(os.environ.get('RSP_LAUNCHER_VERSION', '999'))   # 999 = chạy từ mã nguồn
@@ -5837,7 +7104,7 @@ def _nhac_xem_thu(d):
 def bc_mac_dinh():
     return {'loi': None, 'logo': None, 'khung': [50.0, 50.0, 100.0], 'loi_size': None, 'logo_size': None, 'song': None, 'song_size': None}
 
-def tinh_handles(bc, vi_tri_loi, co_chu, show_loi, logo_file, logo_pos, logo_size, co_khung, kieu_song=None, van_ban=None):
+def tinh_handles(bc, vi_tri_loi, co_chu, show_loi, logo_file, logo_pos, logo_size, co_khung, kieu_song=None, van_ban=None, sub=None):
     """Dữ liệu các chấm kéo thả trên bản xem trước (x, y, size tính theo % khung hình)."""
     loi = bc.get('loi') or VT_LOI_MAC_DINH.get(vi_tri_loi, (50, 90))
     lg = bc.get('logo') or VT_LOGO_GOC.get(logo_pos, (92, 10))
@@ -5851,6 +7118,8 @@ def tinh_handles(bc, vi_tri_loi, co_chu, show_loi, logo_file, logo_pos, logo_siz
     sg = bc.get('song') or (50, s_['y'] if s_ else 72)
     chu = {f'vb{i}': {'x': v['x'], 'y': v['y'], 'size': v['co'], 'show': bool((v.get('chu') or '').strip())} for i, v in enumerate(van_ban or [])}
     for i in range(len(chu), 4): chu[f'vb{i}'] = {'x': 50, 'y': 50, 'size': 8, 'show': False}
+    sb = sub_co(sub)
+    chu['sub'] = {'x': sb['x'], 'y': sb['y'], 'size': sb['co'] or KIEU_SUB[sb['kieu']][2], 'show': True} if sb else {'x': 50, 'y': 30, 'size': 30, 'show': False}
     return {**chu, 'song': {'x': sg[0], 'y': sg[1], 'size': float(bc.get('song_size') or (s_['rong'] if s_ else 50)), 'show': bool(s_)},
             'loi': {'x': loi[0], 'y': loi[1], 'size': cc, 'show': bool(show_loi)},
             'logo': {'x': lg[0], 'y': lg[1], 'size': ls, 'show': co_logo},
@@ -5895,8 +7164,8 @@ def main_page():
         <script>
         (function(){
           var P = {}, DRAG = null;
-          var COL = {vb0:['Chữ 1','#c084fc'], vb1:['Chữ 2','#e879f9'], vb2:['Chữ 3','#a3e635'], vb3:['Chữ 4','#fb923c'], song:['Sóng','#34d399'], loi:['Lời','#f472b6'], logo:['Logo','#22d3ee'], khung:['Khung','#fbbf24']};
-          var LIM = {vb0:[2,40,1], vb1:[2,40,1], vb2:[2,40,1], vb3:[2,40,1], song:[5,100,1], loi:[2,16,0.5], logo:[3,50,1], khung:[30,200,5]};
+          var COL = {sub:['Sub','#ef4444'], vb0:['Chữ 1','#c084fc'], vb1:['Chữ 2','#e879f9'], vb2:['Chữ 3','#a3e635'], vb3:['Chữ 4','#fb923c'], song:['Sóng','#34d399'], loi:['Lời','#f472b6'], logo:['Logo','#22d3ee'], khung:['Khung','#fbbf24']};
+          var LIM = {sub:[4,100,1], vb0:[2,40,1], vb1:[2,40,1], vb2:[2,40,1], vb3:[2,40,1], song:[5,100,1], loi:[2,16,0.5], logo:[3,50,1], khung:[30,200,5]};
           function clamp(v,a,b){ return Math.max(a, Math.min(b, v)); }
           function wrapEl(id){ return document.getElementById(id==='main' ? 'rsp-pv-wrap' : 'rsp-pv-wrap-'+id); }
           function rect(id){
@@ -6692,7 +7961,7 @@ def main_page():
 
             with ui.element('div').classes('rsp-col custom-scrollbar'):
                 with ui.card().classes('w-full p-5 pro-card'):
-                    tieu_de_buoc(2, 'Lời chạy theo nhạc', 'Hiện lyric từng câu theo bài hát (không karaoke tô chữ)')
+                    tieu_de_buoc(2, 'Lời chạy theo nhạc', 'Lời đúng giọng hát, nhiều bố cục và kiểu chữ')
 
                     sw_loi = ui.switch('Hiện lời bài hát chạy theo nhạc', value=False).props('color="primary"').classes('text-[13px] font-semibold text-slate-100')
                     panel_loi = ui.column().classes('w-full gap-2 mt-2')
@@ -6702,8 +7971,59 @@ def main_page():
                         ui.label('Bản không lời xuất rất nhanh (chỉ ghép nhạc + video). Bản có lời phải dựng lại video nên lâu hơn.').classes('text-[11px] text-slate-500 leading-snug -mt-2')
                         sel_nguon_loi = ui.select({'auto': 'Tự nhận diện lời bằng AI (Whisper)', 'file': 'Chỉ dùng file lời có sẵn (.srt)'},
                                                   value='auto', label='Nguồn lời').classes('w-full').props('dark outlined dense')
-                        ui.label('Có file lời cùng tên cạnh bài nhạc (vd: bai1.mp3 + bai1.srt) thì LUÔN dùng file đó trước. Lyric hiện từng câu cho khán giả đọc (app chỉ còn chế độ này, không còn karaoke).').classes('text-[11px] text-slate-500 leading-snug -mt-1')
+                        ui.label('Có file lời cùng tên cạnh bài nhạc (vd: bai1.mp3 + bai1.srt) thì LUÔN dùng file đó trước.').classes('text-[11px] text-slate-500 leading-snug -mt-1')
 
+                        with ui.column().classes('w-full gap-2 p-3 list-row') as cot_chuan:
+                            ui.label('LỜI CHUẨN (chính xác 100% chữ)').classes('text-[11px] font-bold text-slate-300 tracking-widest uppercase')
+                            ui.label('App tự tìm lời thật của bài hát. Bài nào không tìm được (nhạc tự sáng tác, Suno...) thì dán lời vào đây: app giữ đúng từng chữ và cách xuống dòng của bạn, AI chỉ dùng để canh giờ.').classes('text-[11px] text-slate-500 leading-snug')
+                            with ui.row().classes('w-full items-center gap-3'):
+                                ui.button('Dán lời chuẩn', icon='lyrics', on_click=lambda: mo_loi_chuan()).props('outline color="primary" no-caps').classes('h-[38px]')
+                                lbl_chuan = ui.label('').classes('text-[11px] text-slate-400')
+                            sw_tim_mang = ui.switch('Tự tìm lời thật trên mạng theo tên bài (kho mở LRCLIB)', value=True).props('color="primary" dense').classes('text-[12px] text-slate-100')
+                            ui.label('Chỉ gửi tên bài + ca sĩ đi để tra. Lời tìm được phải khớp với giọng AI nghe mới được dùng, nên không lo nhầm bài. Đặt tên file kiểu "Ca sĩ - Tên bài.mp3" thì dễ tìm đúng nhất.').classes('text-[11px] text-slate-500 leading-snug')
+                            sw_lam_lai = ui.switch('Nghe lại từ đầu dù bài đã có lời', value=False).props('color="primary" dense').classes('text-[12px] text-slate-100')
+                        cot_chuan.bind_visibility_from(sel_nguon_loi, 'value', backward=lambda v: v == 'auto')
+                        def _bai_co():
+                            return list(dict.fromkeys(app_state['ds_nhac_hay'] + app_state['ds_nhac_chuan'] + app_state['ds_nhac_thuong'] + app_state.get('ds_nhac_suno', [])))
+                        def _dem_chuan():
+                            b = _bai_co(); n = sum(bool(tim_loi_chuan(x)) for x in b); lbl_chuan.text = f'{n}/{len(b)} bài đã có lời chuẩn' if b else 'Chưa chọn nhạc'
+                        with ui.dialog() as dlg_chuan, ui.card().classes('w-[640px] max-w-full p-5 pro-card gap-3'):
+                            ui.label('Dán lời chuẩn cho bài hát').classes('text-[15px] font-bold text-slate-100')
+                            sel_chuan = ui.select({}, label='Bài hát').classes('w-full').props('dark outlined dense')
+                            txt_chuan = ui.textarea('Dán lời vào đây, mỗi câu một dòng').classes('w-full').props('dark outlined dense rows=14')
+                            ui.label('Tự bỏ các dòng [Verse], [Chorus], Điệp khúc... Điệp khúc hát lại nhiều lần chỉ cần ghi một lần. Lời được lưu thành file .txt cùng tên, cạnh bài nhạc.').classes('text-[11px] text-slate-500 leading-snug')
+                            with ui.row().classes('w-full justify-end gap-2'):
+                                ui.button('Đóng', on_click=dlg_chuan.close).props('flat no-caps')
+                                ui.button('Lưu lời bài này', icon='save', on_click=lambda: luu_chuan()).props('color="primary" no-caps')
+                        def _ten_chuan():
+                            return {b: ('✓ ' if tim_loi_chuan(b) else '') + os.path.basename(b) for b in _bai_co()}
+                        def nap_chuan(_e=None):
+                            p = tim_loi_chuan(sel_chuan.value) if sel_chuan.value else ''
+                            txt_chuan.value = _doc_text_file(p) if p else ''
+                        sel_chuan.on_value_change(nap_chuan)
+                        def mo_loi_chuan():
+                            ds = _ten_chuan()
+                            if not ds: ui.notify('Hãy chọn nhạc trước rồi mới dán lời.', type='warning', position='top'); return
+                            v = sel_chuan.value if sel_chuan.value in ds else next((b for b in ds if not tim_loi_chuan(b)), next(iter(ds)))
+                            sel_chuan.set_options(ds, value=v); nap_chuan(); dlg_chuan.open()
+                        def luu_chuan():
+                            b = sel_chuan.value; t = (txt_chuan.value or '').strip()
+                            if not b: return
+                            p = os.path.splitext(b)[0] + '.txt'
+                            try:
+                                if not t:
+                                    if os.path.exists(p): os.replace(p, p + '.bak')
+                                    ui.notify('Đã bỏ lời chuẩn của bài này (bản cũ cất thành .bak).', type='info', position='top')
+                                elif len(doc_loi_chuan(t)) < 2:
+                                    ui.notify('Lời cần ít nhất 2 câu, mỗi câu một dòng.', type='warning', position='top'); return
+                                else:
+                                    with open(p, 'w', encoding='utf-8') as f: f.write(t + '\n')
+                                    cu = tim_file_loi(b)      # file .srt cũ được ưu tiên hơn nên phải cất đi thì lời vừa dán mới có tác dụng
+                                    if cu: os.replace(cu, cu + '.bak')
+                                    ui.notify(f'Đã lưu {len(doc_loi_chuan(t))} câu cho {os.path.basename(b)}' + ('. File .srt cũ cất thành .bak.' if cu else '.'), type='positive', position='top')
+                            except Exception as e: ui.notify(f'Không lưu được lời: {e}', type='negative', position='top'); return
+                            sel_chuan.set_options(_ten_chuan(), value=b); _dem_chuan()
+                        ui.timer(2.0, _dem_chuan)
                         row_ai = ui.row().classes('w-full gap-3')
                         row_ai.bind_visibility_from(sel_nguon_loi, 'value', backward=lambda v: v == 'auto')
                         with row_ai:
@@ -6755,10 +8075,14 @@ def main_page():
                                    '#FF8A00': 'Cam', '#FF3B3B': 'Đỏ', '#A78BFA': 'Tím', '#3B82F6': 'Xanh dương', '#FFB000': 'Vàng cam', '#111111': 'Đen'}
                         MAU_PHU = dict(MAU_OPT)
                         MAU_PHU.update({'#000000': 'Đen tuyền', '#B8B8B8': 'Xám nhạt', '#FF6A00': 'Cam đậm', '#B45309': 'Nâu cam', '#7C2D12': 'Nâu đỏ',
-                                        '#9D174D': 'Hồng đậm', '#0E7490': 'Xanh biển đậm', '#FF2D95': 'Hồng sốc', '#00E5FF': 'Xanh điện', '#C2410C': 'Cam cháy'})
+                                        '#9D174D': 'Hồng đậm', '#0E7490': 'Xanh biển đậm', '#FF2D95': 'Hồng sốc', '#00E5FF': 'Xanh điện', '#C2410C': 'Cam cháy', '#FFE4EC': 'Hồng phấn', '#FF9FC2': 'Hồng nhạt', '#FDE6B0': 'Vàng kem', '#0B1E3A': 'Xanh đêm'})
                         font_opts = lay_ds_font()
                         font_state = {'ds': font_opts}
 
+                        with ui.row().classes('w-full gap-3'):
+                            sel_bo_cuc_loi = ui.select(BO_CUC_LOI, value='cau', label='Bố cục lời').classes('grow basis-[220px] min-w-0').props('dark outlined dense')
+                            sel_giong_loi = ui.select(CHU_THEO_GIONG, value='khong', label='Chữ chạy theo giọng hát').classes('grow basis-[220px] min-w-0').props('dark outlined dense')
+                        ui.label('Bố cục 2 hoặc 3 dòng luôn giữ mỗi câu trên một dòng và tự chuyển động, nên "Hiệu ứng chữ" và "Khi câu hát quá dài" chỉ dùng cho "Từng câu một".').classes('text-[11px] text-slate-500 leading-snug -mt-1')
                         with ui.row().classes('w-full gap-3'):
                             sel_cau_dai_loi = ui.select(CAU_DAI, value='thunho', label='Khi câu hát quá dài').classes('grow basis-[260px] min-w-0').props('dark outlined dense')
                             num_rong_loi = ui.number('Rộng tối đa của lời (% khung hình)', value=85, min=40, max=100, step=5, format='%.0f').props('dark outlined dense').classes('grow basis-[160px] min-w-0')
@@ -6809,8 +8133,8 @@ def main_page():
                         with ui.column().classes('w-full gap-1 p-3 list-row'):
                             with ui.row().classes('w-full items-center justify-between'):
                                 ui.label('Lệch nhịp lời so với giọng hát').classes('text-[12px] font-bold text-slate-100')
-                                lbl_lech = ui.label('+0.25 giây').classes('text-[12px] font-mono text-blue-300')
-                            sl_lech = ui.slider(min=-2.0, max=2.0, step=0.05, value=0.25).props('label color="primary"')
+                                lbl_lech = ui.label('+0.00 giây').classes('text-[12px] font-mono text-blue-300')
+                            sl_lech = ui.slider(min=-2.0, max=2.0, step=0.05, value=0).props('label color="primary"')
                             sl_lech.on_value_change(lambda e: setattr(lbl_lech, 'text', f'{e.value:+.2f} giây'))
                             ui.label('Thấy chữ chạy NHANH hơn giọng hát: kéo sang phải (+). Thấy chữ chạy CHẬM hơn: kéo sang trái (−). '
                                      'Nên thử với 1 video ngắn vài phút rồi mới render hàng loạt.').classes('text-[11px] text-slate-500 leading-snug')
@@ -6819,7 +8143,7 @@ def main_page():
                             _eng, _mdl = (sel_ai_loi.value or 'faster|large-v3').split('|', 1)
                             return {'bat': True, 'nguon': sel_nguon_loi.value, 'ngon_ngu': sel_ngon_ngu_loi.value, 'model': _mdl, 'engine': _eng, 'xuat_ca_hai': bool(sw_hai_ban.value),
                                     'dich_sang': '', 'task': 'transcribe', 'ep_gpu': bool(sw_ep_gpu_loi.value),
-                                    'vao': sel_vao_loi.value, 'vi_tri': sel_vi_tri_loi.value,
+                                    'vao': sel_vao_loi.value, 'vi_tri': sel_vi_tri_loi.value, 'bo_cuc': sel_bo_cuc_loi.value or 'cau', 'giong': sel_giong_loi.value or 'khong', 'lead': 0.15, 'lam_lai': bool(sw_lam_lai.value), 'tim_mang': bool(sw_tim_mang.value),
                                     'kieu_vien': sel_kieu_vien_loi.value, 'co_chu': float(bc_state.get('loi_size') or sel_co_chu_loi.value), 'mau': sel_mau_loi.value,
                                     'mau_vien': sel_mau_vien_loi.value, 'mau_bong': sel_mau_bong_loi.value,
                                     'font': sel_font_loi.value or 'Arial', 'dam': bool(sw_dam.value), 'nghieng': bool(sw_nghieng.value),
@@ -6834,7 +8158,7 @@ def main_page():
                             chon_ten['v'] = ten
                             for sel, k in ((sel_vao_loi, 'vao'), (sel_vi_tri_loi, 'vi_tri'), (sel_kieu_vien_loi, 'kieu_vien'),
                                            (sel_co_chu_loi, 'co_chu'), (sel_mau_loi, 'mau'),
-                                           (sel_mau_vien_loi, 'mau_vien'), (sel_mau_bong_loi, 'mau_bong')):
+                                           (sel_mau_vien_loi, 'mau_vien'), (sel_mau_bong_loi, 'mau_bong'), (sel_bo_cuc_loi, 'bo_cuc'), (sel_giong_loi, 'giong')):
                                 try: sel.value = p[k]
                                 except Exception: pass
                             sw_dam.value, sw_hoa.value, sw_nghieng.value = p['dam'], p['in_hoa'], p['nghieng']
@@ -6843,7 +8167,7 @@ def main_page():
                             lbl_chon_mau.text = f'Đang dùng kiểu: {ten}. Xem ngay ở khung XEM TRƯỚC TRỰC TIẾP (tự cập nhật).'
                             ve_luoi()
 
-                        ve_luoi()
+                        chon_mau(next(iter(MAU_CO_SAN)))
                         async def nap_thumb():
                             try:
                                 thumbs_state['d'] = await run.io_bound(tao_tat_ca_thumb, MAU_CO_SAN, list(font_state['ds'].keys()))
@@ -6863,7 +8187,7 @@ def main_page():
                 # ---------- NHÃN DÁN SÓNG NHẠC / HIỆU ỨNG / CHUYỂN TIẾP ----------
                 with ui.card().classes('w-full p-5 pro-card'):
                     tieu_de_buoc(3, 'Văn bản • Nhãn dán • Hiệu ứng • Chuyển tiếp', 'Bấm vào ô để chọn, xem ngay ở khung xem trước')
-                    fx = {'tab': 'song', 'loai': 'Tất cả', 'song': None, 'hu': [], 'url': {}, 'img': {}, 'dang_nap': set(), 'vb': [vb_mac_dinh(0)], 'vb_i': 0, 'vb_loai': 'Tất cả mẫu', 'vb_khoa': False}
+                    fx = {'tab': 'song', 'loai': 'Tất cả', 'song': None, 'hu': [], 'url': {}, 'img': {}, 'dang_nap': set(), 'vb': [vb_mac_dinh(0)], 'vb_i': 0, 'vb_loai': 'Tất cả mẫu', 'vb_khoa': False, 'sub': sub_mac_dinh(), 'nd_loai': 'Sóng nhạc'}
                     VB_MUC = {'Hiệu ứng vào': 'vb_vao', 'Hiệu ứng lặp': 'vb_lap', 'Hiệu ứng ra': 'vb_ra'}
                     VB_KHOA = {'vb_mau': 'mau_chu', 'vb_vao': 'vao', 'vb_lap': 'lap', 'vb_ra': 'ra'}
                     TAB_FX = {'van_ban': ('Văn bản', 'title'), 'song': ('Nhãn dán', 'graphic_eq'), 'hieu_ung': ('Hiệu ứng', 'auto_awesome'), 'chuyen': ('Chuyển tiếp', 'compare_arrows')}
@@ -6871,6 +8195,7 @@ def main_page():
 
                     def _kho(tab):
                         """Mục Văn bản gồm 4 kho ô chọn: mẫu chữ, hiệu ứng vào / lặp / ra."""
+                        if tab == 'song' and fx['nd_loai'] == 'Subscribe': return 'sub'      # mục Nhãn dán gồm 2 kho: sóng nhạc và nút subscribe
                         return VB_MUC.get(fx['vb_loai'], 'vb_mau') if tab == 'van_ban' else tab
 
                     def _lop_vb(): return fx['vb'][fx['vb_i']]
@@ -6879,12 +8204,14 @@ def main_page():
                         """[(mã, tên hiển thị, từ khoá để tìm)]"""
                         if tab == 'vb_mau': return [(k, v['ten'], v['ten'] + ' ' + v['nhom']) for k, v in MAU_VAN_BAN.items()]
                         if tab in VB_KHOA: return [(k, v, v) for k, v in {'vb_vao': VB_VAO, 'vb_lap': VB_LAP, 'vb_ra': VB_RA}[tab].items()]
-                        if tab == 'song': return [(k, v['ten'], v['ten'] + ' sóng nhạc nhãn dán') for k, v in KIEU_SONG.items()]
+                        if tab == 'sub': return [(k, v[0], v[0] + ' subscribe đăng ký kênh nhãn dán nút') for k, v in KIEU_SUB.items()]
+                        if tab == 'song': return [(k, v['ten'], v['ten'] + ' sóng nhạc nhãn dán ' + ' '.join(t for t, m in THE_LOAI_SONG.items() if k in m)) for k, v in KIEU_SONG.items()]
                         if tab == 'hieu_ung': return [(k, v[0], v[0] + ' hiệu ứng ' + NHOM_HIEU_UNG[v[1]] + ' ' + ' '.join(t for t, m in PHAN_LOAI_HIEU_UNG.items() if k in m)) for k, v in HIEU_UNG_VIDEO.items()]
                         return [(k, k, k + ' chuyển tiếp') for k in CHUYEN_TIEP]
 
                     def _dang_chon(tab, ma):
                         if tab in VB_KHOA: return _lop_vb()[VB_KHOA[tab]] == ma
+                        if tab == 'sub': return fx['sub']['kieu'] == ma
                         if tab == 'song': return fx['song'] == ma
                         if tab == 'hieu_ung': return (ma in fx['hu']) if ma else not fx['hu']
                         return sel_hieu_ung.value == ma
@@ -6964,8 +8291,51 @@ def main_page():
                             for _l in list(VB_MUC) + NHOM_VAN_BAN:
                                 vb_el[_l] = ui.label(_l)
                                 vb_el[_l].on('click', lambda l=_l: doi_loai_vb(l))
+                        cot_nd = ui.element('div').classes('w-[112px] shrink-0 max-h-[420px] overflow-y-auto custom-scrollbar flex flex-col flex-nowrap gap-0 pr-1 border-r border-[#334155]')
+                        with cot_nd:
+                            nd_el = {}
+                            for _l in ['Subscribe', 'Sóng nhạc'] + list(THE_LOAI_SONG):
+                                nd_el[_l] = ui.label(_l)
+                                nd_el[_l].on('click', lambda l=_l: doi_loai_nd(l))
                         grid_fx = ui.element('div')
                     lbl_fx = ui.label('').classes('text-[12px] font-semibold text-blue-300 mt-2 leading-snug')
+                    # ---------- Thiết lập nút subscribe ----------
+                    def _ghi_sub(k, v):
+                        fx['sub'][k] = v
+                        if k == 'khi': num_sub_moi.set_visibility(v == 'lap')
+                    pan_sub = ui.column().classes('w-full gap-2 mt-1')
+                    with pan_sub:
+                        with ui.row().classes('w-full gap-2'):
+                            ui.input('Tên kênh (cho kiểu thẻ, băng rôn)', on_change=lambda e: _ghi_sub('kenh', e.value or '')).props('dark outlined dense debounce=300').classes('grow basis-[190px] min-w-0')
+                            ui.select({'en': 'SUBSCRIBE', 'vi': 'ĐĂNG KÝ'}, value='en', label='Chữ trên nút', on_change=lambda e: _ghi_sub('chu', e.value or 'en')).props('dark outlined dense').classes('grow basis-[110px] min-w-0')
+                            ui.select(VB_MAU_CHU, value='', label='Màu nút', on_change=lambda e: _ghi_sub('mau', e.value or '')).props('dark outlined dense').classes('grow basis-[100px] min-w-0')
+                        with ui.row().classes('w-full gap-2'):
+                            ui.select(SUB_KHI, value='lap', label='Hiện lúc nào', on_change=lambda e: _ghi_sub('khi', e.value or 'lap')).props('dark outlined dense').classes('grow basis-[140px] min-w-0')
+                            num_sub_moi = ui.number('Cứ cách (giây)', value=60, min=5, max=7200, step=5, format='%.0f', on_change=lambda e: _ghi_sub('moi', float(e.value)) if e.value else None).props('dark outlined dense').classes('grow basis-[90px] min-w-0')
+                            ui.number('Mỗi lần hiện (giây)', value=5, min=3, max=20, step=1, format='%.0f', on_change=lambda e: _ghi_sub('hien', float(e.value)) if e.value else None).props('dark outlined dense').classes('grow basis-[100px] min-w-0')
+                            num_sub_co = ui.number('Cỡ %', value=30, min=4, max=100, step=2, format='%.0f', on_change=lambda e: _co_sub(e.value)).props('dark outlined dense').classes('grow basis-[70px] min-w-0')
+                        with ui.row().classes('w-full gap-2 items-center flex-nowrap'):
+                            sel_sub_anh = ui.select(SUB_ANH, value='logo', label='Ảnh trong thẻ kênh', on_change=lambda e: _doi_sub_anh(e.value)).props('dark outlined dense').classes('w-[180px] shrink-0')
+                            btn_sub_anh = ui.button('Chọn ảnh', icon='image').props('outline no-caps dense color="primary"').classes('shrink-0 border-[#334155] px-3')
+                            lbl_sub_anh = ui.label('').classes('grow min-w-0 truncate text-[11px] text-slate-400')
+                    def _doi_sub_anh(k):
+                        _ghi_sub('anh_kieu', k or 'logo'); k = fx['sub']['anh_kieu']; p = fx['sub'].get('anh')
+                        btn_sub_anh.set_visibility(k == 'rieng')
+                        lbl_sub_anh.text = {'logo': 'Lấy ảnh ở mục Logo kênh, chưa nạp logo thì hiện chữ cái đầu', 'chu': 'Không dùng ảnh', 'rieng': os.path.basename(p) if p else 'Chưa chọn ảnh'}[k]
+                    async def _chon_sub_anh():
+                        btn_sub_anh.disable()
+                        try:
+                            p = await run.io_bound(get_file_safe_isolated, "Chọn ảnh cho thẻ Subscribe", "*.png *.jpg *.jpeg *.webp", False)
+                            if p: _ghi_sub('anh', p); _doi_sub_anh('rieng')
+                        finally:
+                            btn_sub_anh.enable()
+                            if LAST_DIALOG_ERROR: ui.notify(f'Không mở được hộp thoại chọn file: {LAST_DIALOG_ERROR}', type='negative', position='top', timeout=8000)
+                    btn_sub_anh.on_click(_chon_sub_anh)
+                    _doi_sub_anh('logo')
+                    def _co_sub(v):
+                        k = fx['sub']['kieu']
+                        fx['sub']['co'] = 0 if (not v or not k or float(v) == KIEU_SUB[k][2]) else float(v)      # 0 = cỡ mặc định của từng kiểu
+
                     row_fx_song = ui.row().classes('w-full gap-3 mt-1')
                     with row_fx_song:
                         sel_song_mau = ui.select({k: v[0] for k, v in MAU_SONG.items()}, value='goc', label='Màu sóng nhạc').classes('grow basis-[130px] min-w-0').props('dark outlined dense')
@@ -6974,11 +8344,20 @@ def main_page():
 
                     def _cap_nhat_nhan_fx():
                         tab = fx['tab']
-                        row_fx_song.set_visibility(tab == 'song')
+                        kho = _kho(tab)
+                        row_fx_song.set_visibility(kho == 'song'); pan_sub.set_visibility(kho == 'sub')
+                        so_nd = {'Sóng nhạc': bool(fx['song']), 'Subscribe': bool(fx['sub']['kieu'])}
+                        for l, el in nd_el.items():
+                            el.text = {'Sóng nhạc': 'Tất cả sóng nhạc'}.get(l, l) + (' ✓' if so_nd.get(l, fx['song'] in THE_LOAI_SONG.get(l, ())) else '')
+                            el.classes(replace='w-full px-2 py-[7px] rounded-md cursor-pointer text-[12px] leading-tight ' + ('font-bold text-cyan-300 bg-cyan-500/10' if l == fx['nd_loai'] else ('font-bold text-red-300' if l == 'Subscribe' else 'font-medium text-slate-300') + ' hover:bg-[#1e293b]'))
                         if tab == 'van_ban':
                             v = _lop_vb()
                             lbl_fx.text = (f"Chữ {fx['vb_i'] + 1}: {MAU_VAN_BAN[v['mau_chu']]['ten']} • Vào: {VB_VAO[v['vao']]} • Lặp: {VB_LAP[v['lap']]} • Ra: {VB_RA[v['ra']]}" if v['chu'].strip() else 'Lớp này chưa có chữ nên sẽ không hiện')
                             lbl_fx_ghi_chu.text = 'Thêm được tối đa 4 lớp chữ, mỗi lớp có mẫu, hiệu ứng và vị trí riêng. Kéo chấm "Chữ 1", "Chữ 2"... trên khung xem trước để dời chỗ. Có Intro/Outro thì chữ chỉ hiện sau khi hết Intro và ẩn trước Outro. Khi có chữ, bước cuối phải dựng lại cả video nên lâu hơn.'
+                        elif kho == 'sub':
+                            lbl_fx.text = f"Đang dùng: {KIEU_SUB[fx['sub']['kieu']][0]}" if fx['sub']['kieu'] else 'Chưa dùng nút subscribe nào'
+                            lbl_fx_ghi_chu.text = ('Dùng cùng lúc với sóng nhạc được. Lần đầu hiện sau 3 giây, có Intro thì tính từ lúc hết Intro. Hai kiểu thẻ kênh có ảnh tròn, chọn ở ô "Ảnh trong thẻ kênh". '
+                                                   'Kéo chấm "Sub" trên khung xem trước để dời chỗ. Khi bật, bước cuối phải dựng lại cả video nên lâu hơn.')
                         elif tab == 'song':
                             lbl_fx.text = f"Đang dùng: {KIEU_SONG[fx['song']]['ten']}" if fx['song'] else 'Chưa dùng nhãn dán nào'
                             lbl_fx_ghi_chu.text = ('Có Intro/Outro thì sóng chỉ hiện sau khi hết Intro và ẩn trước Outro. Sóng nhảy theo đúng bài nhạc của từng video; loại có trình phát tự hiện tên bài và tiến độ. Kéo chấm "Sóng" trên khung xem trước để dời chỗ. '
@@ -6998,11 +8377,12 @@ def main_page():
                             el.classes(replace='flex-1 basis-0 min-w-0 flex flex-col items-center gap-1 py-2 rounded-xl cursor-pointer border transition-all ' +
                                        ('border-blue-400 bg-blue-500/10 text-blue-300' if t == tab else 'border-[#334155] bg-[#0f172a] text-slate-400 hover:border-slate-500'))
                         tim = _khong_dau(inp_fx_tim.value)
-                        co_cot = (tab in ('hieu_ung', 'van_ban'))          # cột phân loại kiểu CapCut
-                        cot_loai.set_visibility(tab == 'hieu_ung'); cot_vb.set_visibility(tab == 'van_ban'); pan_vb.set_visibility(tab == 'van_ban')
+                        co_cot = True          # cột phân loại kiểu CapCut
+                        cot_nd.set_visibility(tab == 'song'); cot_loai.set_visibility(tab == 'hieu_ung'); cot_vb.set_visibility(tab == 'van_ban'); pan_vb.set_visibility(tab == 'van_ban')
                         for l, el in vb_el.items():
                             el.classes(replace='w-full px-2 py-[7px] rounded-md cursor-pointer text-[12px] leading-tight ' + ('font-bold text-cyan-300 bg-cyan-500/10' if l == fx['vb_loai'] else ('font-bold text-amber-300 hover:bg-[#1e293b]' if l in VB_MUC else 'font-medium text-slate-300 hover:bg-[#1e293b]')))
                         grid_fx.classes(replace='grow min-w-0 grid gap-2 overflow-y-auto pr-1 custom-scrollbar ' + ('grid-cols-2 sm:grid-cols-3 max-h-[420px]' if co_cot else 'grid-cols-3 sm:grid-cols-4 max-h-[380px]'))
+                        if tab == 'chuyen': grid_fx.classes(replace='grow min-w-0 grid gap-2 overflow-y-auto pr-1 custom-scrollbar grid-cols-3 sm:grid-cols-4 max-h-[380px]')
                         for l, el in loai_el.items():
                             so = sum(1 for m in fx['hu'] if m in PHAN_LOAI_HIEU_UNG.get(l, ()))
                             el.text = f'{l} ({so})' if so else l
@@ -7012,11 +8392,17 @@ def main_page():
                         if kho == 'vb_mau' and not tim and fx['vb_loai'] != 'Tất cả mẫu': ds = [(m, t_) for m, t_ in ds if MAU_VAN_BAN[m]['nhom'] == fx['vb_loai']]
                         if tab == 'hieu_ung' and not tim and fx['loai'] != 'Tất cả':      # đang gõ tìm kiếm thì tìm trong mọi nhóm
                             ten_hu = dict(ds); ds = [(m, ten_hu[m]) for m in PHAN_LOAI_HIEU_UNG[fx['loai']]]
+                        if kho == 'song' and not tim and fx['nd_loai'] in THE_LOAI_SONG:
+                            ten_s = dict(ds); ds = [(m, ten_s[m]) for m in THE_LOAI_SONG[fx['nd_loai']]]
                         if tab in ('song', 'hieu_ung') and not tim: ds.insert(0, (None, 'Không dùng'))
+                        if tab == 'song' and tim:      # gõ tìm thì tìm trong cả sóng nhạc lẫn subscribe
+                            ds = [(ma, ten) for k_ in ('song', 'sub') for ma, ten, khoa in _ds_fx(k_) if tim in _khong_dau(khoa)]
                         grid_fx.clear(); fx['img'] = {}
+                        kho_goc = kho
                         with grid_fx:
                             if not ds: ui.label('Không tìm thấy mục nào.').classes('text-[12px] text-slate-400')
                             for ma, ten in ds:
+                                kho = ('sub' if ma in KIEU_SUB else 'song') if (tab == 'song' and ma) else kho_goc
                                 act = _dang_chon(kho, ma)
                                 with ui.element('div').classes('cursor-pointer rounded-lg p-1 border transition-all ' + ('border-blue-400 bg-blue-500/10' if act else 'border-[#334155] bg-[#0f172a] hover:border-slate-500')) as card:
                                     if ma is None:
@@ -7039,7 +8425,13 @@ def main_page():
                             if not _lop_vb()['chu'].strip():      # chưa gõ chữ thì đặt chữ mẫu để thấy ngay
                                 _lop_vb()['chu'] = 'Nhập chữ của bạn'
                                 ve_vb()
+                        elif tab == 'sub':
+                            fx['nd_loai'] = 'Subscribe'
+                            fx['sub']['kieu'] = None if fx['sub']['kieu'] == ma else ma
+                            fx['sub']['co'] = 0
+                            if fx['sub']['kieu']: num_sub_co.value = KIEU_SUB[ma][2]
                         elif tab == 'song':
+                            if fx['nd_loai'] == 'Subscribe': fx['nd_loai'] = 'Sóng nhạc'
                             fx['song'] = None if fx['song'] == ma else ma
                             bc_state['song_size'] = None
                             if fx['song']: n_song.value = KIEU_SONG[fx['song']]['rong']
@@ -7064,6 +8456,7 @@ def main_page():
                                 return list(ex.map(lambda m: tao_thumb_dong(tab, m), ds))
                         while cho:
                             if tab == 'hieu_ung': cho.sort(key=lambda m: m not in PHAN_LOAI_HIEU_UNG.get(fx['loai'], ()))      # nhóm đang mở thì dựng ảnh trước
+                            if tab == 'song': cho.sort(key=lambda m: m not in THE_LOAI_SONG.get(fx['nd_loai'], ()))
                             dot, cho = cho[:6], cho[6:]
                             try: kq = await run.io_bound(_dot, dot)
                             except Exception as e:
@@ -7073,6 +8466,12 @@ def main_page():
                                 fx['url'][(tab, ma)] = url
                                 im = fx['img'].get((tab, ma))
                                 if im is not None: _gan_anh(im, url)
+
+                    async def doi_loai_nd(l):
+                        fx['nd_loai'] = l
+                        if inp_fx_tim.value: inp_fx_tim.value = ''
+                        ve_fx()
+                        await nap_anh_fx(_kho('song'))
 
                     async def doi_loai_vb(l):
                         fx['vb_loai'] = l
@@ -7098,6 +8497,7 @@ def main_page():
                     ve_vb()
                     ve_fx()
                     ui.timer(2.0, lambda: nap_anh_fx('song'), once=True)
+                    ui.timer(25.0, lambda: nap_anh_fx('sub'), once=True)
 
                 with ui.card().classes('w-full p-5 pro-card'):
                     tieu_de_buoc(4, 'Thông số render', 'Chuyển cảnh, tốc độ, chất lượng và độ dài video')
@@ -7401,7 +8801,7 @@ def main_page():
                                 "che_do_nhac": che_do_nhac_dung,
                                 "chat_luong": sel_chat_luong.value,
                                 "cfg_loi": dict(cfg_loi) if cfg_loi else None,
-                                "cfg_song": lay_cfg_song(), "hieu_ung_video": chot_hieu_ung(fx['hu']), "van_ban": vb_co_chu(fx['vb']),
+                                "cfg_song": lay_cfg_song(), "hieu_ung_video": chot_hieu_ung(fx['hu']), "van_ban": vb_co_chu(fx['vb']), "sub": sub_co(fx['sub']),
                                 "trang_thai": "Chờ xử lý", "color": "slate-400", "progress": 0
                             }
                             ap_bc_vao_du_an(du_an)
@@ -7460,7 +8860,7 @@ def main_page():
                         n_song = ui.number('Cỡ sóng %', value=50, min=5, max=100, step=2, format='%.0f', on_change=_doi_song).props('dark outlined dense').classes('grow basis-0 min-w-0')
                         sel_co_chu_loi.on_value_change(lambda e: setattr(n_chu, 'value', float(e.value)))
                         num_logo_size.on_value_change(lambda e: setattr(n_logo, 'value', int(e.value or 12)))
-                    ui.label('KÉO THẢ chấm "Chữ", "Sóng", "Lời", "Logo", "Khung" trên video xem trước để đổi vị trí; gõ số vào các ô Cỡ để chỉnh kích thước chính xác. Intro/Outro không bị đè khung và logo.').classes('text-[11px] text-slate-500 leading-snug')
+                    ui.label('KÉO THẢ chấm "Sub", "Chữ", "Sóng", "Lời", "Logo", "Khung" trên video xem trước để đổi vị trí; gõ số vào các ô Cỡ để chỉnh kích thước chính xác. Intro/Outro không bị đè khung và logo.').classes('text-[11px] text-slate-500 leading-snug')
 
                     pv_state = {'done': None, 'pending': None, 'busy': False, 'ds_khung': None}
 
@@ -7484,6 +8884,10 @@ def main_page():
                                 return
                             tgt = d.setdefault('bc_state', bc_mac_dinh())
                         try:
+                            if k == 'sub':
+                                v_ = fx['sub'] if d is None else d.get('sub')
+                                if v_: v_['x'], v_['y'] = round(float(a['x']), 1), round(float(a['y']), 1)
+                                return
                             if str(k).startswith('vb'):
                                 v_ = (fx['vb'] if d is None else d.get('van_ban') or [])[int(str(k)[2:])]
                                 v_['x'], v_['y'] = round(float(a['x']), 1), round(float(a['y']), 1)
@@ -7511,6 +8915,7 @@ def main_page():
                         bc_state.update(bc_mac_dinh())
                         n_chu.value = float(sel_co_chu_loi.value); n_khung.value = 100
                         if fx['song']: n_song.value = KIEU_SONG[fx['song']]['rong']
+                        fx['sub']['x'], fx['sub']['y'] = sub_mac_dinh()['x'], sub_mac_dinh()['y']
                         for i_, v_ in enumerate(fx['vb']): v_['x'], v_['y'] = vb_mac_dinh(i_)['x'], vb_mac_dinh(i_)['y']
                         ui.notify('Đã đặt lại vị trí lời / logo / khung về mặc định.', type='info', position='top')
                     btn_pv_reset.on_click(dat_lai_bo_cuc)
@@ -7518,7 +8923,7 @@ def main_page():
                     def _pv_handles():
                         return tinh_handles(bc_state, sel_vi_tri_loi.value, float(sel_co_chu_loi.value), bool(sw_loi.value),
                                             app_state.get('file_logo', ''), app_state.get('logo_pos', 'tr'), app_state.get('logo_size', 12),
-                                            sel_pv_khung.value not in (None, '__none__'), fx['song'], fx['vb'])
+                                            sel_pv_khung.value not in (None, '__none__'), fx['song'], fx['vb'], fx['sub'])
 
                     def _pv_cap_nhat_ds_khung():
                         ds = list(app_state.get('ds_khung', []))
@@ -7553,9 +8958,10 @@ def main_page():
                         cfg_s, hu = lay_cfg_song(), list(fx['hu'])
                         vb = vb_co_chu(fx['vb'])
                         nhac = _nhac_xem_thu(app_state) if (cfg_s or hu or vb) else ''
-                        sig = (repr(vb), repr(cfg_s), repr(hu), nhac, repr(sorted(cfg.items(), key=lambda kv: str(kv[0]))) if cfg else '', text, vpath, repr(khung),
+                        sb = sub_co(fx['sub'])
+                        sig = (repr(sb), repr(vb), repr(cfg_s), repr(hu), nhac, repr(sorted(cfg.items(), key=lambda kv: str(kv[0]))) if cfg else '', text, vpath, repr(khung),
                                app_state.get('file_logo', ''), app_state.get('logo_pos', 'tr'), app_state.get('logo_size', 12), repr(sorted(bc.items())))
-                        return sig, (cfg, text, vpath, khung, app_state.get('file_logo', ''), app_state.get('logo_pos', 'tr'), app_state.get('logo_size', 12), bc, 'pv', cfg_s, hu, nhac, vb)
+                        return sig, (cfg, text, vpath, khung, app_state.get('file_logo', ''), app_state.get('logo_pos', 'tr'), app_state.get('logo_size', 12), bc, 'pv', cfg_s, hu, nhac, vb, sb)
 
                     async def _pv_tick():
                         if pv_state['busy']: return
@@ -7618,7 +9024,7 @@ def main_page():
                 ui_elements = {}
 
                 def _phu_de(d):
-                    return (f"Thời lượng: {d['target_seconds']//60} phút {d['target_seconds']%60:02d}s • Cân bằng phần cứng{' • Có lyric' if d.get('cfg_loi') else ''}{(' • Khung: ' + (mo_ta_lich_khung(d['khung_lich']) if d.get('khung_lich') else os.path.basename(d['file_khung']))) if (d.get('khung_lich') or d.get('file_khung')) else ''}{' • Có logo' if d.get('file_logo') else ''}{(' • Chữ: ' + vb_ten_ngan(d['van_ban'])) if d.get('van_ban') else ''}{(' • Sóng: ' + KIEU_SONG[d['cfg_song']['kieu']]['ten']) if d.get('cfg_song') else ''}{(' • Hiệu ứng: ' + ', '.join(HIEU_UNG_VIDEO[m][0] for m in d['hieu_ung_video'])) if d.get('hieu_ung_video') else ''}{(' • Intro: ' + os.path.basename(d['file_intro'])) if d.get('file_intro') else ''}")
+                    return (f"Thời lượng: {d['target_seconds']//60} phút {d['target_seconds']%60:02d}s • Cân bằng phần cứng{' • Có lyric' if d.get('cfg_loi') else ''}{(' • Khung: ' + (mo_ta_lich_khung(d['khung_lich']) if d.get('khung_lich') else os.path.basename(d['file_khung']))) if (d.get('khung_lich') or d.get('file_khung')) else ''}{' • Có logo' if d.get('file_logo') else ''}{(' • Sub: ' + KIEU_SUB[d['sub']['kieu']][0]) if d.get('sub') else ''}{(' • Chữ: ' + vb_ten_ngan(d['van_ban'])) if d.get('van_ban') else ''}{(' • Sóng: ' + KIEU_SONG[d['cfg_song']['kieu']]['ten']) if d.get('cfg_song') else ''}{(' • Hiệu ứng: ' + ', '.join(HIEU_UNG_VIDEO[m][0] for m in d['hieu_ung_video'])) if d.get('hieu_ung_video') else ''}{(' • Intro: ' + os.path.basename(d['file_intro'])) if d.get('file_intro') else ''}")
 
                 def dung_pane_hang_doi(i, d):
                     """Ô xem trước riêng của 1 video trong hàng đợi: kéo thả lời / logo / khung, kéo chấm vuông để đổi cỡ."""
@@ -7672,7 +9078,7 @@ def main_page():
                     def _handles_q():
                         cfg = d.get('cfg_loi') or {}
                         return tinh_handles(d['bc_state'], cfg.get('vi_tri', 'duoi'), cfg.get('co_chu', 6.0), bool(cfg),
-                                            d.get('file_logo', ''), d.get('logo_pos', 'tr'), d.get('logo_size', 12), bool(d.get('file_khung') or d.get('khung_lich')), (d.get('cfg_song') or {}).get('kieu'), d.get('van_ban'))
+                                            d.get('file_logo', ''), d.get('logo_pos', 'tr'), d.get('logo_size', 12), bool(d.get('file_khung') or d.get('khung_lich')), (d.get('cfg_song') or {}).get('kieu'), d.get('van_ban'), d.get('sub'))
 
                     async def tick_q():
                         if ps['busy']: return
@@ -7687,7 +9093,8 @@ def main_page():
                             cfg_s, hu = d.get('cfg_song'), list(d.get('hieu_ung_video') or [])
                             vb = vb_co_chu(d.get('van_ban'))
                             nhac = _nhac_xem_thu(d) if (cfg_s or hu or vb) else ''
-                            sig = (repr(vb), repr(cfg_s), repr(hu), repr(sorted(cfg.items(), key=lambda kv: str(kv[0]))) if cfg else '', text, vpath, repr(khung), d.get('file_logo', ''),
+                            sb = sub_co(d.get('sub'))
+                            sig = (repr(sb), repr(vb), repr(cfg_s), repr(hu), repr(sorted(cfg.items(), key=lambda kv: str(kv[0]))) if cfg else '', text, vpath, repr(khung), d.get('file_logo', ''),
                                    d.get('logo_pos', 'tr'), d.get('logo_size', 12), repr(sorted(bc.items())))
                         except Exception:
                             return
@@ -7698,7 +9105,7 @@ def main_page():
                         ps['busy'] = True
                         lbl_q.text = 'Đang cập nhật xem trước...'
                         try:
-                            ok, kq, loai = await run.io_bound(tao_preview_tong, cfg, text, vpath, khung, d.get('file_logo', ''), d.get('logo_pos', 'tr'), d.get('logo_size', 12), bc, pid, cfg_s, hu, nhac, vb)
+                            ok, kq, loai = await run.io_bound(tao_preview_tong, cfg, text, vpath, khung, d.get('file_logo', ''), d.get('logo_pos', 'tr'), d.get('logo_size', 12), bc, pid, cfg_s, hu, nhac, vb, sb)
                         except Exception as e:
                             ok, kq, loai = False, str(e)[:200], ''
                         finally:
@@ -7850,7 +9257,7 @@ def main_page():
                                     file_khung=du_an.get("file_khung", ""), che_do_video=du_an.get("che_do_video", "gop"),
                                     cfg_loi=du_an.get("cfg_loi"), ds_nhac_chuan=du_an.get("ds_nhac_chuan", []),
                                     file_logo=du_an.get("file_logo", ""), logo_pos=du_an.get("logo_pos", "tr"), logo_size=du_an.get("logo_size", 12), bo_cuc=du_an.get("bo_cuc"),
-                                    cfg_song=du_an.get("cfg_song"), hieu_ung_video=du_an.get("hieu_ung_video"), van_ban=du_an.get("van_ban"), khung_lich=du_an.get("khung_lich")
+                                    cfg_song=du_an.get("cfg_song"), hieu_ung_video=du_an.get("hieu_ung_video"), van_ban=du_an.get("van_ban"), khung_lich=du_an.get("khung_lich"), cfg_sub=du_an.get("sub")
                                 )
                                 futures.append(future)
                             
