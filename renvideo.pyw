@@ -983,7 +983,7 @@ def _nhan_dien_whisper(song_path, ngon_ngu, model_size, nhan, on_pct=None, task=
             _thay = _ai_co_gpu(); _GPU_AI['ok'] = False
             if not isinstance(_e, _KhoiThuCard): _GPU_AI['ly_do'] = _ly_do_card(_e)
             print(f"🖥️ [{nhan}] AI chưa chạy được bằng card: {_GPU_AI['ly_do']}")
-            print(f"ℹ️ [{nhan}] Không dùng được GPU cho Whisper ({str(_e)[:120]})" + (" -> DỪNG vì đang bật 'Ép chạy GPU'" if ep_gpu else " -> chạy bằng CPU (large-v3 sẽ khá chậm)"))
+            print(f"ℹ️ [{nhan}] Không dùng được GPU cho Whisper ({str(_e)[:400]})" + (" -> chuyển sang CPU" if ep_gpu else " -> chạy bằng CPU (large-v3 sẽ khá chậm)"))
             model = None
         if model is None and ep_gpu:
             raise RuntimeError(f"Đang bật ÉP GPU nhưng không dùng được: {_GPU_AI['ly_do'][:200]}. "
@@ -1319,7 +1319,19 @@ def _xoa_loi_cu_cua_app(song_path, suffixes, cfg, nhan):
 
 def _goi_whisper(song_path, cfg, ngon_ngu, nhan, on_pct, task, tt=None):
     _VAD_LAST.pop('sp', None)
-    if task == 'transcribe' and not cfg.get('ep_gpu') and not _ai_co_gpu():
+    if cfg.get('ep_gpu'):      # ưu tiên card, nhưng card không dùng được (thiếu thư viện, đang tải, hết bộ nhớ...) thì vẫn PHẢI có lời: nghe bằng CPU
+        thuong = dict(cfg, ep_gpu=False, engine='faster')
+        if cfg.get('engine') != 'openai' and not _ai_co_gpu():
+            print(f"🖥️ [{nhan}] Đang bật 'Ưu tiên card' nhưng card chưa dùng được ({_GPU_AI['ly_do']}) -> bài này nghe bằng CPU để vẫn có lời.")
+            return _goi_whisper(song_path, thuong, ngon_ngu, nhan, on_pct, task, tt)
+        try: return _goi_whisper(song_path, dict(cfg, ep_gpu=False, _ep=True), ngon_ngu, nhan, on_pct, task, tt)
+        except Exception as e:
+            if not re.search(r'ÉP GPU|CUDA|memory|cublas|cudnn|whisper', str(e), re.I): raise
+            _GPU_AI['ok'] = False; _GPU_AI['ly_do'] = _GPU_AI['ly_do'] or _ly_do_card(e)
+            for k in [k for k in _WHISPER_MODELS if k.startswith('faster:')]: _WHISPER_MODELS.pop(k, None)
+            print(f"🖥️ [{nhan}] Card lỗi: {str(e)[:400]}\n   -> bài này nghe bằng CPU để vẫn có lời.")
+            return _goi_whisper(song_path, thuong, ngon_ngu, nhan, on_pct, task, tt)
+    if task == 'transcribe' and not cfg.get('_ep') and not cfg.get('ep_gpu') and not _ai_co_gpu():
         try: co = _loi_san_theo_gio(song_path, cfg, nhan)
         except Exception as e: co = None; print(f"ℹ️ [{nhan}] Bỏ qua lời có sẵn: {str(e)[:120]}")
         if co: return co
@@ -1328,10 +1340,10 @@ def _goi_whisper(song_path, cfg, ngon_ngu, nhan, on_pct, task, tt=None):
             try: return _goi_whisper(song_path, dict(cfg, model='large-v3-turbo', cpu_nhanh=False), ngon_ngu, nhan, on_pct, task, tt)
             except Exception as e: print(f"ℹ️ [{nhan}] Không dùng được large-v3-turbo ({str(e)[:100]}) -> dùng {cfg.get('model', 'large-v3')}, sẽ lâu hơn nhiều.")
     ham = _nhan_dien_openai_whisper if cfg.get('engine') == 'openai' else _nhan_dien_whisper
-    try: lines = ham(song_path, ngon_ngu, cfg.get('model', 'large-v3'), nhan, on_pct, task=task, ep_gpu=bool(cfg.get('ep_gpu')), tt=tt)
+    try: lines = ham(song_path, ngon_ngu, cfg.get('model', 'large-v3'), nhan, on_pct, task=task, ep_gpu=bool(cfg.get('_ep')), tt=tt)
     except _DoiCachCPU: return _goi_whisper(song_path, cfg, ngon_ngu, nhan, on_pct, task, tt)      # lần này đã biết card không chạy được
     except RuntimeError as e:
-        if not (re.search(r'out of memory|CUDA', str(e), re.I) and _GPU_AI['ok'] and not cfg.get('ep_gpu') and cfg.get('engine') != 'openai'): raise
+        if not (re.search(r'out of memory|CUDA', str(e), re.I) and _GPU_AI['ok'] and not cfg.get('_ep') and cfg.get('engine') != 'openai'): raise
         _GPU_AI['ok'] = False; _GPU_AI['ly_do'] = _ly_do_card(e)      # hết bộ nhớ card giữa bài -> làm lại bài này bằng CPU chứ không bỏ lời
         for k in [k for k in _WHISPER_MODELS if k.startswith('faster:')]: _WHISPER_MODELS.pop(k, None)
         print(f"🖥️ [{nhan}] Card lỗi giữa bài: {_GPU_AI['ly_do']}. Làm lại bài này bằng CPU.")
@@ -2891,7 +2903,7 @@ def tao_loi_cho_du_an(ds_bai, cfg, w, h, ass_path, nhan, on_status=None):
                 cache_loi[song] = lay_loi_cho_bai(song, cfg, nhan, _pct)
             except Exception as e:
                 print(f"⚠️ [{nhan}] Không lấy được lời bài '{os.path.basename(song)}': {str(e)[:200]}")
-                _LOI_LY_DO['v'] = str(e)[:80]
+                _LOI_LY_DO['v'] = str(e)[:400]
                 cache_loi[song] = None
             moi_xong += 1
         lines = cache_loi[song]
@@ -3019,6 +3031,8 @@ def _ghep_song_song(base, dong, cuoi_fc, f_loop, f_nhac, cwd, out_abs, chat_luon
                 if duoi[j:j + 2] == ['-f', 'rawvideo']:
                     i_ten = duoi.index('-i', j) + 1; ten = duoi[i_ten]
                     vao += (["-itsoffset", f"{S:.6f}"] if ten == 'pipe:0' else ["-ss", f"{S:.6f}", "-itsoffset", f"{S:.6f}"]) + duoi[j:i_ten + 1]; j = i_ten + 1
+                elif duoi[j] == '-stream_loop':
+                    L_ = int(re.search(r'_lap(\d+)\.\w+$', duoi[duoi.index('-i', j) + 1]).group(1)) / 1e6; vao += ["-itsoffset", f"{int(S / L_ + 1e-6) * L_:.6f}", duoi[j]]; j += 1
                 else: vao.append(duoi[j]); j += 1
             fc = f"[0:v]fps={fps}:start_time=0,settb=1/{fps},setpts=N+{i0}[goc];" + ";".join(x.replace('[0:v]', '[goc]') for x in dong + [cuoi_fc.replace('[outv]', ',setpts=PTS-STARTPTS[outv]')])
             f_ra = os.path.join(tam, f'k{k:03d}.mp4')
@@ -3096,7 +3110,7 @@ def _ghep_song_song(base, dong, cuoi_fc, f_loop, f_nhac, cwd, out_abs, chat_luon
         shutil.rmtree(tam, ignore_errors=True)
         with _KHOA_GHEP: _SO_DANG_GHEP[0] -= 1
 
-def ghep_loi_vao_video(f_loop, f_nhac, f_ass, thu_muc_tam, output_path, chat_luong, flags, tong_dur, on_pct, nhan, font='', song=None, nhip=None, so_khung=0, kich_thuoc=(0, 0), fps_song=30, van_ban=None, khung=None, chan_loi=None, sub=None, fps_ra=0):
+def ghep_loi_vao_video(f_loop, f_nhac, f_ass, thu_muc_tam, output_path, chat_luong, flags, tong_dur, on_pct, nhan, font='', song=None, nhip=None, so_khung=0, kich_thuoc=(0, 0), fps_song=30, van_ban=None, khung=None, chan_loi=None, sub=None, fps_ra=0, trang_tri=None):
     """Dựng lại video cuối: lớp sáng theo nhịp -> sóng nhạc -> lời bài hát (ưu tiên GPU NVENC, lỗi thì CPU). on_pct(nhãn, %). Trả về True nếu xong.
     f_ass = '' -> không có lời. song = NguonSong (hoặc None). nhip = danh sách từ lop_nhip()."""
     cwd = os.path.abspath(thu_muc_tam)
@@ -3121,6 +3135,9 @@ def ghep_loi_vao_video(f_loop, f_nhac, f_ass, thu_muc_tam, output_path, chat_luo
     if sub:
         d2, inp, lb = loc_sub(sub, lb, idx)
         dong.append(d2); base += inp; idx += 1
+    if trang_tri:
+        d2, inp, lb, so_ = loc_tt(trang_tri, lb, idx)
+        dong.append(d2); base += inp; idx += so_
     def _fc(dung_font):
         thu_muc_font = fd if dung_font else ''
         # ffmpeg chạy trong thư mục tạm -> tên file .ass tương đối, không dính dấu ':' của ổ đĩa
@@ -3137,7 +3154,7 @@ def ghep_loi_vao_video(f_loop, f_nhac, f_ass, thu_muc_tam, output_path, chat_luo
            ("CPU (libx264)", True, x264)]
     if co_fd:
         thu.append(("CPU (không chỉ định thư mục font)", False, x264))
-    viec = " + ".join([t for t, c in (("khung", khung), ("hiệu ứng nhịp", nhip), ("sóng nhạc", song), ("subscribe", sub), ("văn bản", van_ban), ("lời", f_ass)) if c])
+    viec = " + ".join([t for t, c in (("khung", khung), ("hiệu ứng nhịp", nhip), ("sóng nhạc", song), ("subscribe", sub), ("trang trí", trang_tri), ("văn bản", van_ban), ("lời", f_ass)) if c])
     if fps_ra:
         try:
             if os.path.exists(out_abs): os.remove(out_abs)
@@ -3233,7 +3250,7 @@ def vb_mac_dinh(i=0):
 
 def vb_co_chu(ds):
     """Chỉ giữ các lớp có chữ."""
-    return [dict(v) for v in (ds or []) if (v.get('chu') or '').strip()]
+    return [{**v, '_k': i} for i, v in enumerate(ds or []) if (v.get('chu') or '').strip()]
 
 def vb_ten_ngan(ds):
     t = ' / '.join(' '.join(v['chu'].split()) for v in ds)
@@ -4063,6 +4080,46 @@ THE_LOAI_SONG = {
     'Now Playing': ['now_thanh', 'now_dam', 'now_vien', 'now_doc', 'bien_go', 'dia_45', 'dia_phat', 'the_kinh', 'the_trang', 'the_hong', 'the_xanh', 'the_vang', 'the_go', 'the_kem', 'vong_tiendo', 'cassette', 'nut_led', 'nut_cot', 'nut_song', 'nut_tim', 'nut_toigian'],
 }
 
+# ---------- Sóng kiểu cổ + nhiều loại khác (9.9) ----------
+_KC, _NAU = ['#FDE68A', '#D69E2E', '#FDE68A'], (74, 42, 22, 255)
+KIEU_SONG.update({
+    'tivi_co': _s('Tivi cổ ăng-ten', 've', ['#7CFFB2', '#FDE68A', '#FF8A5B'], .80, 28, 56), 'bang_coi': _s('Máy băng cối', 've', ['#FFB347', '#FF6A00'], .62, 34, 62), 'cuon_phim': _s('Cuộn phim nhựa', 've', ['#FFE9B8', '#F59E0B', '#C2410C'], .22, 78, 82),
+    'may_chieu': _s('Máy chiếu phim', 've', ['#FFF3C4', '#F59E0B'], .46, 48, 66), 'may_chu': _s('Máy đánh chữ', 've', ['#7F1D1D', '#B45309'], .80, 30, 56), 'den_dien_tu': _s('Ampli đèn điện tử', 've', ['#FFE08A', '#FF7A18'], .46, 46, 72),
+    'hien_song': _s('Máy hiện sóng cổ', 've', ['#4ADE80', '#BBF7D0'], .62, 34, 60), 'nha_hat': _s('Biển rạp hát bóng đèn', 've', ['#FFD84D', '#FF5A36'], .46, 44, 34), 'mam_dia': _s('Mâm đĩa than cần gạt', 've', ['#F59E0B', '#E4572E'], .72, 32, 58),
+    'art_deco': _s('Quạt Art Deco vàng', 've', _KC, .56, 40, 66), 'hoa_van': _s('Hoa văn cổ mạ vàng', 've', _KC, .26, 62, 78), 'dong_ho': _s('Đồng hồ quả quýt', 've', _KC, 1.22, 19, 50), 'phong_cam': _s('Đàn phong cầm', 've', ['#FCA5A5', '#B91C1C'], .56, 36, 64),
+    've_nhac': _s('Vé ca nhạc xưa', 've', ['#7F1D1D', '#C2410C'], .40, 46, 74), 'xe_co': _s('Xe hơi cổ', 've', ['#38BDF8', '#0E7490'], .42, 48, 74), 'tau_lua': _s('Tàu hơi nước', 've', ['#F87171', '#F59E0B', '#34D399', '#38BDF8'], .30, 66, 78),
+    'quat_giay': _s('Quạt giấy xòe', 've', ['#FDE6B0', '#E4572E', '#7F1D1D'], .58, 38, 66), 'dan_hac': _s('Đàn hạc', 've', _KC, 1.12, 20, 52), 'den_dau': _s('Đèn dầu hoài cổ', 've', ['#FFF3B0', '#FFB000', '#FF5A00'], 1.50, 14, 50), 'bang_lat': _s('Bảng lật nhà ga', 've', ['#FDE68A', '#FFFFFF'], .40, 46, 74),
+    'trong': _s('Dàn trống', 've', ['#EF4444', '#FDE68A'], .60, 38, 64), 'canh_buom': _s('Cánh bướm', 've', ['#FDE68A', '#F472B6', '#7C3AED'], .80, 30, 52), 'phao_hoa': _s('Pháo hoa', 've', ['#FFD400', '#FF2D78', '#22D3EE', '#A3E635'], .60, 44, 42), 'thien_ha': _s('Thiên hà xoáy', 've', ['#FFFFFF', '#A78BFA', '#38BDF8'], .80, 34, 50),
+    'cuc_quang': _s('Màn cực quang', 've', ['#34D399', '#22D3EE', '#A78BFA'], .34, 80, 30), 'hang_ngoc': _s('Hàng kim cương', 've', ['#E0F2FE', '#38BDF8', '#E0F2FE'], .22, 58, 78), 'xoan_tron': _s('Xoắn ốc tia màu', 've', ['#FDE68A', '#FB7185', '#8B5CF6'], 1, 24, 48), 'khoi_xep': _s('Khối xếp có đỉnh rơi', 've', ['#22C55E', '#FACC15', '#EF4444'], .32, 48, 76),
+    'gon_nuoc': _s('Gợn nước', 've', ['#E0F2FE', '#38BDF8'], .42, 50, 72), 'bong_bay': _s('Bóng bay', 've', ['#F87171', '#FACC15', '#4ADE80', '#60A5FA', '#F472B6'], .40, 56, 66), 'hoa_dao': _s('Cành hoa đào', 've', ['#FFE4EF', '#FB7185'], .36, 56, 72), 'vuong_mien': _s('Vương miện', 've', _KC, .66, 28, 60),
+    'canh_chim': _s('Đôi cánh ánh sáng', 've', ['#FFFFFF', '#BAE6FD', '#60A5FA'], .50, 50, 54), 'cau_vong': _s('Vòm cầu vồng', 've', ['#EF4444', '#F59E0B', '#FACC15', '#22C55E', '#3B82F6', '#8B5CF6'], .54, 40, 64), 'mua_sao': _s('Mưa sao băng', 've', ['#FFFFFF', '#93C5FD'], .44, 62, 34), 'phi_tieu': _s('Sóng mũi tên', 've', ['#22D3EE', '#A3E635'], .22, 58, 78),
+})
+_co = ['tivi_co', 'bang_coi', 'cuon_phim', 'may_chieu', 'may_chu', 'den_dien_tu', 'hien_song', 'nha_hat', 'mam_dia', 'art_deco', 'hoa_van', 'dong_ho', 'phong_cam', 've_nhac', 'xe_co', 'tau_lua', 'quat_giay', 'dan_hac', 'den_dau', 'bang_lat']
+THE_LOAI_SONG = {'Kiểu cổ': _co + ['radio_go', 'may_hat', 'jukebox', 'dia_45', 'soc_retro', 'mic_co', 'the_kem', 'the_go', 'cassette', 'kim_vu', 'dia_vang'], **THE_LOAI_SONG}
+for _l, _ds in {'Oldies': ['tivi_co', 'bang_coi', 'mam_dia', 'nha_hat', 'den_dien_tu', 'xe_co', 've_nhac', 'cuon_phim'], 'Soft rock': ['den_dien_tu', 'trong', 'mam_dia', 'bang_coi'], 'Love song': ['hoa_dao', 'canh_buom', 'bong_bay', 'den_dau', 'hang_ngoc'], 'Country': ['tau_lua', 'xe_co', 'phong_cam', 'den_dau'],
+                  'Acoustic': ['dan_hac', 'hoa_dao', 'phong_cam'], 'Jazz & Blues': ['art_deco', 'den_dien_tu', 'mam_dia', 'nha_hat', 'trong'], 'Pop': ['cau_vong', 'bong_bay', 'phao_hoa', 'khoi_xep', 'phi_tieu', 'vuong_mien'], 'Rock & Metal': ['trong', 'canh_chim'], 'EDM & Dance': ['phao_hoa', 'thien_ha', 'xoan_tron', 'cuc_quang', 'phi_tieu', 'khoi_xep'],
+                  'Hip hop & Rap': ['vuong_mien', 'khoi_xep', 'hang_ngoc'], 'Lofi & Chill': ['tivi_co', 'mua_sao', 'cuc_quang', 'gon_nuoc'], 'Piano & Cổ điển': ['hoa_van', 'dan_hac', 'art_deco', 'dong_ho', 'gon_nuoc'], 'Bolero & Trữ tình': ['quat_giay', 'den_dau', 'hoa_van', 'bang_coi', 'phong_cam', 've_nhac'], 'Giáng sinh': ['mua_sao', 'tau_lua'], 'Now Playing': ['nha_hat', 'bang_lat', 've_nhac', 'mam_dia', 'may_chu', 'bang_coi']}.items(): THE_LOAI_SONG[_l] = _ds + THE_LOAI_SONG[_l]
+
+# ---------- Sóng cao cấp: quầng sáng thật, màu chuyển mượt, kính, phản chiếu (9.10) ----------
+_q = lambda b=.05, g=1.0: (b, g)
+_V2, _HO, _XA, _TIM = ['#FFF1B8', '#F5B942', '#B7791F'], ['#FFE4EC', '#FF5C93', '#C026D3'], ['#A5F3FC', '#22D3EE', '#3B82F6'], ['#F0ABFC', '#A855F7', '#22D3EE']
+KIEU_SONG.update({
+    'lua_neon': _s('Dải lụa nhiều sợi', 've', ['#22D3EE', '#818CF8', '#F472B6'], .30, 74, 74, quang=_q(.06, .9)), 'qua_cau': _s('Quả cầu âm thanh', 've', ['#22D3EE', '#8B5CF6', '#F472B6'], 1, 24, 48, quang=_q(.05, .9)), 'cot_kinh': _s('Cột kính phản chiếu', 've', _XA, .40, 54, 74, quang=_q(.04, .6)),
+    'nui_sang': _s('Đỉnh núi ánh sáng', 've', ['#F472B6', '#A855F7', '#3B82F6'], .30, 70, 80, quang=_q(.05, .9)), 'song_mong': _s('Sóng mảnh sang trọng', 've', ['#FFFFFF', '#E2E8F0', '#FFFFFF'], .20, 56, 78, quang=_q(.08, .7)), 'vanh_sang': _s('Vành sáng tia kép', 've', ['#FDE68A', '#FB7185', '#8B5CF6'], 1, 27, 48, quang=_q(.035, .9)),
+    'hat_bui': _s('Hạt bụi vàng lơ lửng', 've', _V2, .40, 66, 66, quang=_q(.04, 1.3)), 'mat_song': _s('Mặt sóng chấm 3D', 've', ['#F0ABFC', '#818CF8', '#22D3EE'], .40, 70, 74, quang=_q(.03, .8)), 'vien_nang': _s('Viên nang đang phát', 've', ['#4ADE80', '#A7F3D0'], .20, 34, 14),
+    'the_chuyen_sac': _s('Thẻ nhạc chuyển sắc', 've', ['#FF5C93', '#8B5CF6', '#3B82F6'], .42, 38, 72), 'the_dia_truot': _s('Thẻ bìa + đĩa trượt', 've', ['#F5B942', '#E4572E', '#7C2D12'], .36, 46, 76), 'tieu_de': _s('Tên bài sang trọng', 've', _V2, .26, 46, 76, quang=_q(.05, .5)),
+    'piano_sang': _s('Piano phím phát sáng', 've', _TIM, .44, 60, 72, quang=_q(.04, 1.1)), 'vi_cam': _s('Đàn vĩ cầm', 've', ['#F6C177', '#B45309', '#6B2A0E'], .42, 46, 70), 'ken_trumpet': _s('Kèn trumpet vàng', 've', _V2, .46, 46, 68, quang=_q(.03, .5)), 'ly_vang': _s('Ly rượu vang', 've', ['#FF8FA9', '#BE123C', '#7F1D1D'], 1.40, 15, 52),
+    'hang_nen': _s('Hàng nến lung linh', 've', ['#FFF7CC', '#FFB52E', '#FF6A00'], .34, 56, 74, quang=_q(.07, 1.5)), 'trang_sao': _s('Trăng khuyết và sao', 've', ['#FFF6D5', '#FDE68A', '#93C5FD'], .60, 40, 50, quang=_q(.05, 1.0)), 'tim_neon': _s('Trái tim neon đập', 've', _HO, .92, 26, 48, quang=_q(.05, 1.5)), 'tim_bay': _s('Tim bay lên', 've', _HO, .50, 46, 64, quang=_q(.04, .7)),
+    'lua_trai': _s('Lửa trại', 've', ['#FFF3B0', '#FFA52E', '#FF4D00'], .84, 28, 60, quang=_q(.06, 1.2)), 'mong_ngua': _s('Móng ngựa may mắn', 've', ['#FDE68A', '#D69E2E', '#92400E'], 1, 23, 48), 'sao_canh_sat': _s('Ngôi sao miền Tây', 've', _V2, 1, 23, 48), 'den_san_khau': _s('Đèn sân khấu', 've', ['#F472B6', '#8B5CF6', '#22D3EE', '#FACC15'], .50, 78, 58, quang=_q(.04, .8)),
+    'khan_gia': _s('Khán giả đêm nhạc', 've', ['#FACC15', '#FB7185', '#8B5CF6'], .36, 96, 82, quang=_q(.04, .7)), 'tuong_loa': _s('Bức tường loa', 've', ['#22D3EE', '#D946EF'], .44, 52, 72, quang=_q(.03, .7)), 'mua_ma': _s('Mưa neon rơi', 've', ['#BBF7D0', '#22C55E', '#14B8A6'], .40, 60, 62, quang=_q(.03, 1.0)), 'duong_ham': _s('Đường hầm ánh sáng', 've', ['#22D3EE', '#8B5CF6', '#F472B6'], .56, 46, 50, quang=_q(.035, 1.1)),
+    'day_vang': _s('Dây chuyền vàng', 've', _V2, .56, 36, 54), 'luot_song': _s('Sóng biển ba lớp', 've', ['#CFFAFE', '#22D3EE', '#0369A1'], .28, 84, 84), 'bong_tuyet': _s('Bông tuyết xoay', 've', ['#FFFFFF', '#BAE6FD', '#7DD3FC'], 1, 24, 48, quang=_q(.05, .9)), 'qua_chau': _s('Quả châu Giáng sinh', 've', ['#EF4444', '#F5B942', '#22C55E', '#3B82F6'], .40, 60, 24),
+})
+for _l, _ds in {'Oldies': ['ken_trumpet', 'hat_bui', 'the_dia_truot', 'tieu_de'], 'Soft rock': ['den_san_khau', 'khan_gia', 'nui_sang', 'the_chuyen_sac'], 'Love song': ['tim_neon', 'tim_bay', 'hang_nen', 'ly_vang', 'trang_sao'], 'Country': ['lua_trai', 'mong_ngua', 'sao_canh_sat'], 'Acoustic': ['lua_trai', 'song_mong', 'hat_bui', 'hang_nen'],
+                  'Jazz & Blues': ['ken_trumpet', 'ly_vang', 'hat_bui', 'tieu_de'], 'Pop': ['lua_neon', 'cot_kinh', 'the_chuyen_sac', 'khan_gia', 'nui_sang'], 'Rock & Metal': ['den_san_khau', 'khan_gia', 'tuong_loa', 'vanh_sang'], 'EDM & Dance': ['duong_ham', 'qua_cau', 'vanh_sang', 'den_san_khau', 'mat_song', 'mua_ma', 'tuong_loa'],
+                  'Hip hop & Rap': ['day_vang', 'tuong_loa', 'cot_kinh', 'vien_nang'], 'Lofi & Chill': ['trang_sao', 'qua_cau', 'mua_ma', 'lua_neon', 'vien_nang', 'song_mong'], 'Piano & Cổ điển': ['piano_sang', 'vi_cam', 'song_mong', 'hang_nen'], 'Bolero & Trữ tình': ['hang_nen', 'trang_sao', 'tieu_de', 'hat_bui'], 'Reggae & Biển': ['luot_song', 'tuong_loa'],
+                  'Giáng sinh': ['bong_tuyet', 'qua_chau', 'hang_nen', 'trang_sao'], 'Now Playing': ['the_chuyen_sac', 'the_dia_truot', 'vien_nang', 'tieu_de']}.items(): THE_LOAI_SONG[_l] = _ds + THE_LOAI_SONG[_l]
+THE_LOAI_SONG = {'Cao cấp': ['lua_neon', 'qua_cau', 'cot_kinh', 'nui_sang', 'vanh_sang', 'mat_song', 'hat_bui', 'song_mong', 'duong_ham', 'piano_sang', 'tim_neon', 'the_chuyen_sac', 'the_dia_truot', 'vien_nang', 'tieu_de', 'den_san_khau', 'khan_gia', 'trang_sao', 'hang_nen'], **THE_LOAI_SONG}
+
 def _song_cac_bai(an, ds_bai, so):
     """Độ lớn theo thời gian của từng bài (để vẽ dạng sóng cả bài)."""
     import numpy as np
@@ -4607,12 +4664,536 @@ def _ve_net(o, i, t):
         n = 22; v = muc(n, True); f_ = lambda u: H * (.5 + .07 * sin(u * 7 + t * .9)); day([(W * (.01 + .98 * q / 60.0), f_(q / 60.0)) for q in range(61)], mau(1, 255, .7), H * .026)
         for q in range(n):
             for k_ in (-1, 1): u = (q + .5 + .22 * k_) / n; x, y = W * (.02 + .96 * u), f_(u); L = H * (.10 + .34 * v[q]); g = .55 + .08 * sin(t * 2 + q); ex, ey = x + L * sin(g), y + k_ * L * cos(g); mx, my = (x + ex) / 2, (y + ey) / 2; nx, ny = -(ey - y) * .26, (ex - x) * .26; d.polygon([(x, y), (mx + nx - (ex - x) * .12, my + ny - (ey - y) * .12), (mx + nx * .8 + (ex - x) * .15, my + ny * .8 + (ey - y) * .15), (ex, ey), (mx - nx * .8 + (ex - x) * .15, my - ny * .8 + (ey - y) * .15), (mx - nx - (ex - x) * .12, my - ny - (ey - y) * .12)], fill=mau(.15 + .75 * ((q * 5 + k_) % 7) / 6.0)); d.line([(x, y), (ex, ey)], fill=mau(1, 160, .7), width=2)
+    elif k == 'tivi_co':
+        for s_ in (-1, 1): day([(W * .5, H * .20), (W * (.5 + s_ * .20), H * .015)], (190, 194, 206, 255), W * .010); tron(W * (.5 + s_ * .20), H * .02, W * .014, (220, 224, 232, 255))
+        def nen(e):
+            for x in (.16, .80): e.polygon([(W * x, H * .90), (W * (x + .05), H * .90), (W * (x + (.0 if x < .5 else .07)), H * .995), (W * (x - (.03 if x < .5 else -.05)), H * .995)], fill=(60, 34, 18, 255))
+            e.rounded_rectangle([0, H * .18, W - 1, H * .93], radius=H * .07, fill=(134, 80, 40, 255), outline=(74, 42, 22, 255), width=int(H * .012)); e.rounded_rectangle([W * .045, H * .235, W * .735, H * .875], radius=H * .10, fill=(224, 206, 168, 255)); e.rounded_rectangle([W * .075, H * .27, W * .705, H * .84], radius=H * .10, fill=(16, 30, 30, 255))
+            for q in range(7): e.rounded_rectangle([W * .785, H * (.60 + q * .036), W * .945, H * (.614 + q * .036)], radius=3, fill=(74, 42, 22, 255))
+        tinh(nen); v = muc(17, True)
+        for q in range(17): h_ = H * (.012 + .22 * v[q]); x = W * (.39 + (q - 8) * .0335); hop(x - W * .011, H * .555 - h_, x + W * .011, H * .555 + h_, W * .006, mau(abs(q - 8) / 8.0))
+        for q in range(18): y = H * (.285 + q * .031); d.line([(W * .085, y), (W * .695, y)], fill=(10, 20, 20, 255), width=3)
+        for y, g in ((.315, t * .4), (.47, -2.2 + 4 * float(v.mean()))): tron(W * .865, H * y, H * .058, (232, 200, 140, 255), (74, 42, 22, 255), H * .010); day([(W * .865, H * y), (W * .865 + H * .046 * sin(g), H * y - H * .046 * cos(g))], (74, 42, 22, 255), H * .014)
+    elif k == 'bang_coi':
+        def nen(e): e.rounded_rectangle([0, 0, W - 1, H - 1], radius=H * .05, fill=(120, 72, 38, 255), outline=(66, 36, 18, 255), width=int(H * .014)); e.rounded_rectangle([W * .025, H * .04, W * .975, H * .96], radius=H * .035, fill=(196, 200, 208, 255)); e.rounded_rectangle([W * .05, H * .70, W * .95, H * .92], radius=H * .02, fill=(34, 34, 40, 255))
+        tinh(nen); c1, c2, cy, R = W * .27, W * .73, H * .365, H * .285; day([(c1 - R * .75, cy + R * .6), (W * .42, H * .66), (W * .58, H * .66), (c2 + R * .75, cy + R * .6)], (92, 52, 30, 255), H * .012); hop(W * .44, H * .60, W * .56, H * .685, 6, (70, 72, 82, 255))
+        for c, r_ in ((c1, .92 - .34 * ti), (c2, .58 + .34 * ti)):
+            tron(c, cy, R, (232, 234, 240, 255), (120, 124, 136, 255), H * .008); tron(c, cy, R * r_, (92, 52, 30, 255)); tron(c, cy, R * .46, (232, 234, 240, 255))
+            for q in range(3):
+                g = t * 2.2 + q * P / 3; day([(c + R * .16 * cos(g), cy + R * .16 * sin(g)), (c + R * .95 * cos(g), cy + R * .95 * sin(g))], (232, 234, 240, 255), R * .20)
+            tron(c, cy, R * .17, mau(.8), (70, 72, 82, 255), H * .010); tron(c, cy, R * .05, (40, 40, 46, 255))
+        v = muc(22); 
+        for q in range(22): h_ = H * (.008 + .085 * v[q]); x = W * (.075 + q * .0185); hop(x, H * .81 - h_, x + W * .011, H * .81 + h_, 4, mau(q / 21.0))
+        chu(ten, W * .51, H * .765, H * .075, True, rong=W * .42); tiendo(W * .51, W * .93, H * .865, H * .010, (70, 72, 82, 255))
+    elif k == 'cuon_phim':
+        d.rectangle([0, 0, W, H], fill=(24, 18, 14, 255)); o_ = W / 9.0; dx = (t * .35 % 1) * o_; n = 10; v = muc(50, True)
+        for q in range(-1, n): x = q * o_ + dx; hop(x + o_ * .05, H * .19, x + o_ * .95, H * .81, H * .03, (70, 50, 34, 255)); 
+        for q in range(-1, 37): x = q * o_ / 4 + dx; hop(x + o_ * .06, H * .05, x + o_ * .19, H * .135, 5, (0, 0, 0, 0)); hop(x + o_ * .06, H * .865, x + o_ * .19, H * .95, 5, (0, 0, 0, 0))
+        for q in range(50): h_ = H * (.012 + .26 * v[q]); x = W * (q + .5) / 50; hop(x - W * .0055, H * .5 - h_, x + W * .0055, H * .5 + h_, W * .005, mau(abs(q - 24.5) / 24.5))
+    elif k == 'may_chieu':
+        v = muc(26); m = float(b[1:24].mean()) * o.nhay
+        d.polygon([(W * .36, H * .52), (W, H * .04), (W, H * .98), (W * .36, H * .60)], fill=mau(0, 46 + 70 * min(1, m * 2)))
+        for q in range(26): u = q / 25.0; x = W * (.44 + .54 * u); h_ = H * (.02 + (.05 + .34 * u) * v[q]); yc = H * (.56 - .05 * u); hop(x - W * .0065, yc - h_, x + W * .0065, yc + h_, W * .006, mau(u))
+        for c, cy, R, z in ((W * .10, H * .22, H * .20, 1), (W * .265, H * .17, H * .165, 1)):
+            tron(c, cy, R, (58, 60, 70, 255), (150, 154, 168, 255), H * .014); g0 = t * 2.6
+            for q in range(5): g = g0 + q * P / 5; tron(c + R * .58 * cos(g), cy + R * .58 * sin(g), R * .20, (150, 154, 168, 255))
+            tron(c, cy, R * .14, (210, 214, 224, 255))
+        hop(W * .05, H * .36, W * .31, H * .74, H * .04, (92, 96, 110, 255), (52, 54, 64, 255), H * .012); hop(W * .30, H * .49, W * .365, H * .63, H * .015, (52, 54, 64, 255)); tron(W * .18, H * .55, H * .10, (58, 60, 70, 255), mau(.6), H * .014); tron(W * .18, H * .55, H * (.035 + .03 * nhip), mau(.2))
+        for x1, x2 in ((.10, .03), (.18, .18), (.26, .33)): day([(W * x1, H * .74), (W * x2, H * .98)], (70, 72, 84, 255), H * .024)
+    elif k == 'may_chu':
+        hop(W * .16, H * .02, W * .84, H * .50, H * .012, (252, 246, 230, 255), (214, 200, 170, 255), 3); chu(ten, W * .5, H * .10, H * .075, True, 'mm', (60, 40, 30, 255), rong=W * .60); v = muc(21, True)
+        for q in range(21): h_ = H * (.008 + .12 * v[q]); x = W * (.5 + (q - 10) * .029); hop(x - W * .009, H * .29 - h_, x + W * .009, H * .29 + h_, 4, mau(abs(q - 10) / 10.0))
+        hop(0, H * .43, W, H * .515, H * .04, (40, 42, 50, 255)); tron(W * .03, H * .472, H * .055, (120, 124, 138, 255)); tron(W * .97, H * .472, H * .055, (120, 124, 138, 255)); d.polygon([(W * .12, H * .515), (W * .88, H * .515), (W * .98, H * .97), (W * .02, H * .97)], fill=(38, 92, 92, 255)); hop(W * .30, H * .535, W * .70, H * .60, H * .02, (24, 60, 60, 255)); w2 = muc(30)
+        for r_ in range(3):
+            n = 10 - r_
+            for q in range(n): x = W * (.5 + (q - (n - 1) / 2.0) * (.080 + r_ * .004)); nh = min(1, float(w2[r_ * 10 + q]) * 1.5); y = H * (.665 + r_ * .088 + .022 * nh); tron(x, H * (.678 + r_ * .088), W * .031, (18, 44, 44, 255)); tron(x, y, W * .028, mau(.9, 255, 1.5) if nh > .55 else (246, 238, 216, 255), (60, 40, 30, 255), 3)
+        hop(W * .28, H * .905, W * .72, H * .945, H * .02, (246, 238, 216, 255))
+    elif k == 'den_dien_tu':
+        v = muc(7, True)
+        for q in range(7):
+            x = W * (.5 + (q - 3) * .128); u = float(v[q]); w_ = W * .044; hh = .10 if q % 2 else .04; tron(x, H * .40, W * (.050 + .030 * u), mau(.6, 50 + 110 * u)); hop(x - w_, H * hh, x + w_, H * .66, w_, (255, 214, 160, 60), (226, 232, 244, 220), 4); hop(x - w_ * .55, H * .26, x + w_ * .55, H * .57, 5, (58, 54, 54, 255)); h_ = H * (.02 + .13 * u); hop(x - w_ * .22, H * .415 - h_, x + w_ * .22, H * .415 + h_, 6, mau(0)); hop(x - w_ * .10, H * .415 - h_ * .8, x + w_ * .10, H * .415 + h_ * .8, 4, (255, 255, 240, 255))
+            for z in (-.5, .5): day([(x + w_ * z, H * .57), (x + w_ * z, H * .64)], (170, 174, 186, 255), 4)
+            hop(x - w_ * 1.1, H * .61, x + w_ * 1.1, H * .70, 5, (190, 150, 80, 255))
+        hop(0, H * .68, W, H * .95, H * .04, (54, 50, 52, 255), (190, 150, 80, 255), H * .012); hop(W * .06, H * .95, W * .16, H * .995, 4, (30, 28, 30, 255)); hop(W * .84, H * .95, W * .94, H * .995, 4, (30, 28, 30, 255))
+        for x, g in ((.09, -2 + 4 * float(v.mean())), (.91, t * .3)): tron(W * x, H * .815, H * .078, (214, 174, 98, 255), (110, 80, 40, 255), 4); day([(W * x, H * .815), (W * x + H * .065 * sin(g), H * .815 - H * .065 * cos(g))], (60, 40, 20, 255), H * .016)
+        chu(ten, W * .5, H * .815, H * .095, True, 'mm', (253, 230, 170, 255), rong=W * .64)
+    elif k == 'hien_song':
+        def nen(e):
+            e.rounded_rectangle([0, 0, W - 1, H - 1], radius=H * .06, fill=(96, 108, 100, 255), outline=(50, 58, 54, 255), width=int(H * .016)); e.rounded_rectangle([W * .04, H * .07, W * .70, H * .93], radius=H * .12, fill=(44, 52, 48, 255)); e.rounded_rectangle([W * .06, H * .10, W * .68, H * .90], radius=H * .10, fill=(6, 32, 20, 255))
+            for q in range(1, 10): x = W * (.06 + .062 * q); e.line([(x, H * .12), (x, H * .88)], fill=(20, 78, 50, 255), width=2)
+            for q in range(1, 8): y = H * (.10 + .10 * q); e.line([(W * .075, y), (W * .665, y)], fill=(20, 78, 50, 255), width=2)
+            for q in range(3): e.rounded_rectangle([W * .76, H * (.80 + q * .045), W * .94, H * (.82 + q * .045)], radius=3, fill=(50, 58, 54, 255))
+        tinh(nen); s_ = o.an['song'][i].astype(np.float32) / 127.0; to = max(.12, float(np.abs(s_).max())); m = min(1.0, .12 + float(b[1:40].mean()) * 2.2 * o.nhay); y = np.convolve(np.pad(s_, 2, mode='edge'), np.ones(5) / 5, 'valid')[::2] / to * m; pts = [(W * (.085 + .57 * q / (len(y) - 1.0)), H * (.5 - .34 * float(a_))) for q, a_ in enumerate(y)]
+        day(pts, mau(0, 255, .42), H * .050); day(pts, mau(0, 255, .72), H * .028); day(pts, mau(1), H * .012)
+        for q, (x, yy) in enumerate(((.785, .18), (.915, .18), (.785, .40), (.915, .40), (.85, .62))): g = -2.2 + 4.4 * min(1, float(b[3 + q * 9]) * 1.4); r = H * (.068 if q < 4 else .095); tron(W * x, H * yy, r, (30, 34, 32, 255), (190, 200, 194, 255), 4); day([(W * x, H * yy), (W * x + r * .8 * sin(g), H * yy - r * .8 * cos(g))], (250, 250, 240, 255), H * .016)
+    elif k == 'nha_hat':
+        def nen(e): e.rounded_rectangle([0, 0, W - 1, H - 1], radius=H * .07, fill=(140, 24, 28, 255)); e.rounded_rectangle([W * .048, H * .115, W * .952, H * .885], radius=H * .03, fill=(255, 250, 234, 255))
+        tinh(nen); n1, n2 = 22, 8; vt = [(W * (.025 + .95 * q / (n1 - 1.0)), H * .057) for q in range(n1)] + [(W * .975, H * (.057 + .886 * (q + 1) / (n2 + 1.0))) for q in range(n2)] + [(W * (.975 - .95 * q / (n1 - 1.0)), H * .943) for q in range(n1)] + [(W * .025, H * (.943 - .886 * (q + 1) / (n2 + 1.0))) for q in range(n2)]
+        for q, (x, y) in enumerate(vt): on = (q + int(t * 6)) % 3 == 0 or nhip > .75; tron(x, y, H * .034, mau(0, 255, 1 if on else .50)); (tron(x, y, H * .016, (255, 255, 240, 255)) if on else None)
+        chu('NOW PLAYING', W * .5, H * .235, H * .115, True, 'mm', mau(1)); chu(ten, W * .5, H * .455, H * .175, True, 'mm', (30, 26, 30, 255), rong=W * .84); v = muc(31, True)
+        for q in range(31): h_ = H * (.010 + .105 * v[q]); x = W * (.5 + (q - 15) * .0275); hop(x - W * .0085, H * .725 - h_, x + W * .0085, H * .725 + h_, 5, mau(1 - abs(q - 15) / 30.0))
+    elif k == 'mam_dia':
+        def nen(e): e.rounded_rectangle([0, 0, W - 1, H * .95], radius=H * .05, fill=(150, 92, 48, 255), outline=(84, 48, 22, 255), width=int(H * .014)); [e.line([(W * .02, H * y), (W * .98, H * (y + .02))], fill=(134, 80, 40, 255), width=4) for y in (.12, .3, .47, .66, .82)]; [e.ellipse([W * x - H * .05, H * .91, W * x + H * .05, H * .995], fill=(50, 30, 16, 255)) for x in (.10, .90)]; e.ellipse([W * .37 - H * .445, H * .03, W * .37 + H * .445, H * .92], fill=(58, 60, 70, 255))
+        tinh(nen)
+        if 'dia' not in o.chu_nho_anh: o.chu_nho_anh['dia'] = _ve_dia(int(H * .82), 'than')
+        n = max(30, int(o.an['fps'] * 4)); q_ = i % n
+        if ('d', q_) not in o.chu_nho_anh: o.chu_nho_anh[('d', q_)] = o.chu_nho_anh['dia'].rotate(-360.0 * q_ / n, resample=Image.BILINEAR)
+        im.alpha_composite(o.chu_nho_anh[('d', q_)], (int(W * .37 - H * .41), int(H * .065))); px, py = W * .86, H * .17; g = .42 + .30 * ti + .006 * sin(t * 9); ex, ey = px - H * .74 * sin(g), py + H * .74 * cos(g)
+        tron(px, py, H * .085, (60, 62, 72, 255), (190, 194, 206, 255), H * .012); day([(px, py), (ex, ey)], (222, 226, 234, 255), H * .022); day([(ex, ey), (ex - H * .05, ey + H * .055)], (40, 40, 48, 255), H * .050); v = muc(9)
+        for q in range(9): h_ = H * (.02 + .26 * v[q]); x = W * (.745 + q * .0255); hop(x, H * .87 - h_, x + W * .017, H * .87, 4, mau(q / 8.0))
+    elif k == 'art_deco':
+        c, y0 = W / 2, H * .93; v = muc(25, True); d.pieslice([c - H * .30, y0 - H * .30, c + H * .30, y0 + H * .30], 180, 360, fill=(24, 24, 34, 255))
+        for q in range(25): g = (q - 12) / 12.0 * 1.46; r1 = H * (.34 + .02 * (q % 2)); r2 = r1 + H * (.07 + .48 * v[q]); w_ = .040; d.polygon([(c + r1 * sin(g - w_ * .7), y0 - r1 * cos(g - w_ * .7)), (c + r2 * sin(g - w_), y0 - r2 * cos(g - w_)), (c + (r2 + H * .035) * sin(g), y0 - (r2 + H * .035) * cos(g)), (c + r2 * sin(g + w_), y0 - r2 * cos(g + w_)), (c + r1 * sin(g + w_ * .7), y0 - r1 * cos(g + w_ * .7))], fill=mau(abs(q - 12) / 12.0 if q % 2 else .5))
+        for r in (.31, .24, .17): d.arc([c - H * r, y0 - H * r, c + H * r, y0 + H * r], 180, 360, fill=mau(.5 if r == .24 else 0), width=int(H * .018))
+        d.pieslice([c - H * .10, y0 - H * .10, c + H * .10, y0 + H * .10], 180, 360, fill=mau(0)); hop(W * .02, y0, W * .98, y0 + H * .022, 3, mau(.5)); hop(W * .10, y0 + H * .038, W * .90, y0 + H * .052, 3, mau(0))
+    elif k == 'hoa_van':
+        v = muc(33, True); c, y0 = W / 2, H * .5
+        for q in range(33): h_ = H * (.02 + .40 * v[q]); x = c + (q - 16) * W * .0165; day([(x, y0 - h_), (x, y0 + h_)], mau(abs(q - 16) / 16.0), W * .0065); tron(x, y0 - h_, W * .0048, mau(.5)); tron(x, y0 + h_, W * .0048, mau(.5))
+        for k_ in (-1, 1):
+            for z in (-1, 1):
+                pts = [(c + k_ * (W * .30 + W * .115 * u), y0 + z * H * .20 * math.sin(u * math.pi) * (1 - .25 * u)) for u in np.linspace(0, 1, 22)]; day(pts, mau(.5), H * .032); cu = [(c + k_ * (W * .452 + W * .034 * (1 - s_) * cos(s_ * 9 + 3.1)), y0 + z * (H * .10 + H * .13 * (1 - s_) * sin(s_ * 9 + 3.1) * 1.0)) for s_ in np.linspace(0, .92, 34)]; day(cu, mau(0), H * .026); tron(cu[-1][0], cu[-1][1], H * .035, mau(.5)); x, y = c + k_ * W * .355, y0 + z * H * .205; d.polygon([(x - W * .016, y), (x, y + z * H * .17), (x + W * .016, y)], fill=mau(0))
+            tron(c + k_ * W * .30, y0, H * (.055 + .03 * nhip), mau(0)); d.polygon([(c + k_ * W * .455, y0), (c + k_ * W * .477, y0 - H * .05), (c + k_ * W * .4995, y0), (c + k_ * W * .477, y0 + H * .05)], fill=mau(.5))
+    elif k == 'dong_ho':
+        c, cy, R = W / 2, H * .585, W * .37; tron(c, H * .075, W * .075, None, mau(.5), W * .022); hop(c - W * .035, H * .13, c + W * .035, H * .21, 6, mau(.5)); v = muc(30); v = np.concatenate([v, v[::-1]])
+        for q in range(60): g = q * P / 60; r2 = R * 1.06 + W * (.006 + .065 * v[q]); day([(c + R * 1.04 * sin(g), cy - R * 1.04 * cos(g)), (c + r2 * sin(g), cy - r2 * cos(g))], mau(q / 59.0), W * .015)
+        tron(c, cy, R, (252, 244, 220, 255), mau(.5), W * .030)
+        for q, so_ in enumerate(('XII', 'I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X', 'XI')): g = q * P / 12; chu(so_, c + R * .75 * sin(g), cy - R * .75 * cos(g), W * .052, True, 'mm', (70, 44, 24, 255))
+        g1, g2 = t * P / 20, t * P / 4; day([(c, cy), (c + R * .42 * sin(g1), cy - R * .42 * cos(g1))], (50, 30, 16, 255), W * .024); day([(c, cy), (c + R * .62 * sin(g2), cy - R * .62 * cos(g2))], (50, 30, 16, 255), W * .014); tron(c, cy, W * (.024 + .012 * nhip), (190, 50, 40, 255))
+    elif k == 'phong_cam':
+        v = muc(15, True); m = min(1.0, float(b[1:30].mean()) * 2.2 * o.nhay); r_ = W * (.15 + .055 * m + .012 * sin(t * 2)); c = W / 2; x0, x1 = c - r_, c + r_; n = 14
+        for q in range(n): a_, e_ = x0 + (x1 - x0) * q / n, x0 + (x1 - x0) * (q + 1) / n; h1, h2 = (H * (.34 + .10 * v[q]), H * (.27 + .06 * v[q])); d.polygon([(a_, H * .5 - h2), ((a_ + e_) / 2, H * .5 - h1), (e_, H * .5 - h2), (e_, H * .5 + h2), ((a_ + e_) / 2, H * .5 + h1), (a_, H * .5 + h2)], fill=mau(q % 2 * .9, 255)); d.line([((a_ + e_) / 2, H * .5 - h1), ((a_ + e_) / 2, H * .5 + h1)], fill=(60, 10, 14, 255), width=3)
+        for k_, xa, xb in ((-1, x0 - W * .20, x0), (1, x1, x1 + W * .20)): hop(xa, H * .10, xb, H * .90, H * .05, (120, 22, 28, 255), (250, 214, 130, 255), H * .014)
+        w2 = muc(11)
+        for q in range(11): y = H * (.16 + q * .062); nh = w2[q] > .42; hop(x1 + W * .075, y, x1 + W * (.185 if not nh else .178), y + H * .054, 4, (250, 214, 130, 255) if nh else (252, 251, 246, 255))
+        for q in range(10): (hop(x1 + W * .075, H * (.205 + q * .062), x1 + W * .135, H * (.234 + q * .062), 3, (24, 22, 28, 255)) if q % 7 not in (2, 6) else None)
+        for q in range(8):
+            for z in range(3): tron(x0 - W * (.055 + z * .045), H * (.19 + q * .088), W * .012, (252, 246, 230, 255) if b[5 + q * 5 + z] < .5 else (250, 180, 60, 255))
+    elif k == 've_nhac':
+        def nen(e):
+            e.rounded_rectangle([0, H * .03, W - 1, H * .97], radius=H * .05, fill=(246, 228, 186, 255)); e.rounded_rectangle([W * .02, H * .08, W * .755, H * .92], radius=H * .03, outline=(150, 60, 34, 255), width=int(H * .012)); e.rounded_rectangle([W * .805, H * .08, W * .98, H * .92], radius=H * .03, outline=(150, 60, 34, 255), width=int(H * .012))
+            for y in (.03, .97): e.ellipse([W * .78 - H * .06, H * y - H * .06, W * .78 + H * .06, H * y + H * .06], fill=(0, 0, 0, 0))
+            for q in range(12): e.ellipse([W * .78 - 5, H * (.14 + q * .065) - 5, W * .78 + 5, H * (.14 + q * .065) + 5], fill=(150, 60, 34, 255))
+        tinh(nen); chu('★ LIVE MUSIC ★', W * .3875, H * .20, H * .105, True, 'mm', mau(1)); chu(ten, W * .3875, H * .40, H * .165, True, 'mm', (60, 30, 20, 255), rong=W * .66); v = muc(27, True)
+        for q in range(27): h_ = H * (.010 + .155 * v[q]); x = W * (.3875 + (q - 13) * .0255); hop(x - W * .008, H * .70 - h_, x + W * .008, H * .70 + h_, 4, mau(abs(q - 13) / 13.0))
+        w2 = muc(13)
+        for q in range(13): y = H * (.14 + q * .056); hop(W * .825, y, W * (.825 + .02 + .115 * min(1, float(w2[q]) * 1.2)), y + H * (.034 if q % 3 else .020), 2, (60, 30, 20, 255))
+    elif k == 'xe_co':
+        n = 34; v = muc(n, True)
+        for q in range(n): h_ = H * (.02 + .46 * v[q]); x = W * (q + .5) / n; hop(x - W * .009, H * .86 - h_, x + W * .009, H * .86, 5, mau(abs(q - 16.5) / 16.5, 170))
+        dy = -H * .022 * nhip + H * .004 * sin(t * 17); Y = lambda a_: H * a_ + dy; th = (196, 46, 46, 255); toi_ = (140, 26, 30, 255)
+        d.polygon([(W * .31, Y(.50)), (W * .37, Y(.27)), (W * .42, Y(.235)), (W * .58, Y(.235)), (W * .64, Y(.29)), (W * .70, Y(.50))], fill=th); d.polygon([(W * .345, Y(.49)), (W * .39, Y(.30)), (W * .485, Y(.30)), (W * .485, Y(.49))], fill=(196, 230, 244, 255)); d.polygon([(W * .505, Y(.49)), (W * .505, Y(.30)), (W * .575, Y(.30)), (W * .655, Y(.49))], fill=(196, 230, 244, 255))
+        d.polygon([(W * .09, Y(.60)), (W * .10, Y(.52)), (W * .17, Y(.475)), (W * .31, Y(.47)), (W * .72, Y(.47)), (W * .87, Y(.50)), (W * .915, Y(.56)), (W * .92, Y(.76)), (W * .08, Y(.76))], fill=th); day([(W * .10, Y(.615)), (W * .90, Y(.615))], (246, 238, 216, 255), H * .030); hop(W * .06, Y(.70), W * .94, Y(.765), H * .03, (206, 210, 222, 255)); tron(W * .893, Y(.565), H * .042, (255, 244, 190, 255), (206, 210, 222, 255), 5); hop(W * .085, Y(.53), W * .105, Y(.60), 5, (255, 90, 60, 255)); hop(W * .50, Y(.54), W * .535, Y(.556), 3, (206, 210, 222, 255))
+        d.polygon([(W * .915, Y(.53)), (W, Y(.44)), (W, Y(.72)), (W * .915, Y(.60))], fill=(255, 240, 170, int(60 + 120 * nhip)))
+        for x in (.25, .75):
+            c, cy, R = W * x, H * .785, H * .135; tron(c, cy - H * .015, R * 1.18, toi_); tron(c, cy, R, (24, 24, 30, 255)); tron(c, cy, R * .74, (246, 240, 226, 255)); tron(c, cy, R * .52, (170, 174, 188, 255)); g0 = t * 5
+            for q in range(5): g = g0 + q * P / 5; day([(c, cy), (c + R * .46 * cos(g), cy + R * .46 * sin(g))], (90, 94, 108, 255), H * .014)
+            tron(c, cy, R * .14, (240, 242, 248, 255))
+        hop(0, H * .925, W, H * .945, 3, mau(.8))
+    elif k == 'tau_lua':
+        y0 = H * .86; hop(0, y0 + H * .055, W, y0 + H * .085, 3, (150, 154, 168, 255)); [d.rectangle([W * (((q / 26.0) - t * .12) % 1.0), y0 + H * .085, W * (((q / 26.0) - t * .12) % 1.0) + W * .012, y0 + H * .135], fill=(112, 70, 38, 255)) for q in range(26)]
+        n = 7; v = muc(n * 4); dy = H * .010 * sin(t * 12)
+        for q in range(n):
+            x = W * (.02 + q * .098); c = mau((q % 4) / 3.0); hop(x, y0 - H * .20 + dy * (1 if q % 2 else -1), x + W * .088, y0 - H * .02, 6, c); day([(x + W * .086, y0 - H * .06), (x + W * .100, y0 - H * .06)], (60, 62, 72, 255), H * .02)
+            for z in range(4): h_ = H * (.02 + .46 * v[q * 4 + z]); hop(x + W * (.008 + z * .0195), y0 - H * .21 - h_, x + W * (.0225 + z * .0195), y0 - H * .19, 4, mau((q % 4) / 3.0, 255, .80))
+            for z in (.022, .066): tron(x + W * z, y0, H * .050, (40, 42, 50, 255), (190, 194, 206, 255), 4)
+        x = W * .71; hop(x, y0 - H * .50, x + W * .085, y0 - H * .04, 6, (40, 46, 60, 255)); hop(x + W * .015, y0 - H * .42, x + W * .070, y0 - H * .27, 5, (255, 226, 140, 255)); hop(x - W * .010, y0 - H * .545, x + W * .100, y0 - H * .49, 5, (190, 46, 46, 255)); hop(x + W * .075, y0 - H * .34, x + W * .245, y0 - H * .05, H * .08, (40, 46, 60, 255)); hop(x + W * .19, y0 - H * .52, x + W * .222, y0 - H * .30, 4, (40, 46, 60, 255)); hop(x + W * .180, y0 - H * .56, x + W * .232, y0 - H * .50, 5, (190, 46, 46, 255)); hop(x + W * .12, y0 - H * .40, x + W * .150, y0 - H * .33, 8, (226, 178, 80, 255)); d.polygon([(x + W * .235, y0 - H * .12), (x + W * .280, y0 + H * .04), (x + W * .225, y0 + H * .04)], fill=(190, 46, 46, 255)); tron(x + W * .246, y0 - H * .22, H * .035, (255, 240, 170, 255))
+        for a_, r in ((.035, .085), (.115, .060), (.165, .060), (.212, .060)): tron(x + W * a_, y0 - H * (r - .05), H * r, (40, 42, 50, 255), (190, 46, 46, 255), 5)
+        day([(x + W * .035 + H * .04 * cos(t * 8), y0 - H * .035 + H * .04 * sin(t * 8)), (x + W * .165 + H * .03 * cos(t * 8), y0 + H * .03 * sin(t * 8))], (214, 218, 228, 255), H * .020)
+        for q in range(7): u = (t * .55 + q / 7.0) % 1.0; tron(x + W * (.206 - .30 * u), y0 - H * (.60 + .20 * u + .02 * sin(q * 3)), H * (.030 + .085 * u) * (1 + .35 * nhip), (240, 242, 248, int(215 * (1 - u))))
+    elif k == 'quat_giay':
+        c, y0 = W / 2, H * .95; n = 21; v = muc(n, True); m = min(1.0, float(b[1:30].mean()) * 2 * o.nhay); mo_ = 1.18 + .12 * m
+        for q in range(n):
+            a1, a2 = ((q / float(n)) * 2 - 1) * mo_, (((q + 1) / float(n)) * 2 - 1) * mo_; r1, r2 = H * .30, H * (.74 + .16 * v[q]); P4 = lambda a_, r: (c + r * sin(a_), y0 - r * cos(a_)); am = (a1 + a2) / 2; d.polygon([P4(a1, r1), P4(a1, r2 * .985), P4(am, r2), P4(am, r1)], fill=mau(.12)); d.polygon([P4(am, r1), P4(am, r2), P4(a2, r2 * .985), P4(a2, r1)], fill=mau(.0)); h_ = H * (.02 + .30 * v[q]); w_ = (a2 - a1) * .30; rr = H * .36; d.polygon([P4(am - w_, rr), P4(am - w_, rr + h_), P4(am + w_, rr + h_), P4(am + w_, rr)], fill=mau(.45 + .5 * abs(q - 10) / 10.0)); day([P4(am, 0), P4(am, r1 * 1.02)], (112, 66, 34, 255), W * .008)
+        for k_ in (-1, 1): day([(c, y0), (c + k_ * H * .80 * sin(mo_), y0 - H * .80 * cos(mo_))], (84, 48, 22, 255), W * .014)
+        tron(c, y0, H * .030, (226, 178, 80, 255))
+    elif k == 'dan_hac':
+        go = mau(.5); day([(W * .12, H * .93), (W * .16, H * .10)], go, W * .060); cu = [(W * (.16 + .74 * u), H * (.10 + .10 * math.sin(u * math.pi * 1.6) * -1 + .13 * u)) for u in np.linspace(0, 1, 26)]; than = [(W * (.12 + .78 * u), H * (.93 - .70 * u ** 1.35)) for u in np.linspace(0, 1, 26)]; n = 15; v = muc(n)
+        for q in range(n):
+            u = .10 + .80 * q / (n - 1.0); j = int(u * 25); (xa, ya), (_, yb) = cu[j], than[min(25, j)]; xb = xa; uu = (xb / W - .12) / .78; yb = H * (.93 - .70 * max(0, uu) ** 1.35); yy = np.linspace(0, 1, 14); A_ = W * (.002 + .022 * v[q]); pts = [(xa + A_ * math.sin(z * math.pi) * cos(t * (33 + q * 3)), ya + (yb - ya) * z) for z in yy]; day(pts, (255, 250, 230, int(130 + 125 * v[q])), W * (.007 + .008 * v[q]))
+        day(than, mau(.5, 255, .80), W * .085); day(than, go, W * .045); day(cu, go, W * .060); tron(W * .155, H * .075, W * .065, mau(0)); tron(W * .90, H * .23, W * .045, mau(0)); hop(W * .02, H * .93, W * .42, H * .985, W * .02, mau(.5, 255, .8))
+        for q in range(3): u = (t * .4 + q / 3.0) % 1; _ve_icon(d, 'not', W * (.62 + .26 * u + .04 * sin(u * 8)), H * (.62 + .22 * (q % 2) - .10 * u), W * .10, mau(0, 255 * min(1, u * 5) * (1 - u)))
+    elif k == 'den_dau':
+        c = W / 2; m = min(1.0, float(b[1:24].mean()) * 2.4 * o.nhay)
+        for r in (.48, .38, .28): tron(c, H * .36, W * (r - .02 + .02 * m), mau(.6, (26 if r > .4 else 44) + 34 * m))
+        d.polygon([(W * .34, H * .62), (W * .24, H * .44), (W * .26, H * .30), (W * .38, H * .17), (W * .40, H * .05), (W * .60, H * .05), (W * .62, H * .17), (W * .74, H * .30), (W * .76, H * .44), (W * .66, H * .62)], fill=(255, 244, 214, 70)); 
+        for lop, z in enumerate((1.0, .68, .38)): h_ = H * (.10 + .20 * m) * z; w_ = W * (.085 + .030 * m) * (z * .7 + .3); g = W * .020 * sin(t * 9 + lop) * (1 + m); d.polygon([(c - w_ * .5, H * .60), (c - w_, H * .60 - h_ * .30), (c - w_ * .55 + g * .4, H * .60 - h_ * .66), (c + g, H * .60 - h_), (c + w_ * .60 + g * .4, H * .60 - h_ * .60), (c + w_, H * .60 - h_ * .28), (c + w_ * .5, H * .60)], fill=mau(1 - lop * .5))
+        day([(W * .34, H * .62), (W * .24, H * .44), (W * .26, H * .30), (W * .38, H * .17), (W * .40, H * .05)], (255, 255, 255, 190), W * .014); day([(W * .66, H * .62), (W * .76, H * .44), (W * .74, H * .30), (W * .62, H * .17), (W * .60, H * .05)], (255, 255, 255, 190), W * .014); dg = (190, 140, 62, 255); hop(W * .32, H * .605, W * .68, H * .665, 8, dg); tron(W * .76, H * .64, W * .035, dg); day([(W * .66, H * .64), (W * .76, H * .64)], dg, W * .016)
+        d.ellipse([W * .18, H * .66, W * .82, H * .86], fill=(150, 104, 40, 255)); hop(W * .40, H * .84, W * .60, H * .91, 4, dg); d.ellipse([W * .24, H * .89, W * .76, H * .985], fill=dg); v = muc(11, True)
+        for q in range(11): h_ = H * (.004 + .055 * v[q]); x = c + (q - 5) * W * .048; hop(x - W * .015, H * .76 - h_, x + W * .015, H * .76 + h_, 5, mau(.1))
+    elif k == 'bang_lat':
+        def nen(e): e.rounded_rectangle([0, 0, W - 1, H - 1], radius=H * .05, fill=(28, 30, 36, 255), outline=(90, 94, 108, 255), width=int(H * .014))
+        tinh(nen); n = 18; tx = re.sub(r'\s+', ' ', ten).upper(); dt = t - bd; ch = (tx if len(tx) <= n else (tx + '   ') * 2); lech = 0 if len(tx) <= n or dt < 4 else int((dt - 4) * 2.2) % (len(tx) + 3); hien = ch[lech:lech + n].ljust(n); o_ = W * .95 / n; rs = np.random.RandomState(i // 2)
+        for q in range(n):
+            x = W * .025 + q * o_; hop(x + o_ * .05, H * .10, x + o_ * .95, H * .46, 8, (48, 51, 60, 255)); lat = 0 <= dt < .5 + q * .07; c_ = 'ABCDEGHKLMNORSTUVXY0123456789'[rs.randint(29)] if lat else hien[q]
+            if c_.strip(): chu(c_, x + o_ * .5, H * .285, H * .150, True, 'mm', mau(0))
+            d.line([(x + o_ * .05, H * .28), (x + o_ * .95, H * .28)], fill=(22, 24, 30, 255), width=4)
+        m_ = 36; v = muc(m_, True); w_ = W * .95 / m_
+        for q in range(m_):
+            for e_ in range(7): d.rectangle([W * .025 + q * w_ + w_ * .12, H * (.885 - e_ * .058), W * .025 + (q + 1) * w_ - w_ * .12, H * (.928 - e_ * .058)], fill=mau(e_ / 6.0) if e_ < v[q] * 7.6 else (48, 51, 60, 255))
+    elif k == 'trong':
+        m1, m2, m3 = (min(1.0, float(b[a_:e_].mean()) * 1.8 * o.nhay) for a_, e_ in ((0, 6), (10, 24), (32, 58)))
+        for x, g0 in ((.10, -.10), (.90, .10)): cy = H * .20 + H * .012 * sin(t * 19) * m3 * 3; day([(W * x, cy), (W * (x + (.04 if x < .5 else -.04)), H * .96)], (150, 154, 168, 255), W * .008); g = g0 + .10 * m3 * sin(t * 14); L = W * .105; day([(W * x - L * cos(g), cy - L * sin(g)), (W * x + L * cos(g), cy + L * sin(g))], mau(.95), H * .030); tron(W * x, cy, H * .022, (150, 120, 50, 255))
+        def trg(x, y, rx, h_, u): dd = H * .010 * u; hop(W * (x - rx), H * y, W * (x + rx), H * (y + h_), H * .03, mau(0, 255, .85)); d.ellipse([W * (x - rx), H * (y + h_ - .045), W * (x + rx), H * (y + h_ + .045)], fill=mau(0, 255, .85)); hop(W * (x - rx), H * (y + h_ - .03), W * (x + rx), H * (y + h_), 4, (206, 210, 222, 255)); d.ellipse([W * (x - rx), H * (y - .060), W * (x + rx), H * (y + .060)], fill=(206, 210, 222, 255)); d.ellipse([W * (x - rx * .92), H * (y - .046) + dd, W * (x + rx * .92), H * (y + .046) + dd], fill=mau(1, 255) if u > .5 else (250, 248, 240, 255))
+        trg(.335, .20, .105, .20, m2); trg(.665, .20, .105, .20, min(1, m2 * .8 + m3 * .4)); trg(.145, .56, .115, .20, m3); trg(.855, .52, .125, .28, m2); R = H * .335 * (1 + .04 * m1); tron(W * .5, H * .655, R, mau(0, 255, .70), (206, 210, 222, 255), H * .030); tron(W * .5, H * .655, R * .82, (250, 248, 240, 255)); v = muc(13, True)
+        for q in range(13): h_ = H * (.012 + .17 * v[q]); x = W * .5 + (q - 6) * R * .105; hop(x - R * .035, H * .655 - h_, x + R * .035, H * .655 + h_, 5, mau(0))
+    elif k == 'canh_buom':
+        c, cy = W / 2, H * .50; vo = .80 + .20 * cos(t * 2.4) * (.6 + .8 * nhip); vo = min(1.0, max(.55, vo)); v = muc(28)
+        for k_ in (-1, 1):
+            for lop, z in enumerate((1.0, .74, .48)):
+                for phan, (g0, g1, R) in enumerate(((.02, 1.22, .50), (-1.18, -.06, .38))):
+                    pts = [(c, cy)]
+                    for s_ in np.linspace(0, 1, 26): g = g0 + (g1 - g0) * s_; r = W * R * z * (math.sin(s_ * math.pi) ** .42) * (.74 + .34 * v[int((s_ if phan == 0 else 1 - s_) * 27)]) ; pts.append((c + k_ * r * cos(g) * vo, cy - r * sin(g)))
+                    d.polygon(pts, fill=mau(1 - lop * .5))
+            for q in range(4): g = .30 + q * .22; r = W * .41; tron(c + k_ * r * cos(g) * vo, cy - r * sin(g), W * .013, (255, 255, 255, 235))
+            day([(c, H * .38), (c + k_ * W * .05, H * .22), (c + k_ * W * .11, H * .15)], (50, 34, 50, 255), W * .008); tron(c + k_ * W * .11, H * .15, W * .012, (50, 34, 50, 255))
+        hop(c - W * .018, H * .34, c + W * .018, H * .72, W * .018, (50, 34, 50, 255)); tron(c, H * .34, W * .026, (50, 34, 50, 255))
+    elif k == 'phao_hoa':
+        for q in range(6):
+            tk = 1.9; u0 = t / tk + q / 6.0; dot = int(u0); u = u0 - dot; rs = np.random.RandomState(dot * 7 + q); x, y = W * rs.uniform(.16, .84), H * rs.uniform(.24, .56); c = rs.rand(); L = W * rs.uniform(.11, .17) * (.75 + .6 * min(1, float(b[2 + q * 7]) * 1.6))
+            if u < .22: s_ = u / .22; day([(x, H - (H - y) * s_), (x, min(H, H - (H - y) * s_ + H * .08))], mau(c, 220), W * .005); continue
+            s_ = (u - .22) / .78; r = L * (1 - (1 - s_) ** 3); a_ = 255 * min(1, (1 - s_) * 2.2)
+            for e_ in range(22): g = e_ * P / 22 + dot; r1 = r * (.45 + .30 * s_); g2 = H * .10 * s_ * s_; day([(x + r1 * cos(g), y + r1 * sin(g) + g2 * .6), (x + r * cos(g), y + r * sin(g) + g2)], mau(c, a_), W * .0048); tron(x + r * cos(g), y + r * sin(g) + g2, W * .0052 * (1.4 - s_), (255, 255, 255, int(a_)))
+            if s_ < .25: tron(x, y, W * .022 * (1 - s_ * 4) + 2, (255, 255, 255, int(255 * (1 - s_ * 4))))
+    elif k == 'thien_ha':
+        c, cy = W / 2, H / 2
+        if 'sao' not in o.chu_nho_anh: rs = np.random.RandomState(5); o.chu_nho_anh['sao'] = (rs.rand(420), rs.normal(0, 1, 420), rs.rand(420), rs.randint(0, 3, 420))
+        ub, lg, cs, nh = o.chu_nho_anh['sao']; r_ = ub ** .75; g = nh * P / 3 + r_ * 5.2 - t * .55 + lg * (.10 + .22 * (1 - r_)); m = b[(r_ * 52).astype(int) + 1] * o.nhay; R = W * .47 * r_ * (1 + .16 * m); X, Y = c + R * np.cos(g), cy + R * np.sin(g) * .72
+        for x, y, u, a_, z in zip(X.tolist(), Y.tolist(), r_.tolist(), m.tolist(), cs.tolist()): tron(x, y, W * (.0022 + .0030 * z + .0075 * min(1, a_)), mau(u, 130 + 125 * min(1, a_ * 1.6)))
+        for r, a_ in ((.115, 60), (.080, 120), (.048, 255)): tron(c, cy, W * r * (1 + .25 * nhip), (255, 250, 230, a_))
+    elif k == 'cuc_quang':
+        n = 80; x = np.linspace(0, 1, n)
+        for lop in range(3):
+            e_ = Image.new('RGBA', (W, H), mau(lop / 2.0, 0)); dd = ImageDraw.Draw(e_); p = np.clip(x * 50 + 1, 0, 62).astype(int); v = b[(p + lop * 7) % 60] * o.nhay; v = np.convolve(np.pad(v, 5, mode='edge'), np.ones(11) / 11, 'valid'); y0 = H * (.62 + lop * .08) + H * .10 * np.sin(x * 6 + t * (.7 + lop * .2) + lop * 2); cao = H * (.18 + .55 * np.clip(v * 1.5, 0, 1)) * (.75 + .25 * np.sin(x * 40 + t * 2 + lop)); bien = np.sin(x * math.pi) ** .6; w_ = int(W / n) + 2
+            for q in range(n):
+                X, yb, h_, be = x[q] * W, y0[q], cao[q], bien[q]
+                for z in range(7): dd.rectangle([X, yb - h_ * (z + 1) / 7.0, X + w_, yb - h_ * z / 7.0], fill=mau(lop / 2.0 + .12 * z / 7.0, 165 * be * (1 - z / 7.0) ** 1.3))
+                dd.rectangle([X, yb, X + w_, yb + H * .018], fill=mau(lop / 2.0, 210 * be))
+            im.alpha_composite(e_)
+    elif k == 'hang_ngoc':
+        n = 9; v = muc(n, True); o_ = W / n
+        for q in range(n):
+            s_ = o_ * .47 * (.55 + .50 * v[q]); x, y = o_ * (q + .5), H * .5 - H * .08 * v[q]; u = abs(q - 4) / 4.0; T_, G, D = y - s_ * .72, y - s_ * .22, y + s_ * 1.05
+            d.polygon([(x - s_ * .58, T_), (x + s_ * .58, T_), (x + s_, G), (x, D), (x - s_, G)], fill=mau(1 - u)); d.polygon([(x - s_ * .58, T_), (x, T_), (x - s_ * .42, G), (x - s_, G)], fill=mau(0, 255)); d.polygon([(x - s_ * .42, G), (x + s_ * .42, G), (x, D)], fill=mau(.18, 255)); d.polygon([(x + s_ * .42, G), (x + s_, G), (x, D)], fill=mau(.5, 255, .72)); d.polygon([(x - s_ * .42, G), (x, T_), (x + s_ * .42, G)], fill=(255, 255, 255, 255))
+            z = max(0.0, sin(t * 3 + q * 1.9)) ** 6 * s_ * .55
+            if z > 3: a_, e_ = x + s_ * .55, T_; d.polygon([(a_, e_ - z), (a_ + z * .18, e_ - z * .18), (a_ + z, e_), (a_ + z * .18, e_ + z * .18), (a_, e_ + z), (a_ - z * .18, e_ + z * .18), (a_ - z, e_), (a_ - z * .18, e_ - z * .18)], fill=(255, 255, 255, 255))
+    elif k == 'xoan_tron':
+        c = W / 2; n = 110; v = muc(n)
+        for q in range(n): u = q / (n - 1.0); g = u * P * 3.1 - t * .7; r = W * (.045 + .36 * u); h_ = W * (.006 + .075 * v[q]) * (.45 + .75 * u); day([(c + (r - h_ * .35) * cos(g), c + (r - h_ * .35) * sin(g)), (c + (r + h_) * cos(g), c + (r + h_) * sin(g))], mau(u), W * (.005 + .008 * u))
+        tron(c, c, W * (.022 + .018 * nhip), mau(0))
+    elif k == 'khoi_xep':
+        n = 20; v = muc(n); D = o.chu_nho_anh.get('dinh'); D = np.zeros(n) if D is None or i == 0 else D; D = np.maximum(v, D - .016); o.chu_nho_anh['dinh'] = D; o_ = W / n; m_ = 12
+        for q in range(n):
+            so_ = int(round(v[q] * m_)); x0, x1 = q * o_ + o_ * .10, (q + 1) * o_ - o_ * .10
+            for e_ in range(max(1, so_)): y = H * (.97 - e_ * .078); c = mau(e_ / (m_ - 1.0)); hop(x0, y - H * .062, x1, y, 6, c); d.rectangle([x0 + 6, y - H * .054, x1 - 6, y - H * .042], fill=tuple(min(255, z + 70) for z in c[:3]) + (255,))
+            y = H * (.97 - max(1.2, D[q] * m_ + .35) * .078); hop(x0, y - H * .022, x1, y, 4, (255, 255, 255, 235))
+    elif k == 'gon_nuoc':
+        c, cy = W / 2, H * .62
+        for q in range(8): u = (t * .34 + q / 8.0) % 1.0; m = min(1.0, float(b[2 + int((1 - u) * 34)]) * 1.7 * o.nhay); r = W * .49 * u; a_ = 255 * (1 - u) * (.35 + .65 * m); w_ = max(2, H * (.010 + .036 * m) * (1 - u * .5)); d.ellipse([c - r, cy - r * .31, c + r, cy + r * .31], outline=mau(.2 + .8 * u, a_), width=int(w_))
+        u = (t * 1.1) % 1.0; y = H * (.02 + .58 * u * u); s_ = H * .050 * (1 + .4 * nhip); d.polygon([(c, y - s_ * 2.1), (c + s_ * .86, y - s_ * .3), (c - s_ * .86, y - s_ * .3)], fill=mau(.6)); tron(c, y, s_, mau(.6)); d.ellipse([c - s_ * .5, y - s_ * .45, c - s_ * .1, y + s_ * .15], fill=(255, 255, 255, 220))
+    elif k == 'bong_bay':
+        n = 11; v = muc(n, True); rs = np.random.RandomState(2); lg = rs.uniform(-.06, .06, n); c0 = (W * .5, H * .99)
+        vt = [(W * (.07 + .86 * q / (n - 1.0)) + W * .008 * sin(t * 1.5 + q), H * (.50 + lg[q] - .26 * v[q]) + H * .02 * sin(t * 1.9 + q * 1.3)) for q in range(n)]
+        for q, (x, y) in enumerate(vt): R = W * .036 * (1 + .18 * v[q]); ys = np.linspace(0, 1, 10); day([(x + (c0[0] - x) * z ** 2.0, y + R * 1.25 + (c0[1] - y - R * 1.25) * z) for z in ys], (255, 255, 255, 170), 3)
+        for q, (x, y) in enumerate(vt): R = W * .036 * (1 + .18 * v[q]); c = mau((q % 5) / 4.0); d.ellipse([x - R, y - R * 1.2, x + R, y + R * 1.2], fill=c); d.polygon([(x, y + R * 1.12), (x - R * .20, y + R * 1.40), (x + R * .20, y + R * 1.40)], fill=c); d.ellipse([x - R * .55, y - R * .85, x - R * .12, y - R * .25], fill=tuple(int(z + (255 - z) * .6) for z in c[:3]) + (255,))
+    elif k == 'hoa_dao':
+        go = (92, 56, 40, 255); f_ = lambda u: H * (.78 - .46 * u + .07 * sin(u * 7)); pts = [(W * (.01 + .97 * u), f_(u)) for u in np.linspace(0, 1, 30)]
+        for q in range(29): day(pts[q:q + 2], go, H * (.050 - .0013 * q))
+        rs = np.random.RandomState(12); n = 19; v = muc(n)
+        for q in range(n):
+            u = (q + .6) / n; x, y = W * (.02 + .90 * u), f_(u * .93); k_ = 1 if q % 2 else -1; L = H * rs.uniform(.08, .25); ex, ey = x + L * rs.uniform(-.1, .6), y + k_ * L; ey = min(H * .88, max(H * .12, ey)); day([(x, y), (ex, ey)], go, H * .014); R = H * (.050 + .075 * v[q]); g0 = q + .2 * sin(t + q)
+            for e_ in range(5): g = g0 + e_ * P / 5; tron(ex + R * .58 * cos(g), ey + R * .58 * sin(g), R * .50, mau(.25 + .5 * (q % 3) / 2.0))
+            for e_ in range(5): g = g0 + e_ * P / 5; tron(ex + R * .50 * cos(g), ey + R * .50 * sin(g), R * .24, mau(.02))
+            tron(ex, ey, R * .22, (225, 60, 90, 255)); tron(ex, ey, R * .10, (255, 226, 120, 255))
+        for q in range(12): u = (t * (.10 + .03 * (q % 4)) + q * .083) % 1.0; x = W * ((q * .37 + .10 * u + .02 * sin(u * 14 + q)) % 1.0); y = H * u; s_ = H * .024; g = t * 2 + q; d.polygon([(x + s_ * cos(g), y + s_ * sin(g)), (x - s_ * .6 * sin(g), y + s_ * .6 * cos(g)), (x - s_ * cos(g), y - s_ * sin(g)), (x + s_ * .6 * sin(g), y - s_ * .6 * cos(g))], fill=mau(.3, 235 * min(1, (1 - u) * 5)))
+    elif k == 'vuong_mien':
+        n = 13; v = muc(n, True); y0 = H * .76; o_ = W * .88 / n; rs_ = [(220, 38, 60, 255), (37, 99, 235, 255), (22, 163, 74, 255)]
+        for q in range(n):
+            x = W * .06 + o_ * (q + .5); goc = .16 if q % 2 else .34; h_ = H * (goc + .24 * v[q]); d.polygon([(x - o_ * .5, y0), (x - o_ * .42, y0 - h_ * .55), (x, y0 - h_), (x + o_ * .42, y0 - h_ * .55), (x + o_ * .5, y0)], fill=mau(.0 if q % 2 else .5)); R = o_ * (.24 if q % 2 else .34); tron(x, y0 - h_ - R * .6, R, (255, 250, 236, 255) if q % 2 else rs_[q // 2 % 3]); tron(x - R * .3, y0 - h_ - R * .9, R * .28, (255, 255, 255, 230))
+        hop(W * .045, y0 - H * .02, W * .955, H * .96, H * .05, mau(.5)); hop(W * .065, y0 + H * .005, W * .935, y0 + H * .030, 4, mau(0)); hop(W * .065, H * .905, W * .935, H * .93, 4, mau(0))
+        for q in range(9): x = W * (.5 + (q - 4) * .098); s_ = H * (.040 + .016 * nhip); d.polygon([(x, H * .865 - s_ * 1.3), (x + s_, H * .865), (x, H * .865 + s_ * .9), (x - s_, H * .865)], fill=rs_[q % 3])
+    elif k == 'canh_chim':
+        c, cy = W / 2, H * .62; vo = .10 * sin(t * 2.2) + .12 * nhip; v = muc(16)
+        for k_ in (-1, 1):
+            for lop, (n, z, u0) in enumerate(((16, 1.0, 1.0), (12, .66, .5), (8, .38, 0.0))):
+                for q in range(n):
+                    s_ = q / (n - 1.0); g = -.52 + 1.50 * s_ + vo * s_; goc = W * (.030 + .060 * s_); L = W * z * (.20 + .235 * s_ ** .7) * (.80 + .28 * v[q]); w_ = W * .015 * (1.15 - .25 * lop); x0, y0 = c + k_ * goc * cos(g * .6), cy - H * .10 * s_; x1, y1 = x0 + k_ * L * cos(g), y0 - L * sin(g) * .82; px, py = -(y1 - y0), (x1 - x0); r = max(1.0, math.hypot(px, py)); px, py = px / r * w_, py / r * w_; xm, ym = x0 + (x1 - x0) * .62, y0 + (y1 - y0) * .62
+                    d.polygon([(x0, y0), (xm + px, ym + py), (x1, y1), (xm - px, ym - py)], fill=mau(u0 + (.0 if q % 2 else .12 if u0 < 1 else -.12)))
+        _ve_icon(d, 'tim', c, cy, H * (.20 + .06 * nhip), mau(0))
+    elif k == 'cau_vong':
+        c, y0 = W / 2, H * .92; n = 6; m = [min(1.0, float(b[1 + q * 9:10 + q * 9].mean()) * 1.9 * o.nhay) for q in range(n)]; R = H * .87
+        for q in range(n): r = R - q * H * .088; w_ = H * (.030 + .046 * m[q]); d.arc([c - r, y0 - r, c + r, y0 + r], 180, 360, fill=mau(q / (n - 1.0)), width=int(w_))
+        for k_ in (-1, 1):
+            x = c + k_ * (R - H * .22); s_ = 1 + .10 * nhip
+            for a_, e_, r in ((-.20, -.02, .085), (-.07, -.075, .120), (.09, -.055, .105), (.21, -.01, .075)): tron(x + H * a_, y0 + H * e_, H * r * s_, (255, 255, 255, 255))
+            hop(x - H * .27, y0 - H * .03, x + H * .28, y0 + H * .072, H * .05, (255, 255, 255, 255))
+    elif k == 'mua_sao':
+        rs = np.random.RandomState(21); p = rs.rand(60, 3); v = muc(60)
+        for q in range(60): s_ = W * (.0016 + .0060 * v[q] * p[q, 2]); tron(W * p[q, 0], H * p[q, 1], s_, (255, 255, 255, int(90 + 165 * abs(sin(t * 1.5 + q)))))
+        for q in range(12):
+            tk = 1.5 + .25 * (q % 5); u0 = t / tk + q * .37; dot = int(u0); u = u0 - dot; r2 = np.random.RandomState(dot * 13 + q); m = min(1.0, float(b[2 + q * 4]) * 1.8 * o.nhay); x0, y0 = W * r2.uniform(.10, 1.15), H * r2.uniform(-.15, .35); L = W * (.08 + .16 * m); x, y = x0 - W * .55 * u, y0 + H * .95 * u; a_ = math.sin(u * math.pi); dx, dy = L * .865, -L * .50 * 1.0
+            for z in range(6): day([(x + dx * z / 6.0, y + dy * z / 6.0), (x + dx * (z + 1) / 6.0, y + dy * (z + 1) / 6.0)], mau(z / 6.0, 255 * a_ * (1 - z / 6.0) ** 1.5), W * .0075 * (1 - z / 7.0))
+            tron(x, y, W * (.0055 + .0035 * m), (255, 255, 255, int(255 * a_)))
+    elif k == 'phi_tieu':
+        n = 13; v = muc(n, True); o_ = W / (n + 1.0)
+        for q in range(n): k_ = 0 if q == 6 else (-1 if q < 6 else 1); x = o_ * (q + 1); h_ = H * (.08 + .38 * v[q]); w_ = o_ * .34; s_ = o_ * .42; c = mau(abs(q - 6) / 6.0); (d.polygon([(x - k_ * s_, H * .5 - h_), (x - k_ * s_ + k_ * w_, H * .5 - h_), (x + k_ * s_, H * .5), (x - k_ * s_ + k_ * w_, H * .5 + h_), (x - k_ * s_, H * .5 + h_), (x + k_ * (s_ - w_), H * .5)], fill=c) if k_ else d.polygon([(x, H * .5 - h_), (x + s_ * .8, H * .5), (x, H * .5 + h_), (x - s_ * .8, H * .5)], fill=c))
+    def gr(khoa, ham):      # ảnh màu chuyển tính sẵn 1 lần
+        if khoa not in o.chu_nho_anh: o.chu_nho_anh[khoa] = Image.fromarray(np.ascontiguousarray(ham()).astype(np.uint8), 'RGB').convert('RGBA')
+        return o.chu_nho_anh[khoa]
+    def doc(a=0.0, e=1.0, y0=0.0, y1=1.0): return lambda: np.repeat(_dai_mau(o.mau, a + (e - a) * np.clip((np.linspace(0, 1, H) - y0) / (y1 - y0), 0, 1))[:, None, :3], W, 1)
+    def ngang(a=0.0, e=1.0): return lambda: np.repeat(_dai_mau(o.mau, np.linspace(a, e, W))[None, :, :3], H, 0)
+    def phu(ve, g, mo_=255):      # tô màu chuyển vào hình do ve() vẽ trên mặt nạ
+        m = Image.new('L', (W, H), 0); ve(ImageDraw.Draw(m)); e = g.copy(); e.putalpha(m if mo_ >= 255 else m.point([int(q * mo_ / 255) for q in range(256)])); im.alpha_composite(e)
+    def muot(v, n, w=3):      # đường cong mượt qua các mức
+        x = np.linspace(0, len(v) - 1, n); y = np.interp(x, np.arange(len(v)), v); kk = np.hanning(2 * w + 3)[1:-1]; return np.convolve(np.pad(y, w, mode='edge'), kk / kk.sum(), 'valid')
+    def cong(pt, n=120, kin=True):      # đường cong trơn qua các điểm
+        a_ = np.array(pt + pt[:3]) if kin else np.array([pt[0]] + pt + [pt[-1]] * 2); L_ = len(pt) if kin else len(pt) - 1; u = np.linspace(1, L_ + 1, n); j_ = np.minimum(u.astype(int), L_); f_ = (u - j_)[:, None]; p0, p1, p2, p3 = a_[j_ - 1], a_[j_], a_[j_ + 1], a_[np.minimum(j_ + 2, len(a_) - 1)]
+        return [(W * x, H * y) for x, y in .5 * (2 * p1 + (p2 - p0) * f_ + (2 * p0 - 5 * p1 + 4 * p2 - p3) * f_ ** 2 + (3 * p1 - p0 - 3 * p2 + p3) * f_ ** 3)]
+    if k == 'lua_neon':
+        x = np.linspace(0, 1, 70); be = np.sin(x * math.pi) ** 1.2; m = [min(1.0, float(b[a_:e_].mean()) * 1.9 * o.nhay) for a_, e_ in ((1, 12), (12, 30), (30, 56))]
+        for q in range(26):
+            u = q / 25.0; A_ = H * (.06 + .34 * (m[0] * (1 - u) + m[2] * u)); y = H * .5 + be * (A_ * np.sin(x * 7.5 + t * 1.5 + u * 1.7) * cos(u * 2.4 + t * .5) + H * .12 * m[1] * np.sin(x * 15 - t * 2.1 + u * 2.6)); pts = list(zip((x * W).tolist(), y.tolist()))
+            for s_ in range(0, 69, 3): d.line(pts[s_:s_ + 4], fill=mau(x[s_], (110 + 145 * (1 - abs(u - .5) * 1.5)) * be[min(69, s_ + 2)]), width=3 if q % 5 else 5)
+    elif k == 'qua_cau':
+        c = W / 2; g = np.linspace(0, P, 90, endpoint=False); v = muot(np.concatenate([b[1:30], b[1:30][::-1]]), 90, 4) * o.nhay
+        for lop in range(4):
+            z = 1 - lop * .17; r = W * .30 * z * (1 + .10 * np.sin(3 * g + t * (1.1 + lop * .4) + lop) + .07 * np.sin(5 * g - t * 1.7 + lop * 2)) * (1 + .42 * np.roll(v, lop * 22)); e_ = Image.new('RGBA', (W, H), mau(lop / 3.0, 0)); ImageDraw.Draw(e_).polygon([(c + r_ * cos(a_), c + r_ * sin(a_)) for r_, a_ in zip(r, g)], fill=mau(lop / 3.0, 105), outline=mau(lop / 3.0, 255), width=3); im.alpha_composite(e_)
+        e_ = Image.new('RGBA', (W, H), (255, 255, 255, 0)); ImageDraw.Draw(e_).ellipse([c - W * .17, c - W * .22, c - W * .02, c - W * .12], fill=(255, 255, 255, 110)); im.alpha_composite(e_); tron(c, c, W * (.035 + .03 * nhip), (255, 255, 255, 235))
+    elif k == 'cot_kinh':
+        n = 25; v = muc(n, True); o_ = W * .94 / n; y0 = H * .66; X = [W * .03 + q * o_ for q in range(n)]; h_ = [H * (.02 + .56 * float(z)) for z in v]
+        def ve1(e): [e.rounded_rectangle([x + o_ * .14, y0 - z, x + o_ * .86, y0], radius=o_ * .2, fill=255) for x, z in zip(X, h_)]
+        phu(ve1, gr('g', doc(0, 1, .08, .66)))
+        def ve2(e):
+            for x, z in zip(X, h_):
+                for s_ in range(6): e.rectangle([x + o_ * .14, y0 + H * .015 + z * .5 * s_ / 6, x + o_ * .86, y0 + H * .015 + z * .5 * (s_ + 1) / 6], fill=int(105 * (1 - s_ / 6.0) ** 1.4))
+        phu(ve2, gr('g2', doc(1, .3, .66, 1)))
+        def ve3(e): [e.rounded_rectangle([x + o_ * .22, y0 - z + o_ * .10, x + o_ * .40, y0 - 4], radius=o_ * .09, fill=105) for x, z in zip(X, h_) if z > o_ * .3]
+        phu(ve3, gr('tr', lambda: np.full((H, W, 3), 255)))
+    elif k == 'nui_sang':
+        x = np.linspace(W * .02, W * .98, 130); be = np.sin(np.linspace(0, math.pi, 130)) ** .5
+        for lop in (2, 1, 0):
+            v = muot(np.roll(muc(34, True), lop * 3), 130, 5); y = H * .90 - H * (.04 + .74 * np.clip(v * (1 - lop * .16) * 1.15, 0, 1)) * be; pts = list(zip(x.tolist(), y.tolist()))
+            def ve(e, pts=pts): e.polygon([(W * .02, H * .90)] + pts + [(W * .98, H * .90)], fill=255)
+            phu(ve, gr('g', doc(0, 1, .05, .90)), (200, 100, 60)[lop])
+            if lop == 0: day(pts, (255, 255, 255, 255), H * .012)
+        d.line([(W * .02, H * .905), (W * .98, H * .905)], fill=mau(.5, 200), width=3)
+    elif k == 'song_mong':
+        n = 71; v = muc(n, True); be = np.sin(np.linspace(.12, math.pi - .12, n)) ** .8
+        for q in range(n): h_ = H * (.014 + .40 * v[q] * be[q]); x = W * (.03 + .94 * q / (n - 1.0)); hop(x - W * .0022, H * .5 - h_, x + W * .0022, H * .5 + h_, 9, mau(q / (n - 1.0), 90 + 165 * be[q]))
+    elif k == 'vanh_sang':
+        c = W / 2; n = 96; v = muot(np.concatenate([muc(24), muc(24)[::-1], muc(24), muc(24)[::-1]]), n, 1); g0 = t * .25; R = W * (.255 + .012 * nhip)
+        for q in range(n): g = q * P / n + g0; u = abs(q / (n / 2.0) - 1); r2 = R + W * (.008 + .165 * v[q]); r1 = R - W * (.004 + .075 * v[q]); day([(c + (R + W * .012) * cos(g), c + (R + W * .012) * sin(g)), (c + r2 * cos(g), c + r2 * sin(g))], mau(u), W * .0080); day([(c + (R - W * .012) * cos(g), c + (R - W * .012) * sin(g)), (c + r1 * cos(g), c + r1 * sin(g))], mau(u, 130), W * .0060)
+        d.ellipse([c - R, c - R, c + R, c + R], outline=(255, 255, 255, 255), width=int(W * .0065))
+        for q in range(3): g = t * (1.2 + q * .3) + q * 2.1; tron(c + R * cos(g), c + R * sin(g), W * .012, (255, 255, 255, 255))
+        v2 = muc(9, True)
+        for q in range(9): h_ = W * (.010 + .085 * v2[q]); x = c + (q - 4) * W * .026; hop(x - W * .0075, c - h_, x + W * .0075, c + h_, 9, mau(q / 8.0))
+    elif k == 'hat_bui':
+        if 'p' not in o.chu_nho_anh: o.chu_nho_anh['p'] = np.random.RandomState(4).rand(210, 5)
+        for x0, y0, s0, vt, u in o.chu_nho_anh['p'].tolist():
+            m = min(1.0, float(b[2 + int(abs(x0 - .5) * 2 * 48)]) * 1.7 * o.nhay); y = (y0 - t * (.03 + .07 * vt)) % 1.0; a_ = math.sin(y * math.pi) * math.sin(min(1, max(0, x0)) * math.pi) ** .5; x = W * (x0 + .012 * sin(t * (.8 + vt) + u * 9)); yy = H * (.5 + (y - .5) * (.45 + .50 * m)); s_ = W * (.0012 + .0026 * s0 + .0060 * m * s0); tron(x, yy, s_, mau(u, 255 * a_ * (.35 + .65 * m)))
+        x = np.linspace(.04, .96, 60); v = muot(muc(30, True), 60, 3); pts = [(W * a_, H * (.5 + .20 * z * sin(a_ * 26 + t * 2.2) * math.sin(a_ * math.pi))) for a_, z in zip(x, v)]; day(pts, mau(0, 230), H * .010)
+    elif k == 'mat_song':
+        n, m_ = 46, 13
+        for r_ in range(m_):
+            u = r_ / (m_ - 1.0); y0 = H * (.34 + .50 * u ** 1.5); rong = .34 + .62 * u
+            for q in range(n):
+                w_ = q / (n - 1.0) * 2 - 1; m = min(1.0, float(b[1 + int(abs(w_) * 40) + r_ % 4]) * 1.6 * o.nhay) * (1 - .55 * abs(w_)); y = y0 - H * (.05 + .30 * u) * m * (.6 + .4 * sin(w_ * 5 + u * 6 - t * 3)) - H * .035 * sin(w_ * 4 + t * 1.6 + u * 5); tron(W * (.5 + .5 * w_ * rong), y, W * (.0010 + .0030 * u + .0022 * m), mau(min(1, m * 1.1 + .1 * u), 70 + 185 * u ** .7))
+    elif k == 'vien_nang':
+        def nen(e): e.rounded_rectangle([0, 0, W - 1, H - 1], radius=H * .5, fill=(10, 10, 12, 255), outline=(58, 58, 66, 255), width=4)
+        tinh(nen); R = H * .34; c, cy = H * .5, H * .5; tron(c, cy, R, mau(.2)); tron(c, cy, R * .86, (30, 30, 36, 255)); g = t * 2.4
+        for q in range(2): d.pieslice([c - R * .80, cy - R * .80, c + R * .80, cy + R * .80], math.degrees(g) + q * 180, math.degrees(g) + q * 180 + 46, fill=(64, 64, 74, 255))
+        tron(c, cy, R * .34, mau(.2)); tron(c, cy, R * .08, (10, 10, 12, 255)); chu(ten, H * 1.02, H * .38, H * .25, True, rong=W - H * 2.5); chu(g_, H * 1.02, H * .68, H * .155, False, f=(160, 160, 172, 255)); x0 = H * 1.62; tiendo(x0, W - H * 1.62, H * .68, H * .022, (60, 60, 70, 255)); v = muc(6)
+        for q in range(6): h_ = H * (.03 + .27 * v[q]); x = W - H * (1.22 - q * .135); hop(x - H * .036, H * .5 - h_, x + H * .036, H * .5 + h_, 99, mau(q / 5.0))
+    elif k == 'the_chuyen_sac':
+        yy, xx = None, None
+        def mk(): a_, e_ = np.meshgrid(np.linspace(0, 1, W), np.linspace(0, 1, H)); return _dai_mau(o.mau, np.clip(a_ * .6 + e_ * .4, 0, 1).ravel())[:, :3].reshape(H, W, 3)
+        phu(lambda e: e.rounded_rectangle([0, 0, W - 1, H - 1], radius=H * .11, fill=255), gr('g', mk)); S = H * .50; x0, y0 = W * .055, H * .12; hop(x0, y0, x0 + S, y0 + S, H * .07, (255, 255, 255, 255)); v2 = muc(7, True)
+        for q in range(7): h_ = S * (.04 + .36 * v2[q]); x = x0 + S * (.5 + (q - 3) * .105); hop(x - S * .032, y0 + S * .5 - h_, x + S * .032, y0 + S * .5 + h_, 99, mau(q / 6.0))
+        x1 = x0 + S + W * .045; chu('NOW PLAYING', x1, H * .18, H * .062, True, f=(255, 255, 255, 235)); chu(ten, x1, H * .32, H * .125, True, rong=W * .955 - x1 - H * .02); v = muc(30, True); o_ = (W * .945 - x1) / 30
+        for q in range(30): h_ = H * (.006 + .085 * v[q]); hop(x1 + q * o_ + o_ * .2, H * .525 - h_, x1 + (q + 1) * o_ - o_ * .2, H * .525 + h_, 99, (255, 255, 255, 255))
+        tiendo(x0, W * .945, H * .735, H * .014, (236, 226, 246, 255)); chu(g_, x0, H * .80, H * .052, False); chu(t_, W * .945, H * .80, H * .052, False, 'rm')
+        for q, (ic, s_) in enumerate((('tim', .10), ('truoc', .10), ('dung_tron', .155), ('sau', .10), ('lap', .10))):
+            try: _ve_icon(d, ic, W * (.22 + q * .14), H * .885, H * s_ * (1 + (.25 * nhip if ic == 'tim' else 0)), tr)
+            except Exception: pass
+    elif k == 'the_dia_truot':
+        S = H * .90; x0, y0 = W * .012, H * .05
+        if 'dia' not in o.chu_nho_anh: o.chu_nho_anh['dia'] = _ve_dia(int(S * .94), 'than')
+        n = max(30, int(o.an['fps'] * 4)); q_ = i % n
+        if ('d', q_) not in o.chu_nho_anh: o.chu_nho_anh[('d', q_)] = o.chu_nho_anh['dia'].rotate(-360.0 * q_ / n, resample=Image.BILINEAR)
+        tr_ = min(1.0, max(0.0, (t - bd) / 1.2)) if t >= bd else 1.0; tr_ = 1 - (1 - tr_) ** 3; hop(x0 + S * .5, H * .12, W * .995, H * .88, H * .06, (20, 18, 24, 225)); im.alpha_composite(o.chu_nho_anh[('d', q_)], (int(x0 + S * (.06 + .42 * tr_)), int(y0 + S * .03)))
+        def mk(): a_, e_ = np.meshgrid(np.linspace(0, 1, W), np.linspace(0, 1, H)); return _dai_mau(o.mau, np.clip(a_ * W / S * .45 + e_ * .55, 0, 1).ravel())[:, :3].reshape(H, W, 3)
+        phu(lambda e: e.rounded_rectangle([x0, y0, x0 + S, y0 + S], radius=H * .035, fill=255), gr('g', mk)); v2 = muc(19, True)
+        for q in range(19): h_ = S * (.012 + .26 * v2[q]); x = x0 + S * (.5 + (q - 9) * .043); hop(x - S * .013, y0 + S * .5 - h_, x + S * .013, y0 + S * .5 + h_, 99, (255, 250, 236, 255))
+        x1 = x0 + S * 1.52; chu('NOW PLAYING', x1, H * .235, H * .062, True, f=mau(.1)); chu(ten, x1, H * .40, H * .125, True, rong=W * .97 - x1); v = muc(22, True); o_ = (W * .965 - x1) / 22
+        for q in range(22): h_ = H * (.006 + .075 * v[q]); hop(x1 + q * o_ + o_ * .2, H * .585 - h_, x1 + (q + 1) * o_ - o_ * .2, H * .585 + h_, 99, mau(q / 30.0))
+        tiendo(x1, W * .965, H * .73, H * .011, (90, 84, 96, 255)); chu(g_, x1, H * .805, H * .055, False); chu(t_, W * .965, H * .805, H * .055, False, 'rm')
+    elif k == 'tieu_de':
+        chu(ten, W * .5, H * .30, H * .30, True, 'mm', (255, 255, 255, 255), rong=W * .92); n = 61; v = muc(n, True); be = np.sin(np.linspace(.1, math.pi - .1, n))
+        for q in range(n): h_ = H * (.010 + .155 * v[q] * be[q]); x = W * (.5 + (q - 30) * .0125); hop(x - W * .0030, H * .70 - h_, x + W * .0030, H * .70 + h_, 99, mau(abs(q - 30) / 30.0, 120 + 135 * be[q]))
+        for k_ in (-1, 1): d.line([(W * .5 + k_ * W * .39, H * .70), (W * .5 + k_ * W * .485, H * .70)], fill=mau(.4), width=4); tron(W * .5 + k_ * W * .39, H * .70, H * .022, mau(.2))
+        chu(g_ + '  /  ' + t_, W * .5, H * .925, H * .085, False, 'mm', (235, 235, 240, 255))
+    elif k == 'piano_sang':
+        n = 28; v = muc(n); o_ = W * .96 / n; y0, y1 = H * .64, H * .97; x0 = W * .02
+        for q in range(n):
+            if v[q] > .22:
+                h_ = H * .58 * min(1, v[q] * 1.15); x = x0 + q * o_
+                for s_ in range(10): d.rectangle([x + o_ * .16, y0 - h_ * (s_ + 1) / 10, x + o_ * .84, y0 - h_ * s_ / 10], fill=mau(q / (n - 1.0), 235 * (1 - s_ / 10.0) ** 1.5))
+        for q in range(n): x = x0 + q * o_; nh = v[q] > .30; hop(x + 1, y0, x + o_ - 1, y1, 6, mau(q / (n - 1.0)) if nh else (250, 250, 252, 255))
+        for q in range(n - 1):
+            if q % 7 not in (2, 6): x = x0 + (q + 1) * o_; hop(x - o_ * .29, y0, x + o_ * .29, y0 + (y1 - y0) * .60, 5, (18, 18, 24, 255))
+        d.rectangle([x0, y0 - H * .012, x0 + n * o_, y0 + H * .006], fill=mau(.5))
+        for q in range(22): u = (t * (.35 + .1 * (q % 4)) + q * .137) % 1.0; z = int((q * 7 + int(t * .35 + q)) % n); (tron(x0 + (z + .5) * o_ + W * .01 * sin(u * 8 + q), y0 - H * .60 * u, W * .0028, (255, 255, 255, int(230 * (1 - u)))) if v[z] > .25 else None)
+    elif k == 'vi_cam':
+        nau, dam_ = mau(.35), mau(.8); than = cong([(.06, .50), (.07, .30), (.13, .16), (.22, .15), (.275, .27), (.315, .335), (.36, .30), (.42, .205), (.50, .22), (.535, .36), (.545, .50), (.535, .64), (.50, .78), (.42, .795), (.36, .70), (.315, .665), (.275, .73), (.22, .85), (.13, .84), (.07, .70)], 160)
+        d.polygon(than, fill=nau); d.line(than + than[:2], fill=dam_, width=int(H * .022), joint='curve'); tam = [(W * .30 + (x - W * .30) * .90, H * .5 + (y - H * .5) * .88) for x, y in than]; d.line(tam + tam[:1], fill=mau(.0, 255), width=4)
+        for k_ in (-1, 1): day([(W * (.275 + .012 * math.sin(u * 6.28)), H * .5 + k_ * H * (.115 + .05 * 0) + H * .0 + k_ * 0 + (u - .5) * 0) for u in (0, 1)], dam_, 1); day([(W * (.25 + .075 * u), H * .5 + k_ * H * (.135 + .020 * math.sin(u * 6.28))) for u in np.linspace(0, 1, 14)], (40, 16, 8, 255), H * .016); tron(W * .25, H * .5 + k_ * H * .142, H * .014, (40, 16, 8, 255)); tron(W * .325, H * .5 + k_ * H * .128, H * .014, (40, 16, 8, 255))
+        d.polygon([(W * .40, H * .462), (W * .90, H * .478), (W * .90, H * .522), (W * .40, H * .538)], fill=(34, 24, 24, 255)); cu = [(W * (.935 + .034 * (1 - s_) * cos(s_ * 8 - 1.2)), H * (.50 - .075 * (1 - s_) * sin(s_ * 8 - 1.2))) for s_ in np.linspace(0, .9, 26)]; day([(W * .89, H * .50)] + cu, dam_, H * .036)
+        for q in range(2):
+            for k_ in (-1, 1): x = W * (.895 + q * .022); day([(x, H * .5), (x, H * .5 + k_ * H * .085)], (34, 24, 24, 255), H * .014); tron(x, H * .5 + k_ * H * .095, H * .020, (34, 24, 24, 255))
+        hop(W * .085, H * .455, W * .18, H * .545, H * .03, (34, 24, 24, 255)); hop(W * .283, H * .425, W * .293, H * .575, 4, mau(0)); xx = np.linspace(0, 1, 40)
+        for q in range(4): m = min(1.0, float(b[2 + q * 9:11 + q * 9].mean()) * 1.7 * o.nhay); y = H * (.476 + q * .016) + H * .024 * m * np.sin(xx * math.pi) * cos(t * (41 + q * 7)); day([(W * (.17 + .73 * a_), e_) for a_, e_ in zip(xx, y)], (248, 244, 232, 255), 3)
+        m = float(b[1:30].mean()) * o.nhay; kx = W * (.345 + .022 * sin(t * 1.9)); dy = H * .20 * sin(t * 1.5) * (.3 + min(1, m * 2)); day([(kx - W * .05, H * -.06 + dy), (kx + W * .05, H * 1.06 + dy)], (112, 60, 26, 255), H * .020); day([(kx - W * .036, H * -.06 + dy), (kx + W * .064, H * 1.06 + dy)], (250, 246, 236, 255), H * .010)
+        v = muc(20)
+        for q in range(20): h_ = H * (.010 + .20 * v[q]); x = W * (.575 + q * .0145); hop(x - W * .004, H * .84 - h_, x + W * .004, H * .84, 9, mau(.1 + .5 * q / 19.0)) if False else hop(x - W * .004, H * .80 - h_ * .5, x + W * .004, H * .80 + h_ * .5, 9, mau(.5 * q / 19.0))
+    elif k == 'ken_trumpet':
+        v = muc(18)
+        for q in range(18): u = q / 17.0; g = (u - .5) * 1.25; r1 = W * .075; r2 = r1 + W * (.015 + .165 * v[q]); cx, cy = W * .735, H * .40; day([(cx + r1 * cos(g), cy + r1 * sin(g)), (cx + r2 * cos(g), cy + r2 * sin(g))], mau(abs(u - .5) * 1.6), W * .0085)
+        va, toi_ = mau(.42), mau(.95); dy = H * .012 * nhip
+        day([(W * .06, H * .40), (W * .60, H * .40)], va, H * .050); vg = cong([(.60, .40), (.52, .62), (.24, .62), (.17, .53), (.24, .44)], 40, False); day([(W * .56, H * .40), (W * .605, H * .50), (W * .56, H * .625), (W * .24, H * .625), (W * .175, H * .555), (W * .205, H * .455), (W * .30, H * .40)], va, H * .046)
+        for q in range(3): x = W * (.335 + q * .058); nh = min(1.0, float(b[4 + q * 12:14 + q * 12].mean()) * 2.4 * o.nhay); hop(x - W * .021, H * .33, x + W * .021, H * .70, 9, mau(.25), toi_, 4); hop(x - W * .006, H * (.23 + .07 * nh), x + W * .006, H * .34, 4, (232, 234, 240, 255)); hop(x - W * .019, H * (.20 + .07 * nh), x + W * .019, H * (.235 + .07 * nh), 9, (250, 246, 232, 255))
+        lo = [(W * (.58 + .155 * u), H * (.40 - .022 - .185 * u ** 3.2)) for u in np.linspace(0, 1, 20)]; lo2 = [(x, H * .80 - y) for x, y in lo]; phu(lambda e: e.polygon(lo + lo2[::-1], fill=255), gr('g', doc(0, 1, .18, .64))); d.ellipse([W * .722, H * .193, W * .752, H * .607], fill=mau(.05), outline=toi_, width=4); d.ellipse([W * .728, H * .235, W * .746, H * .565], fill=toi_); d.polygon([(W * .062, H * .375), (W * .030, H * .345), (W * .030, H * .455), (W * .062, H * .425)], fill=mau(.2)); day([(W * .08, H * .388), (W * .56, H * .388)], (255, 255, 255, 170), H * .008)
+    elif k == 'ly_vang':
+        c = W / 2; L = cong([(.20, .04), (.145, .20), (.17, .36), (.30, .475), (.47, .525)], 40, False); R_ = [(W - x, y) for x, y in L]; m = min(1.0, float(b[1:24].mean()) * 2 * o.nhay); ym = H * (.20 - .02 * m); xs = np.linspace(0, 1, 30); Lx = lambda y: float(np.interp(y, [p_[1] for p_ in L], [p_[0] for p_ in L]))
+        tay = [(Lx(y), y) for y in np.linspace(ym, H * .52, 20)]; mat = [(Lx(ym) + (W - 2 * Lx(ym)) * u, ym + H * (.008 + .030 * m) * sin(u * 9 + t * 5) * math.sin(u * math.pi)) for u in xs]; phu(lambda e: e.polygon(mat + [(W - x, y) for x, y in tay] + tay[::-1], fill=255), gr('g', doc(0, 1, .17, .52))); d.line(mat, fill=mau(0), width=6, joint='curve')
+        for q in range(9): u = (t * (.22 + .05 * (q % 3)) + q * .117) % 1.0; y = H * .50 - (H * .50 - ym) * u; z = Lx(y); x = z + (W - 2 * z) * (.18 + .64 * ((q * .37) % 1)); tron(x, y, W * (.007 + .007 * (q % 3)), (255, 220, 228, int(200 * (1 - u))))
+        ki = (255, 255, 255, 225); day(L, ki, W * .016); day(R_, ki, W * .016); d.ellipse([W * .20, H * .022, W * .80, H * .058], outline=ki, width=5); hop(c - W * .022, H * .52, c + W * .022, H * .90, 6, (240, 244, 250, 225)); d.ellipse([W * .20, H * .885, W * .80, H * .965], fill=(240, 244, 250, 205), outline=ki, width=5); day([(W * .225, H * .12), (W * .205, H * .24), (W * .235, H * .34)], (255, 255, 255, 190), W * .030); v = muc(9, True)
+        for q in range(9): h_ = H * (.006 + .075 * v[q]); x = c + (q - 4) * W * .060; hop(x - W * .016, H * .345 - h_, x + W * .016, H * .345 + h_, 99, (255, 236, 240, 235))
+    elif k == 'hang_nen':
+        n = 13; v = muc(n, True); o_ = W * .94 / n; rs = np.random.RandomState(7); hh = rs.uniform(.20, .40, n)
+        for q in range(n):
+            x = W * .03 + o_ * (q + .5); yt = H * (.95 - hh[q]); w_ = o_ * .24; hop(x - w_, yt, x + w_, H * .95, 7, (250, 240, 220, 255)); hop(x + w_ * .35, yt + 4, x + w_, H * .95, 7, (226, 208, 176, 255)); d.ellipse([x - w_, yt - H * .014, x + w_, yt + H * .016], fill=(255, 236, 180, 255)); day([(x - w_ * .62, yt), (x - w_ * .62, yt + H * (.04 + .07 * ((q * 5) % 4) / 4.0))], (255, 250, 238, 255), w_ * .42); d.line([(x, yt), (x, yt - H * .03)], fill=(70, 50, 40, 255), width=4); L = H * (.085 + .32 * v[q]); g = o_ * .13 * sin(t * 6 + q * 1.9) * (1 + v[q])
+            for lop, z in enumerate((1.0, .66, .34)): l_, r = L * z, o_ * (.17 + .07 * v[q]) * (z * .75 + .25); yb = yt - H * .012; d.polygon([(x - r * .55, yb), (x - r, yb - l_ * .26), (x - r * .62 + g * .3, yb - l_ * .58), (x + g, yb - l_), (x + r * .62 + g * .3, yb - l_ * .56), (x + r, yb - l_ * .26), (x + r * .55, yb)], fill=mau(1 - lop * .5))
+        hop(W * .015, H * .945, W * .985, H * .975, 6, (120, 78, 46, 255))
+    elif k == 'trang_sao':
+        c, cy, R = W * .5, H * .42, H * .27; m_ = Image.new('L', (W, H), 0); dm = ImageDraw.Draw(m_); dm.ellipse([c - R, cy - R, c + R, cy + R], fill=255); dm.ellipse([c - R * .62 + R * .22, cy - R * 1.12, c + R * 1.42 + R * .22, cy + R * .80], fill=0); e_ = gr('g', doc(0, .5, .15, .70)).copy(); e_.putalpha(m_); im.alpha_composite(e_); rs = np.random.RandomState(3); p = rs.rand(26, 3)
+        for q in range(26):
+            x, y = W * (.04 + .92 * p[q, 0]), H * (.05 + .66 * p[q, 1]); m = min(1.0, float(b[2 + q * 2]) * 1.6 * o.nhay); s_ = H * (.010 + .034 * m * p[q, 2] + .010 * abs(sin(t * 1.3 + q)))
+            if (x - c) ** 2 + (y - cy) ** 2 > (R * 1.15) ** 2: d.polygon([(x, y - s_ * 1.6), (x + s_ * .30, y - s_ * .30), (x + s_ * 1.6, y), (x + s_ * .30, y + s_ * .30), (x, y + s_ * 1.6), (x - s_ * .30, y + s_ * .30), (x - s_ * 1.6, y), (x - s_ * .30, y - s_ * .30)], fill=(255, 255, 255, 235))
+        n = 45; v = muc(n, True); be = np.sin(np.linspace(.1, math.pi - .1, n))
+        for q in range(n): h_ = H * (.010 + .105 * v[q] * be[q]); x = W * (.5 + (q - 22) * .0195); hop(x - W * .0052, H * .86 - h_, x + W * .0052, H * .86 + h_, 99, mau(.3 + .7 * abs(q - 22) / 22.0, 110 + 145 * be[q]))
+    elif k == 'tim_neon':
+        c, cy = W / 2, H * .47; g = np.linspace(0, P, 100); hx, hy = 16 * np.sin(g) ** 3, -(13 * np.cos(g) - 5 * np.cos(2 * g) - 2 * np.cos(3 * g) - np.cos(4 * g)); v = muot(np.concatenate([muc(25), muc(25)[::-1], muc(25), muc(25)[::-1]]), 100, 3)
+        for lop in range(4): z = W * .0205 * (1 - lop * .17) * (1 + .07 * nhip); r = 1 + .24 * np.roll(v, lop * 12) * (1 if lop == 0 else .5); pts = list(zip((c + hx * z * r).tolist(), (cy + hy * z * r).tolist())); day(pts + pts[:2], mau(lop / 3.0, 255 - lop * 45), W * (.016 if lop == 0 else .008)); (day(pts + pts[:2], (255, 255, 255, 235), W * .0055) if lop == 0 else None)
+        v2 = muc(9, True)
+        for q in range(9): h_ = W * (.010 + .095 * v2[q]); x = c + (q - 4) * W * .030; hop(x - W * .0085, cy - h_, x + W * .0085, cy + h_, 99, (255, 255, 255, 245))
+    elif k == 'tim_bay':
+        for q in range(26):
+            tk = 2.6 + .5 * (q % 4); u0 = t / tk + q * .381; dot = int(u0); u = u0 - dot; r2 = np.random.RandomState(dot * 17 + q); x = W * r2.uniform(.06, .94) + W * .025 * sin(u * 7 + q); m = min(1.0, float(b[2 + q * 2]) * 1.7 * o.nhay); s_ = H * r2.uniform(.06, .15) * (.6 + .9 * m) * min(1, u * 5); _ve_icon(d, 'tim', x, H * (.94 - .86 * u), max(4, s_), mau(r2.rand(), 245 * min(1, (1 - u) * 2.2)))
+        n = 41; v = muc(n, True)
+        for q in range(n): h_ = H * (.012 + .13 * v[q]); x = W * (.5 + (q - 20) * .0225); hop(x - W * .0062, H * .90 - h_, x + W * .0062, H * .93, 99, mau(abs(q - 20) / 20.0))
+    elif k == 'lua_trai':
+        c, y0 = W / 2, H * .84; m = min(1.0, float(b[1:30].mean()) * 2.1 * o.nhay); v = muc(9, True)
+        for lop in range(3):
+            z = 1 - lop * .30
+            for q in range(9): a_ = (q - 4) / 4.0; h_ = H * (.16 + .58 * v[q] * (1 - .25 * abs(a_))) * (1 - .52 * abs(a_)) * z; x = c + a_ * W * .20 * (z * .7 + .3); r = W * .068 * (z * .6 + .4); g = W * .040 * sin(t * 6 + q * 1.4 + lop); d.polygon([(x - r, y0), (x - r * 1.1, y0 - h_ * .30), (x - r * .45 + g * .35, y0 - h_ * .66), (x + g, y0 - h_), (x + r * .55 + g * .35, y0 - h_ * .60), (x + r * 1.1, y0 - h_ * .28), (x + r, y0)], fill=mau(1 - lop / 2.0))
+        for q in range(20): u = (t * (.45 + .12 * (q % 4)) + q * .131) % 1.0; tron(c + W * (.15 * sin(q * 2.7) + .12 * u * sin(q + t)), y0 - H * (.12 + .70 * u), W * .0060 * (1.3 - u), mau(.4, 255 * (1 - u) * (.4 + .6 * m)))
+        for k_ in (-1, 1): day([(c - k_ * W * .32, y0 + H * .085), (c + k_ * W * .27, y0 - H * .045)], (112, 64, 32, 255), H * .064); tron(c - k_ * W * .32, y0 + H * .085, H * .032, (206, 152, 96, 255), (112, 64, 32, 255), 4); tron(c - k_ * W * .32, y0 + H * .085, H * .013, (166, 108, 60, 255))
+        for q in range(9): a_ = (q - 4) / 4.0; tron(c + a_ * W * .40, y0 + H * (.115 - .02 * a_ * a_), W * .042, (112, 116, 128, 255) if q % 2 else (142, 146, 158, 255))
+    elif k == 'mong_ngua':
+        c = W / 2; n = 41; v = muc(n, True)
+        for q in range(n): g = (q - 20) / 20.0 * 2.45; r1 = W * .375; r2 = r1 + W * (.008 + .095 * v[q]); day([(c + r1 * sin(g), c - r1 * cos(g) * 1.0), (c + r2 * sin(g), c - r2 * cos(g))], mau(abs(q - 20) / 24.0), W * .013)
+        Pn = lambda r, g: (c + r * sin(g) * (1 - .06 * max(0, abs(g) - 1.5)), c - r * cos(g)); gs = np.linspace(-2.50, 2.50, 70); pts = [Pn(W * .345, g) for g in gs] + [Pn(W * .205, g) for g in gs[::-1]]; phu(lambda e: e.polygon(pts, fill=255), gr('g', doc(.10, .85, .12, .85))); day([Pn(W * .345, g) for g in gs], mau(1), W * .010); day([Pn(W * .205, g) for g in gs], mau(1), W * .010); day([Pn(W * .318, g) for g in gs], mau(0), W * .006)
+        for q in range(8): x, y = Pn(W * .272, (q - 3.5) * .62); tron(x, y, W * .017, (70, 40, 18, 255))
+        s_ = W * (.085 + .030 * nhip); d.polygon([(c + s_ * (1 if q % 2 == 0 else .42) * sin(q * P / 10), c - s_ * (1 if q % 2 == 0 else .42) * cos(q * P / 10)) for q in range(10)], fill=mau(0))
+    elif k == 'sao_canh_sat':
+        c = W / 2; v = muc(30); v = np.concatenate([v, v[::-1]])
+        for q in range(60): g = q * P / 60; r1 = W * .385; r2 = r1 + W * (.006 + .095 * v[q]); day([(c + r1 * sin(g), c - r1 * cos(g)), (c + r2 * sin(g), c - r2 * cos(g))], mau(.2 + .6 * (q % 2)), W * .011)
+        st_ = lambda R, r: [(c + (R if q % 2 == 0 else r) * sin(q * P / 10), c - (R if q % 2 == 0 else r) * cos(q * P / 10)) for q in range(10)]; phu(lambda e: e.polygon(st_(W * .34, W * .165), fill=255), gr('g', doc(0, 1, .15, .80))); S1 = st_(W * .34, W * .165); 
+        for q in range(10): (d.polygon([(c, c), S1[q], S1[(q + 1) % 10]], fill=mau(.95, 70)) if False else None)
+        day(S1 + S1[:2], mau(1), W * .012)
+        for q in range(5): x, y = S1[q * 2]; tron(x, y, W * .034, mau(.1), mau(1), W * .008)
+        tron(c, c, W * .135, mau(.05), mau(1), W * .010); v2 = muc(9, True)
+        for q in range(9): h_ = W * (.008 + .080 * v2[q]); x = c + (q - 4) * W * .0255; hop(x - W * .008, c - h_, x + W * .008, c + h_, 99, (110, 62, 22, 255))
+    elif k == 'den_san_khau':
+        hop(W * .02, H * .035, W * .98, H * .065, 5, (60, 62, 74, 255))
+        sm = Image.new('RGBA', (W // 4, H // 4), (0, 0, 0, 0))
+        for q in range(8):
+            x = W * (.08 + q * .12); m = min(1.0, float(b[2 + q * 6:8 + q * 6].mean()) * 1.8 * o.nhay); g = .55 * sin(t * (.9 + .13 * (q % 3)) + q * 1.1); L = H * .86; r = W * .060; c = mau((q % 4) / 3.0); e_ = Image.new('L', (W // 4, H // 4), 0); de = ImageDraw.Draw(e_); ex, ey = x + L * sin(g), H * .12 + L * cos(g)
+            for z in range(16): u1, u2 = z / 16.0, (z + 1) / 16.0; a_ = int((30 + 190 * m) * (1 - u1) ** 1.2); P_ = lambda u, s_: ((x + (ex - x) * u + s_ * (W * .008 + r * u) * cos(g)) / 4, (H * .12 + (ey - H * .12) * u - s_ * (W * .008 + r * u) * sin(g)) / 4); de.polygon([P_(u1, -1), P_(u1, 1), P_(u2, 1), P_(u2, -1)], fill=a_)
+            la = Image.new('RGBA', sm.size, c[:3] + (0,)); la.putalpha(e_); sm.alpha_composite(la)
+        im.alpha_composite(sm.resize((W, H), Image.BILINEAR))
+        for q in range(8): x = W * (.08 + q * .12); hop(x - W * .016, H * .055, x + W * .016, H * .135, 7, (40, 42, 52, 255)); tron(x, H * .135, W * .0135, (255, 255, 255, 255))
+        n = 40; v = muc(n, True)
+        for q in range(n): h_ = H * (.012 + .26 * v[q]); x = W * (q + .5) / n; hop(x - W * .0085, H * .94 - h_, x + W * .0085, H * .94, 7, mau(abs(q - 19.5) / 19.5))
+    elif k == 'khan_gia':
+        n = 48; v = muc(n, True); phu(lambda e: [e.rounded_rectangle([W * q / n + 4, H * (.80 - .72 * float(v[q])), W * (q + 1) / n - 4, H], radius=8, fill=255) for q in range(n)], gr('g', doc(0, 1, .06, .95)))
+        rs = np.random.RandomState(15); p = rs.rand(34, 4); f = (10, 10, 18, 255)
+        for lop in range(2):
+            for q in range(17):
+                a_ = p[q + lop * 17]; x = W * (q + .5 + (a_[0] - .5) * .5) / 17; R = H * (.050 + .012 * lop + .012 * a_[1]); y = H * (.80 + .10 * lop) - H * .030 * nhip * (1 if q % 2 else .4) - H * .012 * sin(t * 4 + q); z = (24, 22, 38, 255) if lop == 0 else f; tron(x, y, R, z); hop(x - R * 1.9, y + R * .95, x + R * 1.9, H + 20, R * 1.1, z)
+                if a_[2] > .52:
+                    k_ = 1 if a_[3] > .5 else -1; g = .12 * sin(t * 3 + q * 2); hx, hy = x + k_ * R * 1.5 + H * g * .5, y - H * (.20 + .07 * a_[1]) - H * .03 * nhip; day([(x + k_ * R * 1.5, y + R * 1.6), (x + k_ * R * 1.9, y - H * .04), (hx, hy)], z, R * .62); tron(hx, hy, R * .42, z)
+                    if a_[2] > .80: hop(hx - R * .26, hy - R * 1.2, hx + R * .26, hy - R * .1, 4, (255, 255, 255, 255))
+    elif k == 'tuong_loa':
+        cot = 7; o_ = W / cot; den_ = (18, 18, 24, 255)
+        for q in range(cot):
+            m1, m2, m3 = (min(1.0, float(b[z + q % 3]) * 1.5 * o.nhay) for z in (2, 14, 34)); x = o_ * (q + .5); hop(q * o_ + 5, H * .015, (q + 1) * o_ - 5, H * .985, 14, den_, (64, 66, 80, 255), 4); R = min(o_ * .40, H * .20); c = mau(q / (cot - 1.0))
+            for y, r, m in ((.735, 1.0, m1), (.36, .74, m2), (.12, .34, m3)): r_ = R * r; tron(x, H * y, r_, (34, 35, 46, 255), c, 4 + 9 * m); tron(x, H * y, r_ * (.74 + .12 * m), (58, 60, 76, 255)); tron(x, H * y, r_ * (.56 + .12 * m), (40, 42, 54, 255)); tron(x, H * y, r_ * (.26 + .08 * m), tuple(int(40 + (z - 40) * min(1, .15 + m)) for z in c[:3]) + (255,))
+    elif k == 'mua_ma':
+        n = 46
+        for q in range(n):
+            m = min(1.0, float(b[2 + int(abs(q / (n - 1.0) - .5) * 2 * 46)]) * 1.7 * o.nhay); x = W * (q + .5) / n
+            for e_ in range(2):
+                u = (t * (.40 + .25 * ((q * 7 + e_ * 3) % 5) / 5.0) + (q * .618 + e_ * .5)) % 1.35; L = .12 + .42 * m; w_ = W / n * .34
+                for z in range(8): y1, y2 = u - L * z / 8.0, u - L * (z + 1) / 8.0; (hop(x - w_ / 2, H * max(0, y2), x + w_ / 2, H * min(1, y1), w_, mau(min(1, .1 + z / 7.0), (60 + 195 * m) * (1 - z / 8.0) * min(1, (1 - min(1, y1)) * 6 + .15))) if y1 > 0 and y2 < 1 else None)
+                if 0 < u < .985: tron(x, H * u, w_ * .62, (255, 255, 255, int(90 + 165 * m)))
+    elif k == 'duong_ham':
+        c, cy = W / 2, H / 2
+        for q in range(13):
+            u = ((q + t * 1.7) % 13) / 13.0; z = u ** 2.1; m = min(1.0, float(b[2 + int((1 - u) * 40)]) * 1.7 * o.nhay); w_, h_ = W * (.015 + .475 * z), H * (.02 + .455 * z); r = min(w_, h_) * .45; hop(c - w_, cy - h_, c + w_, cy + h_, r, None, mau(u, 255 * min(1, u * 3) * min(1, (1 - u) * 6)), W * (.002 + .010 * z) * (.5 + 1.3 * m))
+        for q in range(12): g = q * P / 12 + .13; m = min(1.0, float(b[3 + q * 4]) * 1.5 * o.nhay); day([(c + W * .05 * cos(g), cy + H * .05 * sin(g)), (c + W * (.08 + .36 * m) * cos(g), cy + H * (.08 + .36 * m) * sin(g))], mau(q / 11.0, 70 + 130 * m), 4)
+        tron(c, cy, W * (.012 + .02 * nhip), (255, 255, 255, 255))
+    elif k == 'day_vang':
+        c = W / 2; pts = [(c + W * .42 * u, H * (.04 + .60 * (1 - u * u) ** .62)) for u in np.sin(np.linspace(-1, 1, 33) * math.pi / 2)]; v = muc(33, True)
+        for q, (x, y) in enumerate(pts): a_, e_ = pts[max(0, q - 1)], pts[min(32, q + 1)]; g = math.atan2(e_[1] - a_[1], e_[0] - a_[0]); l_ = W * (.0195 + .012 * v[q]); r = l_ * (.62 if q % 2 else .34); ex, ey = cos(g), sin(g); ds_ = [(x + l_ * cos(z) * ex - r * sin(z) * ey, y + l_ * cos(z) * ey + r * sin(z) * ex) for z in np.linspace(0, P, 18)]; day(ds_ + ds_[:2], mau(.85), W * .0115); day(ds_ + ds_[:2], mau(.25), W * .0065)
+        cy = H * .785; R = H * .195 * (1 + .08 * nhip); hop(c - W * .010, H * .585, c + W * .010, H * .64, 5, mau(.3)); tron(c, cy, R, mau(.35), mau(.9), W * .006); tron(c, cy, R * .84, (24, 20, 16, 255), mau(0), W * .004); v2 = muc(9, True)
+        for q in range(9): h_ = R * (.05 + .52 * v2[q]); x = c + (q - 4) * R * .155; hop(x - R * .05, cy - h_, x + R * .05, cy + h_, 99, mau(abs(q - 4) / 6.0))
+        for q in range(16): g = q * P / 16; tron(c + R * .92 * cos(g), cy + R * .92 * sin(g), R * (.030 + .035 * max(0, sin(t * 4 + q * 1.7)) ** 4), (255, 255, 255, 255))
+    elif k == 'luot_song':
+        x = np.linspace(0, 1, 100)
+        for lop in range(3):
+            v = muot(np.roll(muc(30), lop * 5), 100, 6); y = H * (.40 + lop * .17) - H * (.06 + .34 * np.clip(v, 0, 1) * (1 - lop * .2)) * (.5 + .5 * np.sin(x * (8 - lop) * 2 - t * (1.6 - lop * .3) + lop * 2)) - H * .03 * np.sin(x * 21 + t * 2); pts = list(zip((x * W).tolist(), y.tolist())); d.polygon([(0, H)] + pts + [(W, H)], fill=mau(.30 + lop * .35, 255)); day(pts, (255, 255, 255, 245), H * .026)
+            for q in range(14): z = int((q * 7.3 + lop * 3) % 100); tron(W * x[z], pts[z][1] + H * (.035 + .02 * (q % 3)), H * (.008 + .006 * (q % 3)), (255, 255, 255, 210))
+    elif k == 'bong_tuyet':
+        c = W / 2; g0 = t * .22; v = muc(6)
+        for q in range(6):
+            g = g0 + q * P / 6; L = W * (.30 + .10 * float(b[1:20].mean()) * 2 * o.nhay); L = min(L, W * .43); day([(c, c), (c + L * cos(g), c + L * sin(g))], mau(.2), W * .014)
+            for e_, u in enumerate((.36, .56, .76, .92)):
+                l_ = W * (.035 + .085 * v[(e_ + 1) % 6]) * (1.1 - .4 * u); x, y = c + L * u * cos(g), c + L * u * sin(g)
+                for k_ in (-1, 1): day([(x, y), (x + l_ * cos(g + k_ * .95), y + l_ * sin(g + k_ * .95))], mau(.2 + .25 * e_), W * .0105)
+            tron(c + L * cos(g), c + L * sin(g), W * .014, (255, 255, 255, 255))
+        pt = [(c + W * .085 * cos(g0 + q * P / 6 + .52), c + W * .085 * sin(g0 + q * P / 6 + .52)) for q in range(6)]; day(pt + pt[:2], (255, 255, 255, 255), W * .011); tron(c, c, W * (.022 + .02 * nhip), (255, 255, 255, 255))
+        for q in range(16): g = q * 2.4; r = W * (.30 + .17 * ((q * .37) % 1)); u = (t * .12 + q * .21) % 1; tron(c + r * cos(g) + W * .02 * sin(t + q), W * u, W * .006, (255, 255, 255, int(220 * math.sin(u * math.pi))))
+    elif k == 'qua_chau':
+        n = 11; v = muc(n, True); rs = np.random.RandomState(9); lg = rs.uniform(.10, .34, n); f_ = lambda u: H * (.055 + .045 * math.sin(u * math.pi * 3) ** 2); day([(W * u, f_(u)) for u in np.linspace(0, 1, 60)], (30, 96, 56, 255), H * .050)
+        for q in range(60): u = q / 59.0; x, y = W * u, f_(u); day([(x, y), (x + H * .030 * cos(q * 1.9), y + H * .045 * (1 if q % 2 else -1))], (46, 128, 74, 255), 6)
+        for q in range(n):
+            x0 = W * (q + .5) / n; y0 = f_(x0 / W); g = .10 * sin(t * 1.7 + q) * (1 + v[q]); L = H * (lg[q] + .16 * v[q]); x, y = x0 + L * sin(g), y0 + L; R = min(W / n * .38, H * .155) * (.88 + .20 * v[q]); c = mau((q % 4) / 3.0); d.line([(x0, y0), (x, y)], fill=(236, 214, 150, 255), width=4); hop(x - R * .24, y - R * .04, x + R * .24, y + R * .22, 4, (236, 214, 150, 255)); cy = y + R * 1.12; tron(x, cy, R, tuple(int(z * .72) for z in c[:3]) + (255,)); tron(x - R * .07, cy - R * .07, R * .88, c); tron(x - R * .20, cy - R * .22, R * .58, tuple(int(z + (255 - z) * .18) for z in c[:3]) + (255,)); d.ellipse([x - R * .58, cy - R * .62, x - R * .18, cy - R * .28], fill=(255, 255, 255, 235)); day([(x - R * .90, cy + R * .22), (x, cy + R * .36), (x + R * .90, cy + R * .22)], (255, 240, 196, 255), R * .11)
     return _thu_anh(im, o)
 
 def _thu_anh(im, o):
     """Thu nửa kích thước (khử răng cưa). PIL tự nhân sẵn alpha nên viền không bị lem màu nền."""
     import numpy as np
-    return np.asarray(im.reduce(2))
+    if not o.s.get('quang'): return np.asarray(im.reduce(2))
+    from PIL import Image, ImageFilter      # quầng sáng: làm mờ bản thu nhỏ rồi phóng to lót phía dưới (nhẹ máy, sáng mịn)
+    ro, (ban_kinh, do) = im.reduce(2), o.s['quang']; nho = ro.reduce(6); w, h = nho.size
+    nen = o.chu_nho_anh.get('vien_mo')
+    if nen is None:      # quầng sáng tan dần ở mép ảnh, không bị cắt thành khung vuông
+        x, y = (np.clip(np.minimum(np.arange(n), n - 1 - np.arange(n)) / max(2.0, n * .15), 0, 1) for n in (w, h)); x, y = x * x * (3 - 2 * x), y * y * (3 - 2 * y); nen = o.chu_nho_anh['vien_mo'] = np.outer(y, x).astype(np.float32)
+    p = np.asarray(nho).astype(np.float32); p[..., :3] *= p[..., 3:] / 255.0; r = max(1.0, ban_kinh * min(w, h) * 1.6)
+    q = np.stack([np.asarray(Image.fromarray(p[..., c].astype(np.uint8)).filter(ImageFilter.GaussianBlur(r))) for c in range(3)], 2).astype(np.float32)
+    sang = q.max(2); g = np.empty((h, w, 4), np.float32); g[..., :3] = q * (255.0 / np.maximum(sang, 1))[..., None]; g[..., 3] = np.clip(sang * do * 1.5, 0, 235) * nen      # chỉ lấy phần ÁNH SÁNG, mảng đen không toả bóng tối
+    nen = Image.fromarray(np.clip(g, 0, 255).astype(np.uint8), 'RGBA').resize(ro.size, Image.BILINEAR); nen.alpha_composite(ro)
+    return np.asarray(nen)
 
 class VeSong:
     """Vẽ từng khung hình của nhãn dán sóng nhạc (RGBA, nền trong suốt)."""
@@ -6487,6 +7068,1741 @@ def loc_sub(goi, vao, idx):
     return (f"[{idx}:v]setpts=PTS-STARTPTS+{goi['a']:.3f}/TB,scale={goi['w']}:{goi['h']}:flags=bicubic,format=yuva420p[sbk];[{vao}][sbk]overlay=x='main_w*{goi['x'] / 100:.4f}-overlay_w/2':y='main_h*{goi['y'] / 100:.4f}-overlay_h/2'"
             f":eof_action=repeat:enable='gte(t,{goi['a']:.3f})*lt(t,{goi['b']:.3f})'[sbo]"), inp, "sbo"
 
+# =========================================================================
+# NHÃN DÁN TRANG TRÍ: hoa lá, trái tim, lấp lánh, nốt nhạc, hoài cổ, lễ hội... + ảnh PNG / GIF của người dùng
+# Mỗi nhãn dán vẽ sẵn thành 1 đoạn ngắn nối vòng kín rồi lặp lại -> nhẹ máy dù video dài mấy tiếng.
+# =========================================================================
+TT_LAP, TT_TOI_DA, _TT_NHO = 4.0, 12, {}
+def _t(ten, nhom, tl, rong, x, y, mau, sang=0): return {'ten': ten, 'nhom': nhom, 'tl': tl, 'rong': rong, 'x': x, 'y': y, 'mau': mau, 'sang': sang}
+_HG, _VG, _LA_ = ['#FFD1DC', '#FF5C93', '#BE185D'], ['#FFF1B8', '#F5B942', '#A86A14'], ['#BBF7D0', '#4ADE80', '#15803D']
+KIEU_TT = {
+    'tim_dap': _t('Tim bóng đập', 'Trái tim', .92, 12, 88, 20, ['#FF9DB5', '#F43F5E', '#9F1239'], .9), 'tim_chum': _t('Chùm tim bay', 'Trái tim', 1.5, 12, 90, 62, _HG, .6), 'tim_ten': _t('Tim mũi tên', 'Trái tim', .62, 18, 86, 22, ['#FDA4AF', '#F43F5E', '#F5B942'], .5), 'hai_tim': _t('Đôi tim lồng nhau', 'Trái tim', .62, 18, 50, 18, _HG, 1.0),
+    'chu_love': _t('Chữ LOVE neon', 'Trái tim', .42, 24, 84, 18, ['#FFE4EC', '#FF4D8D', '#C026D3'], 1.5), 'thu_tim': _t('Phong thư tim', 'Trái tim', .86, 14, 12, 80, ['#FFF7ED', '#F43F5E', '#FDBA74'], 0), 'tim_day': _t('Dây tim treo', 'Trái tim', .34, 44, 50, 8, _HG, .4),
+    'goc_hong': _t('Góc hoa hồng', 'Hoa lá', .92, 26, 12, 80, ['#FFC2CF', '#E11D48', '#7F1D2E']), 'goc_dao': _t('Cành hoa đào', 'Hoa lá', .62, 34, 16, 14, ['#FFE4EF', '#FB7185', '#9F1239']), 'vong_hoa': _t('Vòng hoa lá', 'Hoa lá', 1, 24, 50, 30, ['#FFE4EF', '#F9A8B4', '#F5B942']), 'hoa_cuc': _t('Hoa cúc xoay', 'Hoa lá', 1, 12, 90, 80, ['#FFFFFF', '#FDE68A', '#F59E0B']),
+    'huong_duong': _t('Hướng dương đung đưa', 'Hoa lá', 1.7, 12, 9, 74, ['#FDE047', '#F59E0B', '#78350F']), 'la_roi': _t('Lá thu rơi', 'Hoa lá', .5625, 100, 50, 50, ['#FDBA74', '#EA580C', '#B45309']), 'hoa_roi': _t('Cánh hoa rơi', 'Hoa lá', .5625, 100, 50, 50, ['#FFE4EF', '#FDA4AF', '#FB7185']), 'vien_hoa': _t('Viền hoa chân video', 'Hoa lá', .15, 96, 50, 93, ['#FFE4EF', '#FB7185', '#FDE68A']), 'goc_la': _t('Góc lá nhiệt đới', 'Hoa lá', .9, 28, 12, 22, _LA_),
+    'lap_lanh': _t('Lấp lánh', 'Lấp lánh', .8, 18, 86, 20, ['#FFFFFF', '#FFF1B8', '#F5B942'], 1.2), 'sao_bang': _t('Sao băng', 'Lấp lánh', .5, 40, 72, 20, ['#FFFFFF', '#BAE6FD', '#60A5FA'], 1.0), 'bui_tien': _t('Vòng bụi tiên', 'Lấp lánh', .8, 30, 50, 40, ['#FFFFFF', '#FDE68A', '#F472B6'], 1.2), 'kim_tuyen': _t('Kim tuyến rơi', 'Lấp lánh', .5625, 100, 50, 50, _VG, .8), 'bokeh': _t('Bokeh mơ màng', 'Lấp lánh', .5625, 100, 50, 50, ['#FDE68A', '#F9A8D4', '#93C5FD'], .5), 'dom_dom': _t('Đom đóm', 'Lấp lánh', .5625, 100, 50, 50, ['#FEF9C3', '#FDE047', '#A3E635'], 1.4), 'vuong_mien': _t('Vương miện lấp lánh', 'Lấp lánh', .72, 13, 50, 14, _VG, .4),
+    'not_bay': _t('Nốt nhạc bay', 'Âm nhạc', 1.1, 16, 90, 40, ['#FFFFFF', '#FDE68A', '#F9A8D4'], .7), 'khoa_sol': _t('Khuông nhạc uốn lượn', 'Âm nhạc', .34, 40, 26, 14, _VG, .4), 'tai_nghe': _t('Tai nghe nhún nhảy', 'Âm nhạc', .95, 13, 10, 20, ['#A5F3FC', '#22D3EE', '#1E293B']), 'dia_xoay': _t('Đĩa than xoay', 'Âm nhạc', 1, 16, 10, 80, ['#F5B942', '#E4572E', '#7C2D12']), 'micro_co': _t('Micro cổ điển', 'Âm nhạc', 1.55, 9, 8, 74, ['#F1F5F9', '#94A3B8', '#F5B942'], .3), 'loa_dap': _t('Loa đập nhịp', 'Âm nhạc', 1.4, 10, 92, 76, ['#F5B942', '#92400E', '#1C1917']), 'cassette': _t('Băng cassette', 'Âm nhạc', .64, 18, 12, 18, ['#FBF0D9', '#E4572E', '#2A6F7F']), 'guitar': _t('Guitar gỗ lắc lư', 'Âm nhạc', 1.9, 11, 92, 66, ['#FBBF6B', '#B45309', '#5B2A0E']),
+    'huy_hieu': _t('Huy hiệu Golden Oldies', 'Hoài cổ', 1, 17, 88, 22, ['#FBF0D9', '#B91C1C', '#F5B942']), 'goc_van': _t('Góc hoa văn vàng', 'Hoài cổ', 1, 15, 8, 14, _VG), 'ke_van': _t('Đường kẻ hoa văn', 'Hoài cổ', .12, 46, 50, 86, _VG), 'may_anh': _t('Máy ảnh phim', 'Hoài cổ', .78, 15, 12, 80, ['#D6A26A', '#57534E', '#1C1917']), 'polaroid': _t('Ảnh polaroid treo', 'Hoài cổ', .62, 36, 26, 16, ['#FDBA74', '#F9A8D4', '#93C5FD']), 'den_dau': _t('Đèn dầu', 'Hoài cổ', 1.6, 8, 8, 70, ['#FFF3B0', '#FFB000', '#B7791F'], 1.0), 'day_den': _t('Dây đèn vàng', 'Hoài cổ', .16, 98, 50, 7, ['#FFF7CC', '#FFC94D', '#57534E'], 1.4), 'tem_thu': _t('Con tem bay thư', 'Hoài cổ', 1.2, 11, 90, 22, ['#FBF0D9', '#C2410C', '#2A6F7F']),
+    'buom': _t('Bướm vỗ cánh', 'Thiên nhiên', .9, 12, 82, 30, ['#FDE68A', '#F472B6', '#7C3AED'], .3), 'chim': _t('Đàn chim bay', 'Thiên nhiên', .4, 32, 70, 16, ['#FFFFFF', '#F8FAFC', '#CBD5E1']), 'may': _t('Mây trôi', 'Thiên nhiên', .42, 34, 76, 16, ['#FFFFFF', '#E0F2FE', '#BAE6FD']), 'trang': _t('Trăng và sao', 'Thiên nhiên', 1, 15, 88, 20, ['#FFF6D5', '#FDE68A', '#F5B942'], 1.0), 'mat_troi': _t('Mặt trời cười', 'Thiên nhiên', 1, 14, 10, 18, ['#FEF08A', '#FBBF24', '#EA580C'], .5), 'cau_vong': _t('Cầu vồng', 'Thiên nhiên', .62, 24, 84, 22, ['#EF4444', '#FACC15', '#3B82F6']), 'ca_phe': _t('Cà phê bốc khói', 'Thiên nhiên', 1.15, 12, 90, 80, ['#FFF7ED', '#E7C8A0', '#7C4A21']), 'meo': _t('Mèo ngồi nghe nhạc', 'Thiên nhiên', 1.2, 12, 90, 78, ['#FDBA74', '#EA8A3A', '#7C2D12']),
+    'chu_live': _t('Nút LIVE', 'Chữ & biểu tượng', .38, 12, 9, 8, ['#FFFFFF', '#EF4444', '#7F1D1D']), 'on_air': _t('Biển ON AIR', 'Chữ & biểu tượng', .46, 18, 88, 12, ['#FFE4E6', '#FF3B3B', '#3F0D12'], 1.3), 'rec': _t('Khung máy quay REC', 'Chữ & biểu tượng', .5625, 96, 50, 50, ['#FFFFFF', '#EF4444', '#FFFFFF']), 'chu_relax': _t('Chữ Relaxing Music', 'Chữ & biểu tượng', .22, 34, 50, 12, ['#FFFFFF', '#FDE68A', '#F5B942'], .5), 'chu_vibes': _t('Good Vibes neon', 'Chữ & biểu tượng', .52, 22, 84, 20, ['#E0F2FE', '#22D3EE', '#F472B6'], 1.5), 'chu_love_songs': _t('Băng rôn Love Songs', 'Chữ & biểu tượng', .30, 32, 50, 12, ['#FFF1F2', '#E11D48', '#7F1D2E']), 'top_hits': _t('Ngôi sao Best Hits', 'Chữ & biểu tượng', 1, 15, 89, 20, ['#FFFFFF', '#F5B942', '#B91C1C'], .3), 'mui_ten': _t('Mũi tên nhún', 'Chữ & biểu tượng', 1.2, 8, 50, 78, ['#FFFFFF', '#FACC15', '#B45309'], .3),
+    'phao_hoa': _t('Pháo hoa', 'Lễ hội', .8, 34, 78, 28, ['#FDE047', '#FB7185', '#22D3EE'], 1.1), 'phao_giay': _t('Pháo giấy', 'Lễ hội', .5625, 100, 50, 50, ['#FDE047', '#FB7185', '#22D3EE']), 'bong_bay': _t('Chùm bóng bay', 'Lễ hội', 1.6, 13, 91, 60, ['#F87171', '#FACC15', '#60A5FA']), 'qua': _t('Hộp quà nhảy', 'Lễ hội', 1.05, 12, 10, 82, ['#FDE68A', '#DC2626', '#7F1D1D'], .2), 'cay_thong': _t('Cây thông Noel', 'Lễ hội', 1.35, 14, 91, 72, ['#86EFAC', '#16A34A', '#14532D'], .5), 'tuyet': _t('Tuyết rơi nhẹ', 'Lễ hội', .5625, 100, 50, 50, ['#FFFFFF', '#E0F2FE', '#BAE6FD'], .5), 'den_long': _t('Đèn lồng đỏ', 'Lễ hội', 1.7, 10, 8, 18, ['#FDE68A', '#DC2626', '#7F1D1D'], .8), 'hoa_mai': _t('Cành mai vàng', 'Lễ hội', .62, 34, 84, 14, ['#FEF9C3', '#FACC15', '#CA8A04']), 'banh_kem': _t('Bánh kem thắp nến', 'Lễ hội', 1.0, 14, 50, 80, ['#FFF1F2', '#F9A8D4', '#DB2777'], .4),
+}
+NHOM_TT = ['Tất cả', 'Đang dùng'] + list(dict.fromkeys(v['nhom'] for v in KIEU_TT.values()))
+TT_KHI = {'suot': 'Suốt video', 'doan': 'Từ giây … đến giây …'}
+TT_DONG = {'bay': 'Lơ lửng', 'lac': 'Lắc lư', 'dap': 'Phập phồng', 'xoay': 'Xoay tròn', 'dung': 'Đứng yên'}
+
+def tt_mac_dinh(kieu, anh=''):
+    s = KIEU_TT.get(kieu) or {'rong': 18, 'x': 85, 'y': 22}
+    return {'kieu': kieu, 'anh': anh, 'x': float(s['x']), 'y': float(s['y']), 'co': float(s['rong']), 'mau': '', 'mo': 100, 'lat': False, 'khi': 'suot', 'tu': 0, 'den': 0, 'dong': 'bay'}
+
+def tt_co(ds): return [dict(v) for v in (ds or []) if v.get('kieu') in KIEU_TT or (v.get('kieu') == 'anh' and v.get('anh') and os.path.exists(v['anh']))][:TT_TOI_DA]
+def tt_ten(v): return KIEU_TT[v['kieu']]['ten'] if v['kieu'] in KIEU_TT else os.path.basename(v.get('anh') or 'Ảnh')
+
+def _tt_bang(v):
+    """3 màu sáng / chính / đậm; chọn màu riêng thì tự pha ra 3 sắc độ."""
+    if not v.get('mau'): return [_rgb(c) for c in KIEU_TT[v['kieu']]['mau']]
+    r = _rgb(v['mau']); return [tuple(int(c + (255 - c) * .62) for c in r), tuple(r), tuple(int(c * .55) for c in r)]
+
+def ve_tt(v, W0, H0, u, nho):
+    """1 khung hình của nhãn dán, u = 0..1 là vị trí trong vòng lặp (u = 0 và u = 1 giống hệt nhau)."""
+    from PIL import Image, ImageDraw, ImageFilter
+    import numpy as np
+    k, (C1, C2, C3) = v['kieu'], _tt_bang(v); W, H = W0 * 2, H0 * 2; P = 2 * math.pi; sin, cos = math.sin, math.cos; c, cy = W / 2.0, H / 2.0
+    im = Image.new('RGBA', (W, H), (0, 0, 0, 0)); d = ImageDraw.Draw(im); tr = (255, 255, 255, 255)
+    s_ = lambda n=1, p=0.0: sin(P * (n * u + p)); A = lambda m, a=255: tuple(m[:3]) + (int(max(0, min(255, a))),)
+    def pha(a, b, x): return tuple(int(p + (q - p) * x) for p, q in zip(a[:3], b[:3])) + (255,)
+    def tron(x, y, r, f=None, vien=None, w=1): d.ellipse([x - r, y - r, x + r, y + r], fill=f, outline=vien, width=max(1, int(w)))
+    def hop(x0, y0, x1, y1, r, f=None, vien=None, w=1):
+        if x1 > x0 and y1 > y0: d.rounded_rectangle([x0, y0, x1, y1], radius=min(r, (x1 - x0) / 2, (y1 - y0) / 2), fill=f, outline=vien, width=max(1, int(w)))
+    def day(p, f, w): d.line(p, fill=f, width=max(1, int(w)), joint='curve')
+    def xoay(pts, x, y, g): return [(x + a * cos(g) - b * sin(g), y + a * sin(g) + b * cos(g)) for a, b in pts]
+    def tim(x, y, s, f, g=0.0):
+        t = np.linspace(0, P, 44); d.polygon(xoay([(s / 32 * 16 * sin(a) ** 3, -s / 32 * (13 * cos(a) - 5 * cos(2 * a) - 2 * cos(3 * a) - cos(4 * a))) for a in t], x, y, g), fill=f)
+    def tim3(x, y, s, g=0.0): tim(x, y + s * .03, s * 1.04, A(C3), g); tim(x, y, s, A(C2), g); tim(x - s * .03, y - s * .04, s * .78, pha(C2, C1, .35), g); p = xoay([(-s * .25, -s * .20)], x, y, g)[0]; tron(p[0], p[1], s * .085, A((255, 255, 255), 225)); p = xoay([(-s * .33, -s * .05)], x, y, g)[0]; tron(p[0], p[1], s * .038, A((255, 255, 255), 205))
+    def sao4(x, y, s, f): d.polygon([(x, y - s), (x + s * .16, y - s * .16), (x + s, y), (x + s * .16, y + s * .16), (x, y + s), (x - s * .16, y + s * .16), (x - s, y), (x - s * .16, y - s * .16)], fill=f)
+    def sao5(x, y, s, f, g=0.0, r=.42): d.polygon([(x + s * (1 if q % 2 == 0 else r) * sin(q * P / 10 + g), y - s * (1 if q % 2 == 0 else r) * cos(q * P / 10 + g)) for q in range(10)], fill=f)
+    def la(x, y, L, g, f, be=.24, gan=True):
+        n = 12; a = [(L * z, L * be * sin(math.pi * z ** .8)) for z in np.linspace(0, 1, n)]; d.polygon(xoay(a + [(p, -q) for p, q in a[::-1]], x, y, g), fill=f)
+        if gan: day(xoay([(0, 0), (L * .9, 0)], x, y, g), pha(f, (0, 60, 20), .35), max(2, L * .025))
+    def hoa(x, y, R, n, f1, f2, tam, g=0.0):
+        for q in range(n): a = g + q * P / n; tron(x + R * .56 * cos(a), y + R * .56 * sin(a), R * .46, f1)
+        for q in range(n): a = g + q * P / n; tron(x + R * .44 * cos(a), y + R * .44 * sin(a), R * .24, f2)
+        tron(x, y, R * .24, tam)
+    def hong(x, y, R, g=0.0):
+        for lop, (n, r0, rp, m) in enumerate(((7, .58, .44, 0), (6, .42, .38, .28), (5, .26, .30, .52), (3, .12, .20, .78))):
+            for q in range(n): a = g + q * P / n + lop * .6; tron(x + R * r0 * cos(a), y + R * r0 * sin(a), R * rp, pha(C3, C2, m * 1.2 if m < .8 else 1) if lop < 2 else pha(C2, C1, (lop - 1) * .28)); 
+            for q in range(n): a = g + q * P / n + lop * .6; d.arc([x + R * r0 * cos(a) - R * rp, y + R * r0 * sin(a) - R * rp, x + R * r0 * cos(a) + R * rp, y + R * r0 * sin(a) + R * rp], math.degrees(a) - 70, math.degrees(a) + 70, fill=pha(C2, C1, .25 + lop * .2), width=max(2, int(R * .035)))
+    def chu(t, x, y, co, f, neo='mm', vien=0, mv=None):
+        kh = (t, int(co))
+        if kh not in nho: nho[kh] = _font_song(int(co), True, t)
+        d.text((x, y), t, font=nho[kh], fill=f, anchor=neo, stroke_width=int(vien), stroke_fill=mv)
+    def vua(t, rong, cao):      # cỡ chữ lớn nhất nằm gọn trong khung
+        kh = ('vua', t, int(rong), int(cao))
+        if kh not in nho: f = _font_song(100, True, t); nho[kh] = min(cao, 100.0 * rong / max(1, d.textlength(t, font=f)))
+        return nho[kh]
+    def chu_dam(t, x, y, co, f, w):      # ống neon: viền màu + lõi trắng
+        chu(t, x, y, co, f, 'mm', w, f); chu(t, x, y, co, (255, 255, 255, 255))
+    def not_(x, y, s, f, doi=False, g=0.0):
+        p = lambda a, b: xoay([(a * s, b * s)], x, y, g)[0]
+        if doi:
+            for a in (-.30, .30): q = p(a, .34); d.ellipse([q[0] - s * .17, q[1] - s * .125, q[0] + s * .17, q[1] + s * .125], fill=f); day([p(a + .145, .32), p(a + .145, -.42)], f, s * .065)
+            d.polygon([p(-.185, -.48), p(.475, -.48), p(.475, -.28), p(-.185, -.28)], fill=f)
+        else: q = p(-.10, .34); d.ellipse([q[0] - s * .18, q[1] - s * .13, q[0] + s * .18, q[1] + s * .13], fill=f); day([p(.055, .32), p(.055, -.45)], f, s * .07); day([p(.055, -.44), p(.16, -.24), p(.28, -.14), p(.24, .06)], f, s * .075)
+    rs = np.random.RandomState(7)
+    if k == 'tim_dap': z = 1 + .09 * (max(0, sin(P * 4 * u)) ** 3 + .6 * max(0, sin(P * 4 * u - 1.1)) ** 3); tim3(c, cy - H * .02, W * .76 * z)
+    elif k == 'tim_chum':
+        for q in range(11): a = (u + q / 11.0) % 1; s = W * (.14 + .16 * ((q * 5) % 7) / 7.0) * min(1, a * 5); f = min(1, (1 - a) * 3); x = W * (.5 + .30 * sin(q * 2.4) + .06 * sin(P * (2 * a) + q)); y = H * (.95 - .88 * a); tim(x, y, s, A(pha(C2, C1, ((q * 3) % 5) / 5.0), 255 * f), .25 * sin(P * a + q)); tron(x - s * .22, y - s * .18, s * .06, A((255, 255, 255), 200 * f))
+    elif k == 'tim_ten':
+        dx = W * .015 * s_(2); y1, y2 = H * .72, H * .30; day([(W * .06 + dx, y1), (W * .90 + dx, y2)], A(C3), H * .035); tim3(c, cy, W * .50 * (1 + .05 * s_(2))); g = math.atan2(y2 - y1, W * .84); day([(W * .60 + dx, y1 + (y2 - y1) * .643), (W * .90 + dx, y2)], A(C3), H * .035); d.polygon(xoay([(0, 0), (-W * .075, -H * .075), (-W * .055, 0), (-W * .075, H * .075)], W * .955 + dx, y2 - H * .025, g), fill=A(C3))
+        for q in range(4): p = xoay([(q * W * .022, 0), (q * W * .022 - W * .035, -H * .07), (q * W * .022 - W * .02, -H * .07), (q * W * .022 + W * .015, 0), (q * W * .022 - W * .02, H * .07), (q * W * .022 - W * .035, H * .07)], W * .08 + dx, y1 - H * .008, g); d.polygon(p, fill=A(C1))
+    elif k == 'hai_tim':
+        for x, g, m, n in ((.36, -.20, C2, 0), (.64, .20, pha(C2, C1, .45), .25)):
+            s = W * .50 * (1 + .05 * s_(2, n)); t = np.linspace(0, P, 60); p = xoay([(s / 32 * 16 * sin(a) ** 3, -s / 32 * (13 * cos(a) - 5 * cos(2 * a) - 2 * cos(3 * a) - cos(4 * a))) for a in t], W * x, cy, g); day(p + p[:2], A(m), W * .030); day(p + p[:2], A((255, 255, 255), 215), W * .008)
+        for q in range(6): sao4(W * (.12 + .152 * q), H * (.12 + .76 * ((q * 3) % 5) / 5.0), W * .030 * max(0, s_(1, q / 6.0)), tr)
+    elif k == 'chu_love':
+        n = .75 + .25 * (1 if (u * 20) % 5 > .35 else .2); co = vua('LOVE', W * .78, H * .74); chu_dam('LOVE', c, cy, co, A(C2, 255 * n), H * .035); tim(W * .075, cy - H * .20, W * .075 * (1 + .15 * s_(2)), A(C2)); tim(W * .925, cy + H * .16, W * .075 * (1 + .15 * s_(2, .5)), A(C2))
+    elif k == 'thu_tim':
+        dy = H * .02 * s_(1); y0 = H * .42 + dy; d.polygon([(W * .08, y0 + H * .08), (c, y0 - H * .22), (W * .92, y0 + H * .08)], fill=pha(C1, C3, .55)); hop(W * .18, y0 - H * .12, W * .82, y0 + H * .40, 10, tr); tim3(c, y0 + H * .04, W * .26 * (1 + .08 * s_(2))); d.polygon([(W * .08, y0 + H * .08), (c, y0 + H * .34), (W * .08, y0 + H * .52)], fill=pha(C1, C3, .18)); d.polygon([(W * .92, y0 + H * .08), (c, y0 + H * .34), (W * .92, y0 + H * .52)], fill=pha(C1, C3, .18)); d.polygon([(W * .08, y0 + H * .53), (c, y0 + H * .24), (W * .92, y0 + H * .53)], fill=A(C1)); day([(W * .08, y0 + H * .525), (c, y0 + H * .245), (W * .92, y0 + H * .525)], pha(C1, C3, .55), W * .010)
+        for q in range(3): a = (u + q / 3.0) % 1; tim(W * (.26 + .24 * q) + W * .03 * sin(P * a * 2), y0 - H * (.05 + .34 * a), W * .10 * min(1, a * 4), A(C2, 255 * min(1, (1 - a) * 2.5)))
+    elif k == 'tim_day':
+        f = lambda x: H * (.06 + .22 * 4 * (x * 2 % 1) * (1 - x * 2 % 1)); day([(W * q / 80.0, f(q / 80.0 * .9999)) for q in range(81)], (236, 222, 205, 255), H * .022)
+        for q in range(10): x = (q + .5) / 10; g = .16 * s_(1, q * .13); L = H * (.13 + .30 * ((q * 3) % 4) / 4.0); X, Y = W * x + L * sin(g), f(x) + L * cos(g); day([(W * x, f(x)), (X, Y)], (236, 222, 205, 255), H * .014); tim(X, Y + H * .10, H * .30, A(pha(C2, C1, (q % 3) * .30)), -g); tron(X - H * .065, Y + H * .045, H * .018, A((255, 255, 255), 220))
+    elif k == 'goc_hong':
+        w = .05 * s_(1)
+        for x, y, L, g in ((.30, .62, .46, -1.15), (.36, .60, .50, -.62), (.45, .70, .50, -.12), (.46, .80, .46, .20), (.22, .56, .40, -1.75), (.30, .62, .58, -.88)): la(W * x, H * y, W * L, g + w * (1 + L), pha((34, 120, 62), (90, 180, 100), (L * 7) % 1), .20)
+        for q in range(7): g = -1.7 + q * .30 + w; L = W * (.44 + .10 * (q % 3)); x, y = W * .30 + L * cos(g), H * .70 + L * sin(g); day([(W * .30, H * .70), (x, y)], (60, 130, 70, 255), W * .007); tron(x, y, W * .020, A(C1)); tron(x, y, W * .010, A(C2))
+        for x, y, R, g in ((.20, .50, .130, 0), (.58, .84, .130, 1), (.44, .58, .115, 2), (.28, .78, .205, 3)): hong(W * x + W * .006 * s_(1, x), H * y, W * R * 1.0, g)
+    elif k in ('goc_dao', 'hoa_mai'):
+        go = (96, 60, 42, 255); f = lambda x: H * (.16 + .42 * x + .09 * sin(x * 7) + .012 * s_(1) * x)
+        for q in range(30): day([(W * .95 * q / 30.0, f(q / 30.0)), (W * .95 * (q + 1) / 30.0, f((q + 1) / 30.0))], go, H * (.062 - .0016 * q))
+        for q in range(16):
+            x = (q + .7) / 16; L = H * (.12 + .22 * rs.rand()); g = (1.05 if q % 2 else -.95) + rs.uniform(-.3, .3) + .04 * s_(1, x); X, Y = W * .95 * x, f(x); ex, ey = X + L * cos(g), min(H * .90, max(H * .08, Y + L * sin(g))); day([(X, Y), (ex, ey)], go, H * .016); R = H * (.075 + .045 * rs.rand()) * (1 + .03 * s_(1, q * .2))
+            if q % 5 == 4: tron(ex, ey, R * .42, A(C2)); tron(ex - R * .1, ey - R * .1, R * .24, A(C1))
+            else: hoa(ex, ey, R, 5, A(pha(C1, C2, .35 if k == 'goc_dao' else .8)), A(pha(C1, C2, .05 if k == 'goc_dao' else .45)), A(C3), q)
+        for q in range(5): a = (u + q / 5.0) % 1; x, y = W * (.25 + .15 * q + .10 * a + .02 * sin(P * a * 2)), H * (.45 + .50 * a); d.polygon(xoay([(H * .028, 0), (0, H * .016), (-H * .028, 0), (0, -H * .016)], x, y, P * a + q), fill=A(pha(C1, C2, .4), 255 * min(1, (1 - a) * 4, a * 6)))
+    elif k == 'vong_hoa':
+        for q in range(44): g = q * P / 44; R = W * (.355 + .02 * (q % 2)); la(c + R * cos(g), cy + R * sin(g), W * .115, g + (1.1 if q % 2 else 2.0) + .06 * s_(1, q / 11.0), pha((40, 120, 70), (134, 200, 130), (q * 5 % 7) / 7.0), .26, False)
+        for q in range(9): g = q * P / 9 + .2; R = W * .37; hoa(c + R * cos(g), cy + R * sin(g), W * (.075 if q % 2 else .10) * (1 + .03 * s_(1, q / 9.0)), 5 + q % 2, A(C2 if q % 2 else C1), A(pha(C2, C1, .5)), A(C3), q + .08 * s_(1))
+    elif k == 'hoa_cuc':
+        g = P * u / 8.0 * 1
+        for lop, R, n in ((0, .46, 16), (1, .40, 16)):
+            for q in range(n): a = g + (q + lop * .5) * P / n; p = [(W * R * z, W * .058 * sin(math.pi * z ** .7)) for z in np.linspace(.12, 1, 12)]; d.polygon(xoay(p + [(x, -y) for x, y in p[::-1]], c, cy, a), fill=A(C1) if lop else pha(C1, (170, 180, 205), .28))
+        tron(c, cy, W * .125, A(C3)); tron(c - W * .012, cy - W * .014, W * .100, A(C2)); [tron(c + W * .075 * ((q * .37) % 1) ** .5 * cos(q * 2.4), cy + W * .075 * ((q * .37) % 1) ** .5 * sin(q * 2.4), W * .007, A(C3)) for q in range(22)]
+    elif k == 'huong_duong':
+        w = W * .045 * s_(1); X, Y = c + w, H * .28; p = [(c + w * (1 - z) ** 2, H * .97 - (H * .97 - Y) * (1 - z)) for z in np.linspace(0, 1, 16)]; day(p, (62, 138, 66, 255), W * .045); la(c + w * .2, H * .74, W * .42, -.50 + .05 * s_(1), (74, 160, 78, 255), .28); la(c + w * .12, H * .84, W * .42, math.pi + .45 + .05 * s_(1), (54, 130, 62, 255), .28); g0 = .05 * s_(1)
+        for lop, R in ((0, .455), (1, .385)):
+            for q in range(18): a = g0 + (q + lop * .5) * P / 18; pp = [(W * R * z, W * .062 * sin(math.pi * z ** .8)) for z in np.linspace(.25, 1, 10)]; d.polygon(xoay(pp + [(x, -y) for x, y in pp[::-1]], X, Y, a), fill=A(C1 if lop else C2))
+        tron(X, Y, W * .185, A(C3)); [tron(X + W * .165 * (q / 60.0) ** .5 * cos(q * 2.4), Y + W * .165 * (q / 60.0) ** .5 * sin(q * 2.4), W * .0095, pha(C3, C2, .55)) for q in range(60)]
+    elif k in ('la_roi', 'hoa_roi'):
+        r1, r2 = rs.rand(26), rs.permutation(26)
+        for q in range(26):
+            a = (u * (1 + q % 2) + (r2[q] + r1[q] * .8) / 26.0) % 1; x = W * ((q + r1[25 - q]) / 26.0 + .06 + .07 * sin(P * a * 2 + q) - .10 * a); y = H * (-.08 + 1.16 * a); s = H * (.026 + .034 * ((q * 7) % 5) / 5.0); g = P * a * (1 if q % 2 else -1) * 2 + q; ep = .35 + .65 * abs(sin(P * a * 3 + q)); m = pha(C1, C2, ((q * 3) % 5) / 4.0) if q % 3 else A(C3)
+            if k == 'la_roi': p = [(s * 1.2 * z, s * .62 * ep * sin(math.pi * (z + 1) / 2) ** .8) for z in np.linspace(-1, 1, 10)]; d.polygon(xoay(p + [(e, -r) for e, r in p[::-1]], x, y, g), fill=m); day(xoay([(-s * 1.6, 0), (s * .95, 0)], x, y, g), pha(m, (80, 30, 0), .5), max(2, s * .09))
+            else: p = [(-s * .7, 0), (-s * .25, -s * .48 * ep), (s * .45, -s * .42 * ep), (s * .72, -s * .10), (s * .56, 0), (s * .72, s * .10), (s * .45, s * .42 * ep), (-s * .25, s * .48 * ep)]; d.polygon(xoay(p, x, y, g), fill=m)
+    elif k == 'vien_hoa':
+        f = lambda x: H * (.62 + .10 * sin(x * P * 3)); day([(W * (.01 + .98 * q / 90.0), f(q / 90.0)) for q in range(91)], (62, 138, 76, 255), H * .045)
+        for q in range(46): x = (q + .5) / 46; la(W * (.01 + .98 * x), f(x), H * .34, (-1.0 if q % 2 else 1.0) + .10 * s_(1, x * 2), pha((40, 120, 70), (134, 200, 130), (q * 5 % 7) / 7.0), .26, False)
+        for q in range(17): x = (q + .5) / 17; hoa(W * (.01 + .98 * x), f(x) - H * .05 * (q % 2), H * (.30 if q % 2 == 0 else .20) * (1 + .04 * s_(1, x * 2)), 5, A(C2 if q % 3 == 0 else C1), A(pha(C1, C2, .45)), A(C3), q)
+    elif k == 'goc_la':
+        for q, (g, L) in enumerate(((.10, .80), (.42, .92), (.75, 1.0), (1.08, .94), (1.42, .78), (.25, .55), (.60, .62), (.98, .60), (1.25, .52))):
+            g += .035 * s_(1, q * .12); L *= W * .92; m = pha(C3, C2, .15 + .85 * (q % 4) / 3.0); x0, y0 = -W * .03, -H * .03
+            if q % 2 == 0: la(x0, y0, L, g, m, .17); [day(xoay([(L * z, 0), (L * (z + .10), L * .12 * e * sin(math.pi * z))], x0, y0, g), pha(m, (0, 50, 20), .28), 3) for z in np.linspace(.2, .85, 8) for e in (-1, 1)]
+            else:
+                day(xoay([(0, 0), (L, 0)], x0, y0, g), pha(m, (0, 50, 20), .3), W * .010)
+                for z in np.linspace(.16, .98, 13):
+                    for e in (-1, 1): p = xoay([(L * z, 0)], x0, y0, g)[0]; la(p[0], p[1], L * .26 * sin(math.pi * (z * .8 + .15)), g + e * .85, m, .13, False)
+    elif k in ('lap_lanh', 'vuong_mien'):
+        if k == 'vuong_mien':
+            y0 = H * .78; d.polygon([(W * .12, y0), (W * .06, H * .30), (W * .28, H * .54), (c, H * .14), (W * .72, H * .54), (W * .94, H * .30), (W * .88, y0)], fill=A(C2)); d.polygon([(W * .16, y0), (W * .12, H * .44), (W * .29, H * .64), (c, H * .30), (W * .71, H * .64), (W * .88, H * .44), (W * .84, y0)], fill=pha(C2, C1, .5)); hop(W * .10, y0 - H * .02, W * .90, H * .93, H * .05, A(C2), A(C3), H * .016)
+            for x, y in ((.06, .27), (.5, .12), (.94, .27)): tron(W * x, H * y, W * .042, A(C1), A(C3), 3)
+            for q in range(5): x = W * (.22 + .14 * q); m = ((220, 38, 60), (37, 99, 235), (22, 163, 74))[q % 3]; d.polygon([(x, H * .785), (x + W * .035, H * .845), (x, H * .905), (x - W * .035, H * .845)], fill=A(m))
+            for q, (x, y) in enumerate(((.30, .60), (.5, .22), (.82, .50), (.16, .84), (.70, .84))): sao4(W * x, H * y, W * .10 * max(0, s_(1, q / 5.0)) ** 2, tr)
+        else:
+            r1, r2 = rs.rand(13), rs.permutation(13)
+            for q in range(13): a = max(0, s_(1 + q % 2, r1[q])) ** 1.2; x, y = W * (.12 + .76 * (q + .5) / 13.0), H * (.14 + .72 * (r2[q] + .5) / 13.0); sao4(x, y, W * (.05 + .13 * ((q * 5) % 4) / 4.0) * a, A(pha(C1, C2, (q % 3) / 2.0))); tron(x, y, W * .008 * a, tr)
+    elif k == 'sao_bang':
+        for q in range(16): a = .3 + .7 * abs(s_(1, q * .17)); sao4(W * ((q * .7549) % 1), H * (.06 + .86 * ((q * .5698) % 1)), W * .011 * a, A(C1, 230))
+        for q in range(3):
+            a = (u + q / 3.0) % 1; a = a / .55
+            if a >= 1: continue
+            x, y = W * (.98 - .20 * q - .62 * a), H * (.04 + .12 * q + .62 * a); dx, dy = W * .20 * min(1, a * 3), -H * .40 * min(1, a * 3); f = sin(math.pi * a)
+            for z in range(12): day([(x + dx * z / 12.0, y + dy * z / 12.0), (x + dx * (z + 1) / 12.0, y + dy * (z + 1) / 12.0)], A(pha(C1, C3, z / 11.0), 255 * f * (1 - z / 12.0) ** 1.4), W * .010 * (1 - z / 13.0))
+            sao4(x, y, W * .032, A(C1, 255 * f))
+    elif k == 'bui_tien':
+        for q in range(120): a = q / 120.0; g = P * (u - a * .72); R = 1 + .10 * sin(q * 2.3); x, y = c + W * .40 * R * cos(g), cy + H * .38 * R * sin(g); f = (1 - a) ** 1.3; s = W * (.012 * (1 - a) + .003) * (1 + .5 * sin(q * 1.7)); (sao4(x, y, s * 2.4, A(pha(C1, C2, a), 255 * f)) if q % 5 == 0 else tron(x, y, s * .6, A(pha(C2, C3, a), 255 * f)))
+        sao4(c + W * .40 * cos(P * u), cy + H * .38 * sin(P * u), W * .065, tr)
+    elif k in ('kim_tuyen', 'tuyet', 'phao_giay'):
+        n = {'kim_tuyen': 90, 'tuyet': 80, 'phao_giay': 80}[k]
+        for q in range(n):
+            a = (u * (1 + q % 2) + q * .7549) % 1; x = W * ((q * .5698) % 1 + .02 * sin(P * a * 2 + q)); y = H * (-.05 + 1.10 * a); z = ((q * 7) % 10) / 10.0
+            if k == 'tuyet': tron(x, y, H * (.0025 + .0085 * z), A(C1, 130 + 125 * z))
+            elif k == 'kim_tuyen': f = abs(sin(P * a * 5 + q)); (sao4(x, y, H * .020 * f * (.5 + z), A(C1)) if q % 6 == 0 else tron(x, y, H * (.002 + .0045 * z), A(pha(C1, C2, z), 90 + 165 * f)))
+            else: s = H * (.010 + .010 * z); e = abs(sin(P * a * 4 + q)) * .9 + .1; d.polygon(xoay([(-s, -s * .55 * e), (s, -s * .55 * e), (s, s * .55 * e), (-s, s * .55 * e)], x, y, P * a * 2 + q), fill=A(((C1, C2, C3) + ((134, 239, 172), (196, 181, 253)))[q % 5]))
+    elif k in ('bokeh', 'dom_dom'):
+        for q in range(16 if k == 'bokeh' else 30):
+            a = P * u; x, y = W * ((q * .7549) % 1 + .03 * sin(a + q * 1.7)), H * ((q * .5698 + .1) % 1 + .05 * cos(a + q * 2.3)); f = .5 + .5 * sin(a * (1 + q % 2) + q * 1.3); m = pha(C1, C2, 1) if q % 3 == 0 else A((C1, C2, C3)[q % 3])
+            if k == 'bokeh':
+                R = H * (.035 + .075 * ((q * 7) % 5) / 5.0); e = Image.new('RGBA', (W, H), (0, 0, 0, 0)) if False else None; tron(x, y, R, A(m, 34 + 60 * f), A(m, 80 + 90 * f), H * .004)
+            else: tron(x, y, H * (.0035 + .0055 * f), A(C1, 60 + 195 * f))
+    elif k == 'not_bay':
+        for q in range(7): a = (u + q / 7.0) % 1; s = W * (.24 + .10 * (q % 3)) * min(1, a * 5); not_(W * (.5 + .26 * sin(q * 2.2) + .07 * sin(P * a * 2 + q)), H * (.90 - .80 * a), s, A((C1, C2, C3)[q % 3], 255 * min(1, (1 - a) * 3)), q % 2 == 0, .18 * sin(P * a * 2 + q))
+    elif k == 'khoa_sol':
+        f = lambda x: H * .14 * sin(P * (x * 1.25 - u))
+        for q in range(5): p = [(W * (.02 + .96 * z), H * (.30 + q * .10) + f(z) * (.4 + .6 * z)) for z in np.linspace(0, 1, 60)]; [day(p[z:z + 6], A(C2, 235 * min(1, (1 - z / 59.0) * 4)), H * .018) for z in range(0, 59, 5)]
+        yk = lambda z: H * .50 + f(z) * (.4 + .6 * z); x, y, s = W * .10, yk(.085), H * .80; p = [(.10, .46), (.02, .50), (-.05, .43), (.0, .36), (.06, .40), (.055, .30), (.0, -.25), (.02, -.44), (.09, -.50), (.12, -.38), (.05, -.20), (-.10, -.04), (-.15, .10), (-.08, .24), (.06, .26), (.15, .15), (.10, .02), (.0, .01), (-.06, .10), (-.01, .18)]
+        a = np.array([p[0]] + p + [p[-1]] * 2); w = np.linspace(1, len(p), 120); j = np.minimum(w.astype(int), len(p) - 1); e = (w - j)[:, None]; p0, p1, p2, p3 = a[j - 1], a[j], a[j + 1], a[j + 2]; cu = .5 * (2 * p1 + (p2 - p0) * e + (2 * p0 - 5 * p1 + 4 * p2 - p3) * e ** 2 + (3 * p1 - p0 - 3 * p2 + p3) * e ** 3); day([(x + q[0] * s, y + q[1] * s) for q in cu.tolist()], A(C1), H * .042)
+        for q in range(6): z = .26 + q * .125; not_(W * (.02 + .96 * z), yk(z) - H * (.10 - .14 * ((q * 3) % 4) / 3.0), H * .44, A(pha(C1, C2, (q % 3) / 2.0)), q % 3 == 1)
+    elif k == 'tai_nghe':
+        g = .10 * s_(2); p = lambda a, b: xoay([(a * W, b * W)], c, H * .95, g)[0]; R = .33; cu = [p(R * cos(a), -.52 + R * 1.05 * sin(a)) for a in np.linspace(math.pi * .98, P * 1.01, 40)]; day(cu, A(C3), W * .085); day(cu, A(C2), W * .045)
+        for e in (-1, 1): q = [p(e * .36 + a, -.36 + b) for a, b in ((-.085, -.17), (.085, -.17), (.085, .17), (-.085, .17))]; day(q + q[:2], A(C3), W * .06); d.polygon(q, fill=A(C2)); q = [p(e * .27 + a, -.36 + b) for a, b in ((-.035, -.14), (.035, -.14), (.035, .14), (-.035, .14))]; day(q + q[:2], (51, 65, 85, 255), W * .04); d.polygon(q, fill=(51, 65, 85, 255)); z = p(e * .385, -.36); tron(z[0], z[1], W * .045, A(C1))
+        for q in range(2): a = (u * 2 + q * .5) % 1; not_(W * (.5 + (.12 if q else -.12)), H * (.70 - .28 * a), W * .17, A(C1, 255 * min(1, a * 4, (1 - a) * 3)), q == 0)
+    elif k == 'dia_xoay':
+        tron(c, cy, W * .48, (14, 14, 18, 255)); [tron(c, cy, W * z, None, (44, 44, 54, 255), 3) for z in (.45, .42, .39, .36, .33, .30, .27, .24)]
+        for e in (0, math.pi): g = .6 + e; [d.pieslice([c - W * .47, cy - W * .47, c + W * .47, cy + W * .47], math.degrees(g) - z, math.degrees(g) + z, fill=(40 + 14 * i, 40 + 14 * i, 50 + 14 * i, 255)) for i, z in enumerate((16, 10, 5))]
+        g = P * u * 2; tron(c, cy, W * .19, A(C2)); d.pieslice([c - W * .19, cy - W * .19, c + W * .19, cy + W * .19], math.degrees(g), math.degrees(g) + 120, fill=A(C1)); d.pieslice([c - W * .19, cy - W * .19, c + W * .19, cy + W * .19], math.degrees(g) + 180, math.degrees(g) + 240, fill=A(C3)); tron(c, cy, W * .085, (250, 244, 230, 255)); tron(c, cy, W * .020, (14, 14, 18, 255))
+    elif k == 'micro_co':
+        for q in range(3): a = (u * 2 + q / 3.0) % 1; R = W * (.42 + .22 * a); d.arc([c - R, H * .30 - R, c + R, H * .30 + R], 200, 340, fill=A(C3, 255 * (1 - a)), width=int(W * .028))
+        hop(c - W * .05, H * .60, c + W * .05, H * .90, 4, A(C2)); hop(c - W * .30, H * .885, c + W * .30, H * .955, H * .03, pha(C2, (30, 41, 59), .45)); hop(c - W * .33, H * .07, c + W * .33, H * .62, W * .30, A(C1), pha(C2, (30, 41, 59), .4), W * .028)
+        for q in range(-3, 4): e = .010 * q * q; hop(c + q * W * .083 - W * .022, H * (.115 + e), c + q * W * .083 + W * .022, H * .315, 8, (51, 65, 85, 255)); hop(c + q * W * .083 - W * .022, H * .395, c + q * W * .083 + W * .022, H * (.575 - e), 8, (51, 65, 85, 255))
+        hop(c - W * .36, H * .325, c + W * .36, H * .385, 6, A(C3)); sao4(c - W * .20, H * .14, W * .12 * max(0, s_(1)), tr)
+    elif k == 'loa_dap':
+        z = max(0, sin(P * 4 * u)) ** 2; hop(W * .05, H * .03, W * .95, H * .97, W * .08, A(C2), A(C3), W * .03); hop(W * .10, H * .065, W * .90, H * .935, W * .05, pha(C2, C3, .55))
+        for y, R, e in ((.27, .20, .5), (.66, .33, 1)): tron(c, H * y, W * R, A(C3), A(C1), W * .020); tron(c, H * y, W * R * (.80 + .05 * z * e), (68, 64, 60, 255)); tron(c, H * y, W * R * (.60 + .07 * z * e), (41, 37, 36, 255)); tron(c, H * y, W * R * (.28 + .07 * z * e), A(C1)); tron(c - W * R * .08, H * y - W * R * .08, W * R * .10, A((255, 255, 255), 190))
+        for q in range(4): tron(W * (.15 if q % 2 else .85), H * (.09 if q < 2 else .91), W * .018, A(C1))
+    elif k == 'cassette':
+        dy = H * .02 * s_(1); Y = lambda y: H * y + dy; hop(W * .02, Y(.06), W * .98, Y(.94), H * .07, A(C3), (20, 30, 40, 255), H * .016); hop(W * .08, Y(.13), W * .92, Y(.68), H * .04, A(C1)); [hop(W * .08, Y(.40 + q * .05), W * .92, Y(.45 + q * .05), 0, m) for q, m in enumerate((A(C2), pha(C2, C1, .45), A((245, 185, 66))))]; chu('BEST  SONGS', c, Y(.245), vua('BEST  SONGS', W * .62, H * .16), (60, 40, 30, 255)); hop(W * .24, Y(.36), W * .76, Y(.62), H * .12, (38, 34, 38, 255))
+        for x, n in ((.34, 1), (.66, 1)):
+            R = H * .105; tron(W * x, Y(.49), R, tr); tron(W * x, Y(.49), R * .62, (38, 34, 38, 255)); [day([(W * x + R * .58 * cos(P * u * 2 + q * P / 6), Y(.49) + R * .58 * sin(P * u * 2 + q * P / 6)), (W * x + R * .85 * cos(P * u * 2 + q * P / 6), Y(.49) + R * .85 * sin(P * u * 2 + q * P / 6))], (38, 34, 38, 255), R * .20) for q in range(6)]
+        d.polygon([(W * .24, Y(.94)), (W * .28, Y(.76)), (W * .72, Y(.76)), (W * .76, Y(.94))], fill=pha(C3, (0, 0, 0), .25)); [tron(W * x, Y(.865), H * .026, (15, 20, 26, 255)) for x in (.34, .43, .57, .66)]
+    elif k == 'guitar':
+        g = .10 * s_(1); X, Y = c, H * .72; p = lambda a, b: xoay([(a * W, b * W)], X, Y, g)[0]
+        def o(a, b, R, f): q = p(a, b); tron(q[0], q[1], W * R, f)
+        def q4(a, b, e, r, f): d.polygon([p(a, b), p(e, b), p(e, r), p(a, r)], fill=f)
+        for z, f in ((.022, A(C3)), (0, A(C1))): o(0, .10, .345 + z, f); o(0, -.28, .255 + z, f); q4(-.215 - z, -.22, .215 + z, .02, f)
+        o(0, -.10, .125, A(C2)); o(0, -.10, .100, (40, 22, 12, 255)); q4(-.16, .20, .16, .245, A(C3)); q4(-.050, -1.12, .050, -.10, pha(C3, C2, .3)); d.polygon([p(-.085, -1.31), p(.085, -1.31), p(.065, -1.11), p(-.065, -1.11)], fill=A(C3)); [day([p(-.050, -1.10 + q * .085), p(.050, -1.10 + q * .085)], (226, 232, 240, 255), 3) for q in range(11)]; [o(e * .105, -1.27 + q * .065, .020, (226, 232, 240, 255)) for q in range(3) for e in (-1, 1)]
+        for q in range(6): a = -.036 + q * .0145; b = .004 * s_(16, q * .2); day([p(a, -1.11), p(a + b, -.45), p(a, .215)], (255, 250, 235, 255), 2)
+        for q in range(3): a = (u + q / 3.0) % 1; not_(W * (.78 + .10 * sin(P * a + q)), H * (.52 - .42 * a), W * .24, A(C1, 255 * min(1, a * 4, (1 - a) * 3)), q == 1)
+    elif k in ('huy_hieu', 'top_hits'):
+        g0 = P * u / 24.0 * (1 if k == 'huy_hieu' else 0)
+        if k == 'huy_hieu':
+            d.polygon([(c + W * (.48 if q % 2 else .44) * cos(q * P / 48 + g0), cy + W * (.48 if q % 2 else .44) * sin(q * P / 48 + g0)) for q in range(48)], fill=A(C2)); tron(c, cy, W * .415, A(C1)); tron(c, cy, W * .395, None, A(C2), W * .008); tx = 'GOLDEN OLDIES ★ BEST SONGS ★ '; n = len(tx)
+            for q, ch in enumerate(tx):
+                if not ch.strip(): continue
+                a = P * u + q * P / n; kh = ('cv', ch)
+                if kh not in nho: e = Image.new('RGBA', (int(W * .11),) * 2, (0, 0, 0, 0)); ImageDraw.Draw(e).text((e.width / 2, e.height / 2), ch, font=_font_song(int(W * .072), True, ch), fill=A(C2), anchor='mm'); nho[kh] = e
+                e = nho[kh].rotate(-math.degrees(a) - 90, resample=Image.BICUBIC); im.alpha_composite(e, (int(c + W * .325 * cos(a) - e.width / 2), int(cy + W * .325 * sin(a) - e.height / 2)))
+            tron(c, cy, W * .245, A(C2)); not_(c, cy - W * .01, W * .27 * (1 + .06 * s_(2)), A(C3), True)
+        else:
+            for q in range(16): a = q * P / 16 + P * u / 16; d.polygon([(c + W * .30 * cos(a - .09), cy + W * .30 * sin(a - .09)), (c + W * .495 * cos(a), cy + W * .495 * sin(a)), (c + W * .30 * cos(a + .09), cy + W * .30 * sin(a + .09))], fill=A(C2))
+            z = 1 + .04 * s_(2); sao5(c, cy, W * .455 * z, A(C3), 0, .56); sao5(c, cy, W * .40 * z, A(C2), 0, .56); tron(c, cy, W * .235 * z, A(C3)); chu('BEST', c, cy - W * .075, W * .125 * z, A(C1)); chu('HITS', c, cy + W * .065, W * .155 * z, A(C2)); sao4(W * .28, H * .26, W * .09 * max(0, s_(1)) ** 2, tr); sao4(W * .74, H * .68, W * .08 * max(0, s_(1, .5)) ** 2, tr)
+    elif k == 'goc_van':
+        def cong(p, n=40): a = np.array([p[0]] + p + [p[-1]] * 2); w = np.linspace(1, len(p), n); j = np.minimum(w.astype(int), len(p) - 1); e = (w - j)[:, None]; p0, p1, p2, p3 = a[j - 1], a[j], a[j + 1], a[j + 2]; return (.5 * (2 * p1 + (p2 - p0) * e + (2 * p0 - 5 * p1 + 4 * p2 - p3) * e ** 2 + (3 * p1 - p0 - 3 * p2 + p3) * e ** 3)).tolist()
+        for lat in (0, 1):
+            f = (lambda p: [(W * (y if lat else x), H * (x if lat else y)) for x, y in p]); day(f([(.05, .05), (.96, .05)]), A(C2), W * .016); day(f([(.12, .115), (.80, .115)]), A(C1), W * .007)
+            day(f(cong([(.10, .10), (.30, .20), (.52, .17), (.62, .25), (.54, .33), (.45, .28), (.49, .23)])), A(C2), W * .018); day(f(cong([(.34, .20), (.42, .40), (.36, .50), (.27, .46), (.31, .39)])), A(C1), W * .013); day(f(cong([(.62, .17), (.76, .18), (.88, .10), (.95, .05)])), A(C2), W * .013)
+            for x, y, r in ((.96, .05, .022), (.49, .235, .020), (.315, .385, .018), (.80, .115, .014)): q = f([(x, y)])[0]; tron(q[0], q[1], W * r, A(C1))
+        d.polygon([(W * z, H * y) for z, y in ((.05, .12), (.12, .05), (.19, .12), (.12, .19))], fill=A(C2)); tron(W * .12, H * .12, W * .026, A(C1)); z = (u * 2) % 1; sao4(W * (.08 + .85 * z), H * .05, W * .055 * sin(math.pi * z), tr); sao4(W * .05, H * (.08 + .85 * z), W * .055 * sin(math.pi * z), tr)
+    elif k == 'ke_van':
+        for e in (-1, 1):
+            day([(c + e * W * .12, cy), (c + e * W * .46, cy)], A(C2), H * .045); tron(c + e * W * .465, cy, H * .085, A(C1)); p = [(c + e * W * (.12 + .055 * z), cy - H * .30 * sin(z * math.pi * 2) * (1 - z * .4)) for z in np.linspace(0, 1, 24)]; day(p, A(C2), H * .055); q = [(x, 2 * cy - y) for x, y in p]; day(q, A(C1), H * .040); d.polygon([(c + e * W * .20, cy - H * .10), (c + e * W * .225, cy), (c + e * W * .20, cy + H * .10), (c + e * W * .175, cy)], fill=A(C1))
+        R = H * .40; d.polygon([(c, cy - R), (c + R * .9, cy), (c, cy + R), (c - R * .9, cy)], fill=A(C2)); d.polygon([(c, cy - R * .6), (c + R * .54, cy), (c, cy + R * .6), (c - R * .54, cy)], fill=A(C1)); z = u; sao4(c + W * .44 * (2 * z - 1), cy, H * .42 * sin(math.pi * z), tr)
+    elif k == 'may_anh':
+        fl = 1 if (u % .5) < .035 else max(0, 1 - ((u % .5) - .035) * 14); hop(W * .06, H * .20, W * .94, H * .92, W * .05, A(C3)); hop(W * .06, H * .36, W * .94, H * .76, 0, A(C1)); [tron(W * (.09 + .041 * q), H * (.40 + .054 * (q % 2) + .10 * (q % 3)), 4, pha(C1, C3, .3)) for q in range(21)]; hop(W * .30, H * .07, W * .64, H * .24, W * .03, A(C2)); hop(W * .10, H * .13, W * .22, H * .22, 6, A(C2)); hop(W * .74, H * .10, W * .90, H * .215, 8, pha((226, 232, 240), (255, 255, 255), fl)); tron(c, H * .57, W * .235, A(C2), (214, 211, 209, 255), W * .018); tron(c, H * .57, W * .175, (28, 25, 23, 255)); tron(c, H * .57, W * .125, (51, 65, 110, 255)); tron(c, H * .57, W * .075, (30, 27, 75, 255)); tron(c - W * .05, H * .52, W * .030, A((255, 255, 255), 215)); tron(W * .86, H * .29, W * .022, (239, 68, 68, 255))
+        if fl > .05: sao4(W * .82, H * .155, W * .17 * fl, A((255, 255, 255), 255 * min(1, fl * 1.5))); tron(W * .82, H * .155, W * .07 * fl, A((255, 255, 255), 255 * fl))
+    elif k == 'polaroid':
+        f = lambda x: H * (.07 + .10 * 4 * x * (1 - x)); day([(W * q / 40.0, f(q / 40.0)) for q in range(41)], (214, 190, 150, 255), H * .018)
+        for q in range(3):
+            x = (q + .5) / 3; g = .06 * s_(1, q * .28) + (-.05, .03, -.02)[q]; X, Y = W * x, f(x); p = lambda a, b: xoay([(a * W, b * W)], X, Y, g)[0]; d.polygon([p(-.135, .02), p(.135, .02), p(.135, .345), p(-.135, .345)], fill=(255, 253, 248, 255)); m = (C1, C2, C3)[q]; d.polygon([p(-.115, .04), p(.115, .04), p(.115, .265), p(-.115, .265)], fill=A(m)); z = p(0, .155); (tim(z[0], z[1], W * .11, tr) if q == 1 else not_(z[0], z[1], W * .12, tr, q == 0)); d.polygon([p(-.014, -.025), p(.014, -.025), p(.014, .050), p(-.014, .050)], fill=(180, 120, 60, 255))
+    elif k == 'den_dau':
+        m = .5 + .25 * s_(3) + .15 * s_(5, .3); tron(c, H * .36, W * (.40 + .05 * m), A(C2, 46)); tron(c, H * .36, W * (.28 + .05 * m), A(C2, 70)); L = [(.34, .62), (.22, .44), (.25, .30), (.38, .17), (.40, .05)]; d.polygon([(W * x, H * y) for x, y in L] + [(W * (1 - x), H * y) for x, y in L[::-1]], fill=(255, 244, 214, 64))
+        for lop, z in enumerate((1, .66, .36)): h = H * (.17 + .07 * m) * z; r = W * .12 * (z * .7 + .3); g = W * .03 * s_(4, lop * .1); d.polygon([(c - r * .5, H * .60), (c - r, H * .60 - h * .30), (c - r * .55 + g * .4, H * .60 - h * .66), (c + g, H * .60 - h), (c + r * .6 + g * .4, H * .60 - h * .60), (c + r, H * .60 - h * .28), (c + r * .5, H * .60)], fill=pha((255, 120, 20), C1, lop / 2.0))
+        for e in (0, 1): day([(W * (1 - x if e else x), H * y) for x, y in L], A((255, 255, 255), 200), W * .018)
+        dg = A(C3); hop(W * .30, H * .605, W * .70, H * .665, 8, dg); d.ellipse([W * .16, H * .66, W * .84, H * .86], fill=pha(C3, (60, 30, 0), .25)); d.ellipse([W * .24, H * .675, W * .52, H * .74], fill=pha(C3, C1, .45)); hop(W * .40, H * .84, W * .60, H * .92, 4, dg); d.ellipse([W * .22, H * .895, W * .78, H * .985], fill=dg)
+    elif k == 'day_den':
+        f = lambda x: H * (.10 + .34 * 4 * (x * 3 % 1) * (1 - x * 3 % 1)); day([(W * q / 150.0, f(q / 150.0 * .9999)) for q in range(151)], A(C3), H * .030)
+        for q in range(24): x = (q + .5) / 24; X, Y = W * x, f(x); z = .45 + .55 * max(0, s_(2, (q % 3) / 3.0)); hop(X - H * .035, Y, X + H * .035, Y + H * .13, 3, A(C3)); R = H * .115; d.polygon([(X - R * .7, Y + H * .17), (X + R * .7, Y + H * .17), (X + R * .95, Y + H * .30), (X, Y + H * .44), (X - R * .95, Y + H * .30)], fill=pha((110, 84, 40), C2, z)); tron(X, Y + H * .28, R, pha((110, 84, 40), C2, z)); tron(X, Y + H * .28, R * .5, A(C1, 255 * z))
+    elif k == 'tem_thu':
+        g = -.08 + .05 * s_(1); p = lambda a, b: xoay([(a * W, b * H)], c, cy, g)[0]; q4 = lambda a, b, f: d.polygon([p(-a, -b), p(a, -b), p(a, b), p(-a, b)], fill=f); q4(.41, .42, A(C1)); bien = [(-.41 + .82 * z / 10, e) for z in range(11) for e in (-.42, .42)] + [(e, -.42 + .84 * z / 12) for z in range(13) for e in (-.41, .41)]
+        for a, b in bien: z = p(a, b); tron(z[0], z[1], W * .022, (0, 0, 0, 0))
+        q4(.34, .355, A(C3)); z = p(0, -.06); tron(z[0], z[1], W * .20, A(C1)); not_(z[0], z[1], W * .27, A(C2), True, g); z = p(0, .27); chu('MUSIC POST', z[0], z[1], vua('MUSIC POST', W * .56, H * .10), A(C1)); z = p(-.24, -.30); chu('25c', z[0], z[1], H * .065, A(C1)); R = W * .20; z = p(.26, .30); [tron(z[0], z[1], R * e, None, A(C2, 200), 5) for e in (1, .78)]
+    elif k == 'buom':
+        x0, y0 = c + W * .06 * s_(1), cy + H * .06 * s_(2); vo = .62 + .38 * cos(P * 4 * u); g = .22 * s_(1, .1)
+        for e in (-1, 1):
+            for lop, z in enumerate((1.0, .74, .46)):
+                for a0, a1, R in ((.05, 1.25, .44), (-1.20, -.05, .32)):
+                    p = [(0, 0)] + [(e * W * R * z * sin(q * math.pi) ** .42 * cos(a0 + (a1 - a0) * q) * vo, -W * R * z * sin(q * math.pi) ** .42 * sin(a0 + (a1 - a0) * q)) for q in np.linspace(0, 1, 24)]; d.polygon(xoay(p, x0, y0, g), fill=A((C3, C2, C1)[lop]))
+            [tron(*xoay([(e * W * .37 * cos(a) * vo, -W * .37 * sin(a))], x0, y0, g)[0], W * .014, tr) for a in (.35, .62, .90)]; day(xoay([(0, -W * .12), (e * W * .05, -W * .24), (e * W * .10, -W * .29)], x0, y0, g), (50, 34, 50, 255), W * .010)
+        day(xoay([(0, -W * .13), (0, W * .17)], x0, y0, g), (50, 34, 50, 255), W * .040); z = xoay([(0, -W * .14)], x0, y0, g)[0]; tron(z[0], z[1], W * .030, (50, 34, 50, 255))
+    elif k == 'chim':
+        for q in range(9): x = (.10 + .10 * q + .02 * s_(1, q * .1)); y = .30 + .12 * abs(q - 4) / 2.0 * (1 if q % 2 else .8) + .05 * s_(1, q * .17); s = W * (.026 + .010 * (q % 3)); v_ = .30 + .70 * (.5 + .5 * s_(6, q * .21)); [day([(W * x, H * y), (W * x + e * s * .55, H * y - s * .75 * v_), (W * x + e * s * 1.15, H * y - s * .40 * v_)], A(C2), H * .030) for e in (-1, 1)]; tron(W * x, H * y, H * .020, A(C2))
+    elif k == 'may':
+        for q, (x, y, s) in enumerate(((.30, .62, .9), (.70, .50, .75), (.52, .66, 1.1))):
+            X, Y = W * (x + .035 * s_(1, q / 3.0)), H * y; f = pha(C1, C3, (.45, .25, 0)[q])
+            for a, b, r in ((-.14, .02, .075), (-.06, -.04, .105), (.05, -.06, .120), (.14, .00, .085)): tron(X + W * a * s, Y + W * b * s, W * r * s, f)
+            hop(X - W * .21 * s, Y + W * .0 * s, X + W * .22 * s, Y + W * .088 * s, 99, f)
+    elif k == 'trang':
+        R = W * .34; m = Image.new('L', (W, H), 0); e = ImageDraw.Draw(m); e.ellipse([c - R, cy - R, c + R, cy + R], fill=255); e.ellipse([c - R * .40, cy - R * 1.10, c + R * 1.62, cy + R * .80], fill=0); f = Image.new('RGBA', (W, H), A(C2)); f.putalpha(m); im.alpha_composite(f); g = .10 * s_(1); X, Y = c + W * .10, cy - H * .06; day([(c + W * .12, 0), (X + W * .10 * g, Y - W * .13)], A(C1, 200), W * .007); sao5(X + W * .10 * g, Y, W * .14, A(C1), g)
+        for q in range(7): a = max(0, s_(1, q / 7.0)); sao4(W * (.60 + .34 * ((q * .7549) % 1)), H * (.10 + .80 * ((q * .5698) % 1)), W * .055 * a, tr)
+    elif k == 'mat_troi':
+        for q in range(16): a = q * P / 16 + P * u / 8; R = W * (.46 if q % 2 else .41) * (1 + .03 * s_(2)); d.polygon([(c + W * .29 * cos(a - .14), cy + W * .29 * sin(a - .14)), (c + R * cos(a), cy + R * sin(a)), (c + W * .29 * cos(a + .14), cy + W * .29 * sin(a + .14))], fill=A(C3 if q % 2 else C2))
+        tron(c, cy, W * .28, A(C2)); tron(c - W * .02, cy - W * .025, W * .235, A(C1)); nh = (u * 2) % 1 > .94
+        for e in (-1, 1): (day([(c + e * W * .10 - W * .03, cy - W * .04), (c + e * W * .10 + W * .03, cy - W * .04)], (120, 53, 15, 255), W * .016) if nh else tron(c + e * W * .10, cy - W * .04, W * .026, (120, 53, 15, 255))); tron(c + e * W * .165, cy + W * .045, W * .036, (251, 146, 120, 255))
+        d.arc([c - W * .09, cy - W * .05, c + W * .09, cy + W * .12], 15, 165, fill=(120, 53, 15, 255), width=int(W * .018))
+    elif k == 'cau_vong':
+        y0 = H * .90; ms = [C1, (249, 115, 22), C2, (34, 197, 94), C3, (139, 92, 246)]
+        for q, m in enumerate(ms): R = H * (.84 - q * .085); w = H * .088; d.arc([c - R, y0 - R, c + R, y0 + R], 180, 360, fill=A(m), width=int(w))
+        for e in (-1, 1):
+            x = c + e * H * .62 + e * W * .012 * s_(1); [tron(x + H * a, y0 + H * b, H * r, tr) for a, b, r in ((-.16, -.02, .085), (-.05, -.075, .115), (.08, -.05, .10), (.17, -.01, .075))]; hop(x - H * .24, y0 - H * .03, x + H * .24, y0 + H * .075, 99, tr)
+        [sao4(W * x, H * y, W * .05 * max(0, s_(1, p)), tr) for x, y, p in ((.5, .30, 0), (.2, .12, .4), (.84, .16, .7))]
+    elif k == 'ca_phe':
+        for q in range(3):
+            p = [(W * (.34 + .13 * q) + W * .040 * sin(P * (z * 1.5 - u) + q * 1.2) * z, H * (.44 - .38 * z)) for z in np.linspace(0, 1, 25)]; [day(p[z:z + 4], A((255, 255, 255), 215 * (1 - z / 25.0) * min(1, z / 4.0 + .3)), W * .034) for z in range(0, 24, 3)]
+        d.ellipse([W * .06, H * .85, W * .88, H * .97], fill=A(C2)); d.ellipse([W * .14, H * .86, W * .80, H * .94], fill=pha(C2, C3, .25)); d.arc([W * .62, H * .52, W * .95, H * .80], -100, 110, fill=A(C1), width=int(W * .055)); hop(W * .16, H * .47, W * .76, H * .91, W * .18, A(C1)); hop(W * .16, H * .47, W * .76, H * .68, 0, A(C1)); d.ellipse([W * .16, H * .42, W * .76, H * .52], fill=pha(C1, C2, .35)); d.ellipse([W * .19, H * .435, W * .73, H * .507], fill=A(C3)); tim(W * .46, H * .70, W * .20, (225, 80, 90, 255)); d.ellipse([W * .36, H * .455, W * .56, H * .487], fill=pha(C3, C1, .55))
+    elif k == 'meo':
+        den, be = (60, 30, 20, 255), pha(C1, (255, 255, 255), .55); g = .35 * s_(1); p = [(W * .72 + W * .20 * z + W * .09 * sin(g * 3 + z * 2.5) * z, H * .88 - H * .34 * z ** 1.3) for z in np.linspace(0, 1, 18)]; day(p, A(C2), W * .085); tron(p[-1][0], p[-1][1], W * .042, A(C3)); d.ellipse([W * .20, H * .48, W * .80, H * .97], fill=A(C2)); d.ellipse([W * .34, H * .60, W * .66, H * .96], fill=be)
+        dx = W * .018 * s_(2); X, Y, R = c + dx, H * .335, W * .30
+        for e in (-1, 1): d.polygon([(X + e * R * .95, Y - R * .20), (X + e * R * .86, Y - R * 1.18), (X + e * R * .18, Y - R * .80)], fill=A(C2)); d.polygon([(X + e * R * .80, Y - R * .42), (X + e * R * .76, Y - R * .92), (X + e * R * .40, Y - R * .72)], fill=(251, 170, 170, 255))
+        d.ellipse([X - R * 1.12, Y - R * .92, X + R * 1.12, Y + R * .95], fill=A(C2)); [day([(X + e * R * .22, Y - R * .88), (X + e * R * .15, Y - R * .55)], A(C3), W * .022) for e in (-1, 0, 1)]; d.ellipse([X - R * .55, Y + R * .10, X + R * .55, Y + R * .85], fill=be); nh = (u % .5) > .46
+        for e in (-1, 1): (day([(X + e * R * .48 - R * .16, Y), (X + e * R * .48 + R * .16, Y)], den, W * .014) if nh else (tron(X + e * R * .48, Y, R * .17, den), tron(X + e * R * .48 - R * .05, Y - R * .06, R * .06, tr))); [day([(X + e * R * .55, Y + R * (.32 + z * .14)), (X + e * R * 1.15, Y + R * (.22 + z * .20))], (255, 255, 255, 230), 3) for z in (0, 1)]
+        d.polygon([(X - R * .10, Y + R * .22), (X + R * .10, Y + R * .22), (X, Y + R * .34)], fill=(225, 90, 100, 255)); [d.arc([X + (0 if e else -R * .24), Y + R * .26, X + (R * .24 if e else 0), Y + R * .50], 10, 170, fill=den, width=int(W * .012)) for e in (0, 1)]
+        cu = [(X + R * 1.12 * cos(a), Y - R * .10 + R * 1.05 * sin(a)) for a in np.linspace(math.pi, P, 30)]; day(cu, (34, 211, 238, 255), W * .045); [hop(X + e * R * 1.14 - W * .05, Y - R * .32, X + e * R * 1.14 + W * .05, Y + R * .38, W * .04, (14, 116, 144, 255)) for e in (-1, 1)]; a = (u * 2) % 1; not_(W * .90, H * (.34 - .22 * a), W * .16, A(tr, 255 * min(1, a * 4, (1 - a) * 3)))
+        for e in (-1, 1): d.ellipse([c + e * W * .13 - W * .085, H * .90, c + e * W * .13 + W * .085, H * .985], fill=A(C2))
+    elif k == 'chu_live': hop(2, 2, W - 2, H - 2, H * .24, A(C2)); z = .35 + .65 * (.5 + .5 * s_(3)); tron(H * .55, cy, H * (.16 + .12 * ((u * 3) % 1)), None, pha(C1, C2, (u * 3) % 1), H * .03); tron(H * .55, cy, H * .16, pha(C2, C1, z)); chu('LIVE', (W + H * .78) / 2, cy, vua('LIVE', W - H * 1.15, H * .62), A(C1))
+    elif k == 'on_air': z = 1 if not .60 < u < .63 and not .66 < u < .68 else .25; [day([(W * x, 0), (W * x, H * .16)], (148, 163, 184, 255), W * .010) for x in (.2, .8)]; hop(W * .03, H * .14, W * .97, H * .95, H * .12, A(C3), A(C2, 110 + 145 * z), H * .035); chu_dam('ON AIR', c, H * .545, vua('ON AIR', W * .74, H * .50), A(C2, 255 * z), H * .018) if z > .5 else chu('ON AIR', c, H * .545, vua('ON AIR', W * .74, H * .50), pha(C3, C2, .4))
+    elif k == 'rec':
+        L, w = H * .10, H * .008
+        for x, y, e, f in ((.02, .035, 1, 1), (.98, .035, -1, 1), (.02, .965, 1, -1), (.98, .965, -1, -1)): day([(W * x, H * y + f * L), (W * x, H * y), (W * x + e * L, H * y)], A(C1), w)
+        (tron(W * .060, H * .095, H * .016, A(C2)) if (u * 4) % 1 < .6 else None); chu('REC', W * .080, H * .096, H * .042, A(C1), 'lm'); [day([(c - H * .03 * e[0], cy - H * .03 * e[1]), (c + H * .03 * e[0], cy + H * .03 * e[1])], A(C1, 150), w * .6) for e in ((1, 0), (0, 1))]; hop(W * .905, H * .075, W * .945, H * .115, 5, None, A(C1), w * .6); hop(W * .946, H * .086, W * .950, H * .104, 1, A(C1)); [hop(W * (.9085 + .0115 * q), H * .083, W * (.9175 + .0115 * q), H * .107, 2, A(C1)) for q in range(3)]
+    elif k == 'chu_relax': chu('RELAXING MUSIC', c, H * .42, vua('RELAXING MUSIC', W * .94, H * .52), A(C1), 'mm', 3, A((20, 20, 30), 110)); [day([(c + e * W * .06, H * .82), (c + e * W * .40, H * .82)], A(C2), H * .025) for e in (-1, 1)]; not_(c, H * .82, H * .26, A(C3), True); z = u; sao4(W * (.04 + .92 * z), H * .42, H * .40 * sin(math.pi * z) ** 2, A((255, 255, 255), 230)); sao4(c + W * .40 * cos(P * u), H * .82, H * .10, tr)
+    elif k == 'chu_vibes': a, b = (1 if not .30 < u < .33 else .25), (1 if not .72 < u < .75 and not .78 < u < .80 else .25); chu_dam('GOOD', W * .42, H * .30, vua('GOOD', W * .62, H * .42), A(C2, 255 * a), H * .020); chu_dam('VIBES', W * .56, H * .71, vua('VIBES', W * .72, H * .42), A(C3, 255 * b), H * .020); not_(W * .87, H * .27, W * .17 * (1 + .06 * s_(2)), A(C3)); tim(W * .10, H * .74, W * .10 * (1 + .12 * s_(2)), A(C2))
+    elif k == 'chu_love_songs':
+        dy = H * .025 * s_(1)
+        for e in (-1, 1): d.polygon([(c + e * W * .34, H * .34 + dy), (c + e * W * .495, H * .34 + dy), (c + e * W * .445, H * .60 + dy), (c + e * W * .495, H * .86 + dy), (c + e * W * .34, H * .86 + dy)], fill=A(C3))
+        hop(W * .10, H * .16 + dy, W * .90, H * .74 + dy, 8, A(C2)); [day([(W * .12, H * y + dy), (W * .88, H * y + dy)], A(C1, 200), 3) for y in (.215, .685)]; chu('LOVE SONGS', c, H * .45 + dy, vua('LOVE SONGS', W * .62, H * .40), A(C1)); [tim(W * x, H * .46 + dy, H * .26 * (1 + .12 * s_(2, x)), A(C1)) for x in (.145, .855)]
+    elif k == 'mui_ten': dy = H * .07 * abs(s_(2)); [d.polygon([(W * (.32 - z), H * (.08 - z * .4) + dy), (W * (.68 + z), H * (.08 - z * .4) + dy), (W * (.68 + z), H * (.46 - z) + dy), (W * (.94 + z * 1.2), H * (.46 - z) + dy), (c, H * (.88 + z) + dy), (W * (.06 - z * 1.2), H * (.46 - z) + dy), (W * (.32 - z), H * (.46 - z) + dy)], fill=f) for z, f in ((.035, A(C3)), (0, A(C2)))]; hop(W * .37, H * .11 + dy, W * .44, H * .50 + dy, 9, A(C1, 200))
+    elif k == 'phao_hoa':
+        for q, (x, y, R, m) in enumerate(((.30, .36, .26, C1), (.70, .30, .24, C2), (.52, .62, .22, C3), (.20, .70, .15, C2), (.82, .68, .16, C1))):
+            a = (u + q / 5.0) % 1
+            if a < .18: z = a / .18; day([(W * x, H - (H - H * y) * z), (W * x, min(H, H - (H - H * y) * z + H * .08))], A(m, 220), W * .007); continue
+            z = (a - .18) / .82; r = W * R * (1 - (1 - z) ** 3); f = 255 * min(1, (1 - z) * 2.2)
+            for e in range(24): g = e * P / 24 + q; r1 = r * (.45 + .3 * z) * (1 if e % 2 else .7); r2 = r * (1 if e % 2 else .7); gy = H * .07 * z * z; day([(W * x + r1 * cos(g), H * y + r1 * sin(g) + gy * .6), (W * x + r2 * cos(g), H * y + r2 * sin(g) + gy)], A(m, f), W * .0065); tron(W * x + r2 * cos(g), H * y + r2 * sin(g) + gy, W * .0065, A((255, 255, 255), f))
+    elif k == 'bong_bay':
+        goc = (c, H * .97); ds = [(.30, .20, C1), (.68, .17, C2), (.50, .32, C3), (.22, .42, C2), (.78, .40, C1)]; vt = [(W * (x + .025 * s_(1, q * .2)), H * (y + .015 * s_(2, q * .3)), m) for q, (x, y, m) in enumerate(ds)]
+        for x, y, m in vt: day([(x + (goc[0] - x) * z ** 1.8, y + (goc[1] - y) * z) for z in np.linspace(0, 1, 12)], A((255, 255, 255), 180), 4)
+        for x, y, m in vt: R = W * .185; d.ellipse([x - R, y - R * 1.2, x + R, y + R * 1.2], fill=A(m)); d.polygon([(x, y + R * 1.12), (x - R * .18, y + R * 1.38), (x + R * .18, y + R * 1.38)], fill=A(m)); d.ellipse([x - R * .60, y - R * .88, x - R * .14, y - R * .25], fill=pha(m, (255, 255, 255), .62)); d.arc([x - R * .80, y - R * 1.0, x + R * .80, y + R * 1.0], 20, 80, fill=pha(m, (0, 0, 0), .22), width=int(R * .07))
+        sao4(goc[0], goc[1] - H * .015, W * .05, (255, 255, 255, 255))
+    elif k == 'qua':
+        z = abs(s_(2)); dy = -H * .05 * z; mo = H * .05 * z; Y = lambda y: H * y + dy; hop(W * .12, Y(.50), W * .88, Y(.96), 10, A(C2)); hop(W * .44, Y(.50), W * .56, Y(.96), 0, A(C1)); hop(W * .12, Y(.50), W * .88, Y(.54), 0, pha(C2, C3, .5)); hop(W * .07, Y(.36) - mo, W * .93, Y(.50) - mo, 10, pha(C2, (255, 255, 255), .10)); hop(W * .44, Y(.36) - mo, W * .56, Y(.50) - mo, 0, A(C1))
+        for e in (-1, 1): la(c, Y(.36) - mo, W * .36, -math.pi / 2 + e * .80, A(C1), .30, False); la(c + e * W * .05, Y(.33) - mo, W * .22, -math.pi / 2 + e * .80, pha(C1, C3, .35), .22, False)
+        tron(c, Y(.345) - mo, W * .050, A(C1), pha(C1, C3, .3), 4); [sao4(W * x, H * y, W * .09 * max(0, s_(1, q)), tr) for x, y, q in ((.14, .16, 0), (.86, .20, .33), (.80, .62, .66))]
+    elif k == 'cay_thong':
+        hop(c - W * .06, H * .86, c + W * .06, H * .97, 4, (120, 72, 40, 255)); ds = ((.12, .44, .23), (.28, .66, .33), (.48, .89, .43)); 
+        for q, (a, b, r) in enumerate(ds[::-1]): d.polygon([(c, H * a), (c + W * r, H * b)] + [(c + W * r * (1 - 2 * z / 8.0), H * b + (H * .022 if z % 2 else 0)) for z in range(1, 8)] + [(c - W * r, H * b)], fill=pha(C3, C2, .45 + .27 * q)); d.polygon([(c, H * a), (c - W * r, H * b), (c - W * r * .2, H * b)], fill=pha(C3, C2, .75 + .12 * q))
+        ms = ((239, 68, 68), (250, 204, 21), (96, 165, 250), (244, 114, 182)); [tron(c + W * x, H * y, W * .030, pha((70, 60, 40), ms[q % 4], .40 + .60 * max(0, s_(2, q / 4.0)))) for q, (x, y) in enumerate(((-.05, .30), (.08, .38), (-.14, .50), (.03, .54), (.17, .61), (-.23, .73), (-.07, .76), (.11, .80), (.27, .83), (-.30, .85)))]; sao5(c, H * .105, W * .115 * (1 + .08 * s_(2)), (253, 224, 71, 255))
+    elif k == 'den_long':
+        g = .11 * s_(1); day([(c, 0), (c + H * .16 * sin(g), H * .16)], (120, 60, 30, 255), W * .020); p = lambda a, b: xoay([(a * W, b * W)], c, 0, -g)[0]; o = lambda a, b, r, s, f=None, vien=None, w=1: d.polygon([p(a + r * cos(z), b + s * sin(z)) for z in np.linspace(0, P, 40)], fill=f) if f else day([p(a + r * cos(z), b + s * sin(z)) for z in np.linspace(0, P, 41)], vien, w); o(0, .72, .40, .33, A(C2)); o(0, .72, .27, .33, pha(C2, C1, .22)); o(0, .72, .13, .33, pha(C2, C1, .42)); [o(0, .72, r, .33, None, A(C3), W * .014) for r in (.40, .27, .13)]
+        for y in (.36, 1.02): d.polygon([p(-.19, y), p(.19, y), p(.19, y + .07), p(-.19, y + .07)], fill=A(C1))
+        z = p(0, .72); chu('PHÚC', z[0], z[1], vua('PHÚC', W * .46, W * .26), A(C1)); [day([p(e * .05, 1.09), p(e * .07 + .05 * s_(1, .15), 1.30 + .10), p(e * .08 + .10 * s_(1, .22), 1.58)], A(C1 if e % 2 else (220, 38, 38)), W * .022) for e in range(-2, 3)]
+    elif k == 'banh_kem':
+        for q in range(5):
+            x = W * (.26 + .12 * q); hop(x - W * .015, H * .20, x + W * .015, H * .40, 4, A((C2, (147, 197, 253), (253, 224, 71))[q % 3])); h = H * (.10 + .02 * s_(5, q * .23)); g = W * .010 * s_(4, q * .31)
+            for z, f in ((1, (255, 140, 30, 255)), (.6, (255, 240, 150, 255))): d.polygon([(x - W * .020 * z, H * .19), (x - W * .024 * z, H * .19 - h * .35 * z), (x + g, H * .19 - h * z), (x + W * .024 * z, H * .19 - h * .35 * z), (x + W * .020 * z, H * .19)], fill=f)
+        hop(W * .18, H * .38, W * .82, H * .66, W * .04, A(C1)); hop(W * .08, H * .62, W * .92, H * .92, W * .04, A(C2)); hop(W * .18, H * .38, W * .82, H * .45, 8, A(C3)); [hop(W * (.18 + .08 * q), H * .42, W * (.26 + .08 * q), H * (.49 + .04 * (q % 3)), 99, A(C3)) for q in range(8)]; hop(W * .08, H * .62, W * .92, H * .69, 8, A(C1)); [hop(W * (.08 + .084 * q), H * .66, W * (.164 + .084 * q), H * (.73 + .03 * (q % 3)), 99, A(C1)) for q in range(10)]; [tim(W * (.18 + .128 * q), H * .84, W * .065, A(C1)) for q in range(6)]; d.ellipse([W * .02, H * .89, W * .98, H * .985], fill=(226, 232, 240, 255)); hop(W * .08, H * .86, W * .92, H * .915, 8, A(C2))
+    elif k in _N2: _N2[k](_But(locals()))
+    ro = im.reduce(2)
+    if KIEU_TT[k]['sang']:
+        nh = ro.reduce(max(2, min(6, min(W0, H0) // 20))); w, h = nh.size
+        if 'vien_mo' not in nho: x, y = (np.clip(np.minimum(np.arange(n), n - 1 - np.arange(n)) / max(2.0, n * .15), 0, 1) for n in (w, h)); nho['vien_mo'] = np.outer(y * y * (3 - 2 * y), x * x * (3 - 2 * x)).astype(np.float32)
+        p = np.asarray(nh).astype(np.float32); p[..., :3] *= p[..., 3:] / 255.0; r = max(1.0, (.02 if KIEU_TT[k]['rong'] > 60 else .07) * min(w, h)); q = np.stack([np.asarray(Image.fromarray(p[..., e].astype(np.uint8)).filter(ImageFilter.GaussianBlur(r))) for e in range(3)], 2).astype(np.float32); sg = q.max(2); g = np.empty((h, w, 4), np.float32); g[..., :3] = q * (255.0 / np.maximum(sg, 1))[..., None]; g[..., 3] = np.clip(sg * KIEU_TT[k]['sang'] * 1.5, 0, 235) * nho['vien_mo']
+        ne = Image.fromarray(np.clip(g, 0, 255).astype(np.uint8), 'RGBA').resize(ro.size, Image.BILINEAR); ne.alpha_composite(ro); ro = ne
+    return ro
+
+def _tt_anh(p):
+    """Ảnh của người dùng -> ([khung RGBA], tổng giây). Ảnh tĩnh trả về 1 khung."""
+    from PIL import Image, ImageSequence
+    with Image.open(p) as g:
+        if not getattr(g, 'is_animated', False): return [(g.convert('RGBA'), 1.0)], 0.0
+        ds = []
+        for f in ImageSequence.Iterator(g):
+            ds.append((f.convert('RGBA'), max(.02, (f.info.get('duration') or 100) / 1000.0)))
+            if len(ds) >= 300: break
+    return ds, sum(t for _, t in ds)
+
+def tt_kich_thuoc(v, vw, vh):
+    w = vw * max(2.0, min(100.0, float(v.get('co') or 18))) / 100.0
+    if v['kieu'] in KIEU_TT: tl = KIEU_TT[v['kieu']]['tl']
+    else:
+        try:
+            from PIL import Image
+            with Image.open(v['anh']) as g: tl = g.height / float(g.width) * (1.15 if v.get('dong') in ('bay', 'lac', 'dap') else 1)
+            if v.get('dong') == 'xoay': tl = 1.0
+        except Exception: tl = 1.0
+    if v['kieu'] in KIEU_TT and KIEU_TT[v['kieu']]['rong'] >= 96 and tl > .5: h = vh * float(v.get('co') or 100) / 100.0      # loại phủ kín màn hình: theo đúng khung video dọc / ngang
+    else: h = w * tl
+    return max(16, int(w) // 2 * 2), max(16, int(h) // 2 * 2)
+
+def _tt_khung_hinh(v, W, H, fps):
+    """Sinh lần lượt các khung của 1 vòng lặp."""
+    from PIL import Image
+    if v['kieu'] in KIEU_TT:
+        n, nho = int(round(TT_LAP * fps)), {}
+        for i in range(n): yield ve_tt(v, W, H, i / float(n), nho)
+        return
+    ds, dai = _tt_anh(v['anh']); L = TT_LAP
+    if dai: L = min(10.0, max(dai, dai * round(TT_LAP / dai)))      # GIF ngắn thì ghép nhiều vòng cho đủ ~4 giây, vẫn khép kín
+    n, dg = max(2, int(round(L * fps))), v.get('dong', 'bay'); moc, t = [], 0.0
+    for f, tg in ds: moc.append(t); t += tg
+    nho = {}
+    for i in range(n):
+        u = i / float(n); j = 0
+        if dai: x = (i / float(fps)) % dai; j = max(q for q, m in enumerate(moc) if m <= x + 1e-6)
+        if j not in nho:
+            f = ds[j][0]; z = min(W / float(f.width), H / float(f.height)) * {'bay': .90, 'lac': .86, 'dap': .88}.get(dg, 1.0)
+            if dg == 'xoay': z = min(W, H) / math.hypot(f.width, f.height)
+            nho[j] = f.resize((max(1, int(f.width * z)), max(1, int(f.height * z))), Image.LANCZOS)
+        f = nho[j]; s = math.sin(2 * math.pi * u); dy = 0
+        if dg == 'bay': dy = int(H * .045 * s)
+        elif dg == 'lac': f = f.rotate(7 * s, resample=Image.BICUBIC, expand=True)
+        elif dg == 'dap': z = 1 + .06 * math.sin(4 * math.pi * u); f = f.resize((max(1, int(f.width * z)), max(1, int(f.height * z))), Image.BILINEAR)
+        elif dg == 'xoay': f = f.rotate(-360 * u, resample=Image.BICUBIC, expand=True)
+        k = Image.new('RGBA', (W, H), (0, 0, 0, 0)); k.paste(f, ((W - f.width) // 2, (H - f.height) // 2 + dy)); yield k
+
+def _tt_luu(thu_muc, W, H, n):
+    """Lưu không nén để lúc ghép không tốn công giải nén (nhanh hơn ~20 lần); ổ đĩa chật hoặc đoạn quá nặng thì lưu nén."""
+    nang = W * H * 2.5 * n
+    try: rong = shutil.disk_usage(thu_muc).free
+    except Exception: rong = 0
+    if nang < 1.5e9 and rong > nang * 3 + 5e9: return '.nut', ["-c:v", "rawvideo"]
+    return '.mkv', ["-c:v", "ffv1", "-level", "3", "-g", "1", "-slices", "4"]
+
+def _gop_tt(ds, vw, vh, fps, a, b, thu_muc, ten):
+    """Gộp các nhãn dán hiện suốt video thành 1 lớp duy nhất, cắt vừa phần có hình -> chồng 1 lần thay vì nhiều lần."""
+    from PIL import Image, ImageOps
+    lop, hop = [], [vw, vh, 0, 0]
+    for v in ds:
+        sw, sh = tt_kich_thuoc(v, vw, vh); k = min(1.0, 960.0 / max(sw, sh)); W, H = max(16, int(sw * k) // 2 * 2), max(16, int(sh * k) // 2 * 2); x, y = int(vw * v['x'] / 100.0 - sw / 2), int(vh * v['y'] / 100.0 - sh / 2)
+        mo = max(5, min(100, float(v.get('mo') or 100))) / 100.0; lop.append((v, _tt_khung_hinh(v, W, H, fps), sw, sh, x, y, (W, H) != (sw, sh), None if mo > .995 else [int(q * mo) for q in range(256)])); hop = [min(hop[0], x), min(hop[1], y), max(hop[2], x + sw), max(hop[3], y + sh)]
+    X0, Y0 = max(0, hop[0]) // 2 * 2, max(0, hop[1]) // 2 * 2; GW, GH = (min(vw, hop[2]) - X0 + 1) // 2 * 2, (min(vh, hop[3]) - Y0 + 1) // 2 * 2
+    if GW < 16 or GH < 16: return None
+    flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0; n = int(round(TT_LAP * fps)); duoi_, nen_ = _tt_luu(thu_muc, GW, GH, n); f_ = os.path.abspath(os.path.join(thu_muc, f"{ten}_gop_lap{n * 1000000 // int(fps)}{duoi_}"))
+    pr = subprocess.Popen([FFMPEG_EXE, "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{GW}x{GH}", "-framerate", str(fps), "-i", "pipe:0", "-pix_fmt", "yuva420p"] + nen_ + [f_], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags)
+    try:
+        for _ in range(n):
+            nen = Image.new('RGBA', (GW, GH), (0, 0, 0, 0))
+            for v, sinh, sw, sh, x, y, co_gian, mo in lop:
+                kh = next(sinh)
+                if co_gian: kh = kh.resize((sw, sh), Image.BILINEAR)
+                if v.get('lat'): kh = ImageOps.mirror(kh)
+                if mo: kh.putalpha(kh.getchannel('A').point(mo))
+                cx, cy = max(0, X0 - x), max(0, Y0 - y); kh = kh.crop((cx, cy, min(sw, X0 + GW - x), min(sh, Y0 + GH - y))) if (cx or cy or x + sw > X0 + GW or y + sh > Y0 + GH) else kh
+                if kh.width > 0 and kh.height > 0: nen.alpha_composite(kh, (max(0, x - X0), max(0, y - Y0)))
+            pr.stdin.write(nen.tobytes())
+    finally: pr.stdin.close(); pr.wait()
+    if pr.returncode != 0: raise RuntimeError('ffmpeg không dựng được lớp gộp')
+    return {'file': f_, 'a': a, 'b': b, 'mo_dan': False, 'w': GW, 'h': GH, 'x': (X0 + GW / 2.0) * 100.0 / vw, 'y': (Y0 + GH / 2.0) * 100.0 / vh, 'mo': 1.0, 'ten': 'gộp', 'dung_co': True}
+
+def chuan_bi_tt(ds, vw, vh, fps, t0, t1, thu_muc, ten, xem=False):
+    """Dựng sẵn từng nhãn dán thành 1 đoạn lặp. Trả về danh sách cho loc_tt."""
+    from PIL import Image, ImageOps
+    flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0; out = []
+    ds = tt_co(ds); chung = [] if xem else [v for v in ds if v.get('khi') != 'doan' and v['kieu'] in KIEU_TT]
+    if len(chung) >= 2:
+        try:
+            g = _gop_tt(chung, vw, vh, fps, t0, t1, thu_muc, ten)
+            if g: out.append(g)
+            ds = [v for v in ds if not any(v is c for c in chung)]
+        except Exception as e: print(f"ℹ️ Không gộp được nhãn dán ({str(e)[:100]}) -> chồng từng cái.")
+    for i, v in enumerate(ds):
+        a, b = t0, t1
+        if v.get('khi') == 'doan' and not xem:
+            a = max(t0, float(v.get('tu') or 0)); b = min(t1, float(v.get('den') or 0) or t1)
+            if b - a < .5: print(f"⚠️ Nhãn dán '{tt_ten(v)}' có giờ hiện nằm ngoài video -> bỏ qua."); continue
+        try:
+            sw, sh = tt_kich_thuoc(v, vw, vh); k = min(1.0, 960.0 / max(sw, sh)); W, H = max(16, int(sw * k) // 2 * 2), max(16, int(sh * k) // 2 * 2); n = 0; f_ds = fps if not xem else min(fps, 15); duoi_, nen_ = _tt_luu(thu_muc, W, H, int(TT_LAP * f_ds)) if not xem else ('.mkv', ["-c:v", "ffv1", "-level", "3", "-g", "1"]); f_ = os.path.join(thu_muc, f"{ten}{i}{duoi_}")
+            goi = {'a': a, 'b': b, 'mo_dan': v.get('khi') == 'doan' and not xem, 'w': sw, 'h': sh, 'x': float(v['x']), 'y': float(v['y']), 'mo': max(5, min(100, float(v.get('mo') or 100))) / 100.0, 'ten': tt_ten(v)}
+            khoa = hashlib.md5(repr((v['kieu'], v.get('anh'), os.path.getmtime(v['anh']) if v['kieu'] == 'anh' else 0, v.get('mau'), v.get('lat'), v.get('dong'), W, H, f_ds)).encode('utf-8', 'ignore')).hexdigest()
+            if xem and os.path.exists(_TT_NHO.get(khoa, '')): out.append({'file': _TT_NHO[khoa], **goi}); continue      # dời chỗ / đổi độ rõ thì dùng lại đoạn đã dựng, xem trước hiện ngay
+            if xem: f_ = os.path.join(thu_muc, f"tt_{khoa}.mkv")
+            pr = subprocess.Popen([FFMPEG_EXE, "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{W}x{H}", "-framerate", str(f_ds), "-i", "pipe:0", "-pix_fmt", "yuva420p"] + nen_ + [f_], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags)
+            try:
+                for kh in _tt_khung_hinh(v, W, H, f_ds): pr.stdin.write((ImageOps.mirror(kh) if v.get('lat') else kh).tobytes()); n += 1
+            finally: pr.stdin.close(); pr.wait()
+            if pr.returncode != 0 or not n: raise RuntimeError('ffmpeg không dựng được đoạn lặp')
+            f2 = os.path.abspath(os.path.join(thu_muc, (f"tt_{khoa}" if xem else f"{ten}{i}") + f"_lap{n * 1000000 // int(f_ds)}{duoi_}")); os.replace(f_, f2)      # tên file mang theo độ dài vòng lặp (micro giây) cho chế độ dựng song song
+            out.append({'file': f2, **goi})
+            if xem: _TT_NHO[khoa] = f2
+        except Exception as e: print(f"⚠️ Không dựng được nhãn dán '{tt_ten(v)}': {str(e)[:150]}")
+    return out
+
+def loc_tt(goi, vao, idx):
+    """Chồng lần lượt các nhãn dán lên video. Trả về (bộ lọc, đầu vào, nhãn ra, số đầu vào đã thêm)."""
+    dong, inp = [], []
+    for i, g in enumerate(goi):
+        inp += ["-threads", "2" if g.get('dung_co') else "1", "-stream_loop", "-1", "-i", g['file']]; f = f"[{idx + i}:v]" + ('' if g.get('dung_co') else f"scale={g['w']}:{g['h']}:flags=bilinear,") + "format=yuva420p"
+        if g['mo'] < .995: f += f",colorchannelmixer=aa={g['mo']:.2f}"
+        if g['mo_dan']: f += f",fade=t=in:st={g['a']:.3f}:d=0.5:alpha=1,fade=t=out:st={g['b'] - .5:.3f}:d=0.5:alpha=1"
+        ra = f"tto{i}"; dong.append(f + f"[ttk{i}];[{vao}][ttk{i}]overlay=x='main_w*{g['x'] / 100:.4f}-overlay_w/2':y='main_h*{g['y'] / 100:.4f}-overlay_h/2':eof_action=repeat:enable='gte(t,{g['a']:.3f})*lt(t,{g['b']:.3f})'[{ra}]"); vao = ra
+    return ";".join(dong), inp, vao, len(goi)
+
+# =========================================================================
+# NHÃN DÁN TRANG TRÍ - BỘ 2: Giáng sinh, Tết, kêu gọi kênh, biểu cảm, thú cưng, nhân vật, xe cộ, món ngon...
+# Vẽ bằng "bút" theo đơn vị % bề ngang (x: 0..100, y: 0..100 x tỉ lệ), có xoay / dời / phóng từng cụm nên tay chân cử động được.
+# =========================================================================
+class _But:
+    TR, DEN, DA, HG = (255, 255, 255), (38, 30, 36), (255, 219, 188), (250, 150, 140)
+    def __init__(s, v):
+        import numpy as np
+        s.np, s.d, s.im, s.W, s.H, s.q, s.u, s.s_, s.pha, s.v = np, v['d'], v['im'], v['W'], v['H'], v['W'] / 100.0, v['u'], v['s_'], v['pha'], v; s.C1, s.C2, s.C3 = v['C1'], v['C2'], v['C3']
+        s.h = v['H'] / s.q; s.m = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0); s.nh = (s.u * 2) % 1 > .93
+    def __call__(s, x=0, y=0, g=0.0, k=1.0, kx=1.0):      # with b(x, y, góc, cỡ): vẽ 1 cụm quanh gốc (x, y)
+        return _Cum(s, x, y, g, k, kx)
+    def T(s, x, y): a, b, c, d, e, f = s.m; return ((a * x + c * y + e) * s.q, (b * x + d * y + f) * s.q)
+    def z(s): a, b, c, d, _, _ = s.m; return math.sqrt(abs(a * d - b * c)) * s.q
+    def M(s, f, a=255): return tuple(int(x) for x in f[:3]) + (int(f[3]) if len(f) > 3 else int(max(0, min(255, a))),)
+    def p(s, ds, f):
+        q, f = [s.T(x, y) for x, y in ds], s.M(f)
+        if f[3] >= 250: s.d.polygon(q, fill=f); return
+        if f[3] < 4: return      # gần như trong suốt thì khỏi vẽ
+        from PIL import Image, ImageDraw
+        x0, y0, x1, y1 = max(0, int(min(a for a, _ in q)) - 1), max(0, int(min(a for _, a in q)) - 1), min(s.W, int(max(a for a, _ in q)) + 2), min(s.H, int(max(a for _, a in q)) + 2)
+        if x1 > x0 and y1 > y0: e = Image.new('RGBA', (x1 - x0, y1 - y0), f[:3] + (0,)); ImageDraw.Draw(e).polygon([(a - x0, b - y0) for a, b in q], fill=f); s.im.alpha_composite(e, (x0, y0))
+    def e(s, x, y, rx, ry=None, f=(255, 255, 255), g=0.0):
+        ry = rx if ry is None else ry; c, n = math.cos(g), math.sin(g); s.p([(x + rx * math.cos(a) * c - ry * math.sin(a) * n, y + rx * math.cos(a) * n + ry * math.sin(a) * c) for a in (q * math.pi / 24 for q in range(48))], f)
+    def l(s, ds, f, w):
+        p = [s.T(x, y) for x, y in ds]; w = max(1.0, w * s.z()); f = s.M(f); s.d.line(p, fill=f, width=int(round(w)), joint='curve')
+        if w > 3: [s.d.ellipse([x - w / 2, y - w / 2, x + w / 2, y + w / 2], fill=f) for x, y in (p[0], p[-1])]
+    def r(s, x0, y0, x1, y1, bo, f):
+        bo = min(bo, abs(x1 - x0) / 2, abs(y1 - y0) / 2); ds = []
+        for cx, cy, a0 in ((x1 - bo, y0 + bo, -90), (x1 - bo, y1 - bo, 0), (x0 + bo, y1 - bo, 90), (x0 + bo, y0 + bo, 180)): ds += [(cx + bo * math.cos(math.radians(a0 + t)), cy + bo * math.sin(math.radians(a0 + t))) for t in (range(0, 91, 10) if bo > 0 else (0,))]
+        s.p(ds, f)
+    def cong(s, ds, kin=True, n=8):
+        N = len(ds); lay = (lambda i: ds[i % N]) if kin else (lambda i: ds[max(0, min(N - 1, i))]); ra = []
+        for i in range(N if kin else N - 1):
+            p0, p1, p2, p3 = lay(i - 1), lay(i), lay(i + 1), lay(i + 2)
+            for t in (j / float(n) for j in range(n)): ra.append(tuple(.5 * (2 * b + (c - a) * t + (2 * a - 5 * b + 4 * c - d) * t * t + (3 * b - a - 3 * c + d) * t ** 3) for a, b, c, d in zip(p0, p1, p2, p3)))
+        return ra if kin else ra + [ds[-1]]
+    def c(s, ds, f): s.p(s.cong(ds), f)
+    def cl(s, ds, f, w): s.l(s.cong(ds, False), f, w)
+    def a(s, x, y, rx, ry, a0, a1, f, w): s.l([(x + rx * math.cos(math.radians(t)), y + ry * math.sin(math.radians(t))) for t in s.np.linspace(a0, a1, max(18, int(abs(a1 - a0) / 4)))], f, w)
+    def chu(s, t, x, y, rong, cao, f, vien=0, mv=None):
+        X, Y = s.T(x, y); co = s.v['vua'](t, rong * s.z(), cao * s.z()); s.v['chu'](t, X, Y, co, s.M(f), 'mm', vien * s.z(), s.M(mv) if mv else None)
+    def chu_xoay(s, t, x, y, rong, cao, f, vien=0, mv=None):      # chữ nghiêng theo cụm đang vẽ
+        from PIL import Image, ImageDraw
+        nho, kh = s.v['nho'], ('cx', t, int(rong * 10), int(cao * 10), tuple(f), int(s.z() * 20)); z = s.z()
+        if kh not in nho:
+            ft = _font_song(int(s.v['vua'](t, rong * z, cao * z)), True, t); w = int(vien * z); bb = ImageDraw.Draw(s.im).textbbox((0, 0), t, font=ft, anchor='mm', stroke_width=w); R = int(max(-bb[0], bb[2])) + 4, int(max(-bb[1], bb[3])) + 4
+            e = Image.new('RGBA', (R[0] * 2, R[1] * 2), s.M(mv or f)[:3] + (0,)); ImageDraw.Draw(e).text(R, t, font=ft, fill=s.M(f), anchor='mm', stroke_width=w, stroke_fill=s.M(mv) if mv else None); nho[kh] = e
+        e = nho[kh].rotate(-math.degrees(math.atan2(s.m[1], s.m[0])), resample=Image.BICUBIC, expand=True); X, Y = s.T(x, y); X, Y = int(X - e.width / 2), int(Y - e.height / 2); e = e.crop((max(0, -X), max(0, -Y), e.width, e.height)); s.im.alpha_composite(e, (max(0, X), max(0, Y)))
+    def tim(s, x, y, k, f, g=0.0):
+        with s(x, y, g, k / 32.0): s.p([(16 * math.sin(a) ** 3, -(13 * math.cos(a) - 5 * math.cos(2 * a) - 2 * math.cos(3 * a) - math.cos(4 * a))) for a in (q * math.pi / 22 for q in range(44))], f)
+    def sao(s, x, y, k, f, g=0.0, r=.45, n=5): s.p([(x + k * (1 if q % 2 == 0 else r) * math.sin(q * math.pi / n + g), y - k * (1 if q % 2 == 0 else r) * math.cos(q * math.pi / n + g)) for q in range(2 * n)], f)
+    def lap(s, x, y, k, p=0.0):
+        z = max(0, s.s_(1, p)) ** 1.5 * k
+        if z > .4: s.p([(x, y - z), (x + z * .16, y - z * .16), (x + z, y), (x + z * .16, y + z * .16), (x, y + z), (x - z * .16, y + z * .16), (x - z, y), (x - z * .16, y - z * .16)], s.TR)
+    def mat(s, x, y, R, rong=.40, co=.13, ma=True, mieng='cuoi', f=None):      # mắt chớp + má hồng + miệng
+        f = f or s.DEN
+        for e in (-1, 1):
+            X = x + e * R * rong
+            if s.nh: s.l([(X - R * co, y), (X + R * co, y)], f, R * .07)
+            else: s.e(X, y, R * co, R * co * 1.2, f); s.e(X - R * co * .3, y - R * co * .42, R * co * .36, None, s.TR); s.e(X + R * co * .35, y + R * co * .45, R * co * .18, None, s.TR)
+            if ma: s.e(x + e * R * (rong + .20), y + R * .30, R * .13, R * .085, s.HG)
+        if mieng == 'cuoi': s.a(x, y + R * .22, R * .18, R * .16, 15, 165, f, R * .06)
+        elif mieng == 'ha': s.p([(x + R * .20 * math.cos(t), y + R * .26 + R * .26 * math.sin(t)) for t in s.np.linspace(0, math.pi, 16)], (150, 40, 50)); s.e(x, y + R * .43, R * .10, R * .06, (240, 110, 120))
+    def not_nhac(s, x, y, k, f, doi=False, g=0.0): X, Y = s.T(x, y); s.v['not_'](X, Y, k * s.z(), s.M(f), doi, g)
+    def bay(s, n, x, y, cao, lan=6, p=0.0):      # các hạt bay lên rồi mờ dần: trả về (số thứ tự, x, y, độ rõ, pha)
+        for q in range(n): a = (s.u + q / float(n) + p) % 1; yield q, x + lan * math.sin(a * 5 + q * 2.4), y - cao * a, 255 * min(1, a * 5, (1 - a) * 2.5), a
+
+class _Cum:
+    def __init__(s, b, x, y, g, k, kx): s.b, s.t = b, (x, y, g, k, kx)
+    def __enter__(s):
+        x, y, g, k, kx = s.t; s.cu = s.b.m; a, b, c, d, e, f = s.cu; co, si = math.cos(g) * k, math.sin(g) * k
+        s.b.m = ((a * co + c * si) * kx, (b * co + d * si) * kx, -a * si + c * co, -b * si + d * co, a * x + c * y + e, b * x + d * y + f); return s.b
+    def __exit__(s, *_): s.b.m = s.cu
+
+_N2 = {}
+def _nd(ma, ten, nhom, tl, rong, x, y, mau, sang=0):      # khai báo 1 nhãn dán kèm hàm vẽ
+    def g(f): KIEU_TT[ma] = _t(ten, nhom, tl, rong, x, y, mau, sang); _N2[ma] = f; return f
+    return g
+_DO, _XL, _VA = (214, 40, 52), (22, 128, 68), (250, 200, 70)
+_NOEL = ['#FF8A8A', '#DC2626', '#991B1B']
+
+def _mu_noel(b, r=1.0, lac=0.0):      # mũ Noel: gốc (0, 0) = giữa vành mũ, r = nửa bề rộng
+    t = r * .12 * lac; b.c([(-r * .92, 0), (-r * .72, -r * .75), (-r * .10, -r * 1.22), (r * .62 + t, -r * 1.05), (r * 1.10 + t, -r * .42), (r * .98 + t, -r * .34), (r * .68, -r * .62), (r * .92, 0)], b.C2)
+    b.cl([(-r * .50, -r * .30), (-r * .34, -r * .72), (r * .06, -r * .98)], b.pha(b.C2, b.C1, .5), r * .08); b.cl([(r * .30, -r * .88), (r * .55, -r * .70), (r * .70, -r * .55)], b.C3, r * .05)
+    b.e(r * 1.10 + t, -r * .26, r * .24, None, (226, 232, 240)); b.e(r * 1.08 + t, -r * .29, r * .20, None, b.TR); b.r(-r * 1.08, -r * .20, r * 1.08, r * .24, r * .22, (222, 229, 238)); b.r(-r * 1.08, -r * .22, r * 1.08, r * .17, r * .20, b.TR)
+
+def _dau_noel(b, R=20.0, lac=0.0):      # đầu ông già Noel, gốc = giữa mặt
+    x = [(-1.12, .02), (-1.16, .50), (-.98, .98), (-.62, 1.34), (-.20, 1.56), (.20, 1.56), (.62, 1.34), (.98, .98), (1.16, .50), (1.12, .02)]; b.c([(p * R * 1.04, q * R * 1.03) for p, q in x], (214, 222, 232)); b.c([(p * R, q * R) for p, q in x], b.TR)
+    for e in (-1, 1): b.e(e * R * .98, 0, R * .18, R * .22, b.DA)
+    b.e(0, 0, R, R * .92, b.DA); b.c([(-R * .98, R * .18), (-R * .55, R * .34), (0, R * .30), (R * .55, R * .34), (R * .98, R * .18), (R * .86, R * .95), (0, R * 1.32), (-R * .86, R * .95)], b.TR)
+    for p in ((-.45, .85), (.1, 1.05), (.5, .75)): b.a(p[0] * R, p[1] * R, R * .16, R * .20, 30, 150, (206, 215, 226), R * .05)
+    b.mat(0, -R * .06, R, .40, .12, True, '')
+    for e in (-1, 1): b.l([(e * R * .24, -R * .34), (e * R * .58, -R * .36)], b.TR, R * .13)
+    b.p([(R * .24 * math.cos(t), R * .50 + R * .26 * math.sin(t)) for t in b.np.linspace(0, math.pi, 14)], (170, 44, 54))
+    for e in (-1, 1): b.c([(0, R * .24), (e * R * .38, R * .22), (e * R * .78, R * .52), (e * R * .42, R * .56), (0, R * .48)], (240, 244, 249))
+    b.e(0, R * .18, R * .17, R * .14, (244, 140, 120)); b.e(-R * .05, R * .13, R * .05, None, (255, 205, 190))
+    with b(0, -R * .52): _mu_noel(b, R * 1.02, lac)
+
+@_nd('noel', 'Ông già Noel vẫy tay', 'Giáng sinh', 1.28, 18, 88, 70, _NOEL)
+def _v(b):
+    lac = b.s_(2)
+    with b(0, 1.2 * b.s_(2)):
+        b.c([(6, 74), (2, 98), (10, 116), (30, 116), (34, 92), (24, 74)], (150, 98, 56)); b.c([(8, 78), (24, 78), (27, 70), (16, 66), (5, 70)], (174, 118, 70)); b.l([(8, 77), (24, 77)], _VA, 2.2); b.e(13, 69, 4, None, (59, 130, 246)); b.e(20, 67, 4, None, (34, 197, 94))
+        for e in (-1, 1): b.r(50 + e * 13 - 10, 110, 50 + e * 13 + 10, 126, 6, (40, 34, 40)); b.r(50 + e * 13 - 10, 110, 50 + e * 13 + 10, 114, 2, b.TR)
+        b.c([(26, 74), (18, 100), (22, 114), (50, 118), (78, 114), (82, 100), (74, 74), (50, 66)], b.C2); b.c([(26, 76), (19, 100), (23, 113), (34, 115), (30, 96)], b.C3); b.r(46, 70, 54, 116, 3, b.TR); b.r(20, 109, 80, 116, 3.5, b.TR); b.r(19, 92, 81, 100, 2, (40, 34, 40)); b.r(43, 90, 57, 102, 2, _VA); b.r(46.5, 93.5, 53.5, 98.5, 1, (40, 34, 40))
+        b.cl([(27, 78), (18, 84), (18, 92)], b.C3, 13); b.e(18, 94, 6.5, None, (34, 120, 70)); b.r(11, 87, 25, 92, 2.5, b.TR)
+        with b(74, 80, .30 * lac - .12): b.cl([(0, 0), (11, -8), (15, -22)], b.C2, 13); b.r(8, -31, 23, -25, 2.8, b.TR); b.e(15.5, -37, 7, None, (34, 120, 70)); b.e(9.5, -36, 3, 4, (34, 120, 70), .6)
+        with b(50, 46, .05 * lac): _dau_noel(b, 21, b.s_(2, .12))
+
+@_nd('noel_mat', 'Mặt ông già Noel', 'Giáng sinh', 1.10, 14, 90, 20, _NOEL)
+def _v(b):
+    with b(47, 57, .09 * b.s_(1), 1 + .02 * b.s_(2)): _dau_noel(b, 29, b.s_(1, .2))
+    b.lap(12, 20, 9, 0); b.lap(90, 78, 8, .5)
+
+def _tuan_loc_nho(b, f, ch=0.0):      # bóng tuần lộc đang chạy, gốc = thân
+    b.e(0, 0, 7, 3.2, f); b.c([(4, -2), (8, -8), (11, -8), (9, 0)], f); b.e(11, -9, 3.4, 2, f, .3)
+    for e in (0, 1.6): b.l([(8 + e, -10), (6 + e, -15)], f, .8); b.l([(7 + e, -13), (10 + e, -16)], f, .7)
+    for x, p in ((5, 0), (4, .5), (-5, .25), (-4, .75)): a = .9 * math.sin(2 * math.pi * (ch + p)); b.l([(x, 1), (x + 3.5 * a + 1, 6), (x + 6 * a, 9.5)], f, 1.2)
+
+@_nd('noel_xe', 'Xe tuần lộc bay', 'Giáng sinh', .38, 60, 50, 16, ['#FFF1B8', '#FDE68A', '#F5B942'], .5)
+def _v(b):
+    x0 = 36; y0 = 26 + 1.5 * b.s_(1)
+    for q in range(26): z = (q / 26.0 + b.u) % 1; x = x0 - 12 - 22 * z; y = y0 + 3 + 3 * math.sin(q * 2.4) * z + 2 * z; b.sao(x, y, 1.7 * (1 - z) + .3, b.M(b.C2, 255 * (1 - z) * (.5 + .5 * math.sin(q * 2.1 + b.u * 12.566 * 2))), q, .3, 4)
+    with b(x0, y0):
+        b.c([(-13, -7), (-11, 2), (4, 2), (8, -5), (5, -4), (0, -1), (-6, -2), (-9, -8)], _DO); b.cl([(-13, 6), (4, 6), (11, 3), (11, -1)], _VA, 1.0); b.l([(-8, 2), (-8, 6)], _VA, .8); b.l([(2, 2), (2, 6)], _VA, .8); b.e(-9, -7, 5, 5.5, (150, 98, 56)); b.e(-2, -5, 4, 4.5, _DO)
+        with b(-1.5, -10.5, 0, .155): b.C2, g = _DO, b.C2; _dau_noel(b, 20, b.s_(4)); b.C2 = g
+        b.l([(1, -5), (14, -6), (46, -7)], (120, 80, 50), .5)
+        for q in range(3):
+            with b(18 + q * 15, -4 + 1.2 * math.sin(b.u * 4 * 2 * math.pi + q), -.06): _tuan_loc_nho(b, (146, 92, 52), b.u * 6 + q * .3)
+        b.e(18 + 30 + 14.4, -13, 1.5, None, (255, 60, 60))
+
+@_nd('noel_khoi', 'Noel chui ống khói', 'Giáng sinh', 1.15, 16, 88, 74, _NOEL)
+def _v(b):
+    len_ = 14 * (.5 - .5 * math.cos(6.283 * b.u)) ** .7
+    with b(50, 62 - len_):
+        for e in (-1, 1):
+            with b(e * 24, 4, e * (.25 + .20 * b.s_(3))): b.l([(0, 14), (0, -8)], b.C2, 12); b.r(-8, -14, 8, -8, 2.5, b.TR); b.e(0, -19, 6.5, None, (34, 120, 70))
+        b.r(-26, 10, 26, 60, 12, b.C2)
+        with b(0, -10, .04 * b.s_(2)): _dau_noel(b, 18, b.s_(2))
+    b.r(16, 72, 84, 115, 0, (168, 74, 56))
+    for h in range(5):
+        for q in range(-1, 5): x = 16 + q * 17 + (8.5 if h % 2 else 0); a, e = max(16, x + .8), min(84, x + 16.2); (b.r(a, 73 + h * 9, e, 80.5 + h * 9, .8, ((196, 92, 70), (182, 80, 60), (206, 108, 82))[(h + q) % 3]) if e > a + 1 else None)
+    b.r(10, 64, 90, 74, 2, (142, 58, 44)); b.c([(8, 66), (12, 59), (26, 62), (40, 58), (56, 62), (72, 58), (88, 60), (92, 67), (84, 70), (74, 67), (60, 71), (44, 67), (28, 71), (14, 69)], b.TR)
+
+@_nd('tuan_loc', 'Tuần lộc mũi đỏ', 'Giáng sinh', 1.22, 15, 12, 72, ['#E7B789', '#A9683A', '#6B3F22'])
+def _v(b):
+    with b(50, 72, .06 * b.s_(1)):
+        for e in (-1, 1):
+            b.cl([(e * 14, -30), (e * 22, -46), (e * 34, -62)], b.C3, 5); b.cl([(e * 21, -44), (e * 36, -46), (e * 42, -54)], b.C3, 4); b.cl([(e * 27, -53), (e * 24, -62), (e * 26, -68)], b.C3, 4)
+            with b(e * 25, -22, e * (.25 + .12 * max(0, b.s_(2)))): b.e(e * 10, 0, 13, 6.5, b.C2, e * .15); b.e(e * 10, .5, 8.5, 3.6, (244, 180, 160), e * .15)
+        b.e(0, 0, 28, 33, b.C2); b.e(0, 17, 20, 17, b.C1); b.c([(-10, -30), (0, -38), (10, -30), (4, -20), (-4, -20)], b.C3); b.mat(0, -6, 27, .42, .15, True, ''); z = 1 + .08 * b.s_(2); b.e(0, 11, 8.5 * z, 7.5 * z, (239, 48, 56)); b.e(-2.6, 8, 2.4, 1.8, (255, 190, 190)); b.a(0, 20, 8, 6, 20, 160, b.C3, 1.6)
+        b.c([(-22, 31), (0, 37), (22, 31), (24, 40), (0, 46), (-24, 40)], _DO); b.e(0, 45, 5.5, None, _VA); b.l([(-3, 46), (3, 46)], (150, 100, 20), 1)
+
+@_nd('nguoi_tuyet', 'Người tuyết', 'Giáng sinh', 1.30, 15, 12, 72, ['#FFFFFF', '#DC2626', '#1E293B'])
+def _v(b):
+    with b(50, 128, .045 * b.s_(1)):
+        for e in (-1, 1):
+            with b(e * 22, -62, e * .22 * b.s_(2, .1 if e > 0 else .6)): b.l([(0, 0), (e * 22, -12)], (120, 76, 46), 2.6); b.l([(e * 16, -9), (e * 20, -18)], (120, 76, 46), 2); b.e(e * 23, -12, 5, None, b.C2)
+        for y, R in ((-25, 29), (-63, 22), (-93, 18)): b.e(0, y, R, R * .95, (206, 222, 240)); b.e(-R * .07, y - R * .05, R * .92, R * .88, b.TR)
+        for y in (-70, -60, -34, -22): b.e(0, y, 2.3, None, b.C3)
+        b.mat(0, -97, 18, .38, .13, True, ''); b.p([(0, -93), (17, -89.5), (0, -87.5)], (249, 130, 40)); [b.e(-7 + q * 3.5, -84 + 1.6 * (1 - abs(q - 2) / 2.0) , 1.1, None, b.C3) for q in range(5)]
+        b.c([(-17, -81), (0, -76), (17, -81), (18, -74), (0, -69), (-18, -74)], b.C2); b.c([(8, -75), (16, -75), (19, -56), (10, -55)], b.pha(b.C2, (0, 0, 0), .18)); b.r(-21, -110, 21, -105, 2, b.C3); b.r(-13, -127, 13, -107, 2, b.C3); b.r(-13, -114, 13, -109, 0, b.C2)
+
+@_nd('canh_cut', 'Chim cánh cụt Noel', 'Giáng sinh', 1.18, 14, 88, 74, _NOEL)
+def _v(b):
+    with b(50, 112, .10 * b.s_(2)):
+        for e in (-1, 1): b.e(e * 13, 1, 11, 4.5, (250, 160, 40)); 
+        for e in (-1, 1):
+            with b(e * 25, -52, e * (-.35 - .25 * abs(b.s_(2)))): b.e(0, 14, 6.5, 18, (30, 41, 59))
+        b.e(0, -38, 30, 38, (38, 50, 72)); b.e(0, -30, 22, 29, (250, 252, 255)); b.e(-9, -55, 11, 12, (250, 252, 255)); b.e(9, -55, 11, 12, (250, 252, 255)); b.mat(0, -56, 24, .40, .13, True, ''); b.c([(-6, -50), (0, -53), (6, -50), (0, -44)], (250, 160, 40)); b.c([(-24, -40), (0, -34), (24, -40), (25, -33), (0, -27), (-25, -33)], b.C2); b.c([(-16, -32), (-8, -30), (-9, -13), (-18, -14)], b.C3)
+        with b(0, -70): _mu_noel(b, 23, b.s_(2, .15))
+
+@_nd('gau_noel', 'Gấu bông Noel', 'Giáng sinh', 1.22, 15, 12, 73, _NOEL)
+def _v(b):
+    nau, sa = (180, 120, 72), (236, 198, 150)
+    with b(50, 118, .05 * b.s_(1)):
+        for e in (-1, 1): b.e(e * 19, -7, 12, 10, nau); b.e(e * 20, -7, 7, 6, sa)
+        b.e(0, -28, 25, 25, b.C2); b.r(-4, -50, 4, -5, 2, b.TR)
+        for e in (-1, 1): b.cl([(e * 20, -42), (e * 28, -34), (e * 17, -24)], b.C2, 12); b.e(e * 14, -23, 6.5, None, nau)
+        b.r(-13, -33, 13, -12, 2, (34, 140, 80)); b.r(-2.5, -33, 2.5, -12, 0, _VA); b.e(-5, -36, 5.5, 3.4, _VA, .4); b.e(5, -36, 5.5, 3.4, _VA, -.4)
+        for e in (-1, 1): b.e(e * 22, -82, 10, None, nau); b.e(e * 22, -82, 5.5, None, sa)
+        b.e(0, -67, 28, 25, nau); b.e(0, -59, 13, 10.5, sa); b.mat(0, -70, 27, .44, .12, True, ''); b.e(0, -64, 4.2, 3, b.DEN); b.a(0, -59, 5, 4, 10, 170, b.DEN, 1.4)
+        with b(2, -86): _mu_noel(b, 20, b.s_(1, .2))
+
+@_nd('banh_gung', 'Người bánh gừng', 'Giáng sinh', 1.20, 12, 10, 76, ['#FFFFFF', '#B8733A', '#8A4F24'])
+def _v(b):
+    with b(50, 62, .16 * b.s_(2), 1, 1):
+        for lop, f in ((1.06, b.C3), (1, b.C2)): b.e(0, -28, 22 * lop, None, f); b.l([(-30, -4), (30, -4)], f, 17 * lop); b.r(-16 * lop, -12, 16 * lop, 28, 10, f); b.l([(-9, 22), (-17, 45)], f, 18 * lop); b.l([(9, 22), (17, 45)], f, 18 * lop)
+        for e in (-1, 1): b.l([(e * 28, -10), (e * 31, -5), (e * 28, 1)], b.C1, 1.8); b.l([(e * 12, 44), (e * 17, 41), (e * 23, 43)], b.C1, 1.8); b.e(e * 8, -30, 2.6, None, b.DEN); b.e(e * 13, -23, 3, 2, b.HG)
+        b.a(0, -27, 9, 8, 20, 160, b.C1, 1.8); b.cl([(-12, -44), (-7, -40), (-2, -44), (3, -40), (8, -44), (12, -41)], b.C1, 1.8); b.e(0, 3, 3, None, _DO); b.e(0, 13, 3, None, _XL); b.c([(0, -9), (-9, -14), (-9, -4)], _DO); b.c([(0, -9), (9, -14), (9, -4)], _DO); b.e(0, -9, 2.4, None, (160, 20, 34))
+
+@_nd('keo_gay', 'Cặp kẹo gậy', 'Giáng sinh', 1.10, 13, 10, 22, ['#FFFFFF', '#E11D48', '#15803D'])
+def _v(b):
+    for e in (-1, 1):
+        with b(50, 60, e * .42 + .05 * b.s_(1), 1, e):
+            p = [(0, 46), (0, -16)] + [(-13 + 13 * math.cos(t), -16 - 14 * math.sin(t)) for t in b.np.linspace(.1, math.pi, 14)] + [(-26, -10)]; b.l(p, (205, 213, 224), 12.5); b.l(p, b.C1, 11)
+            L = [0.0]; [L.append(L[-1] + math.hypot(p[i][0] - p[i - 1][0], p[i][1] - p[i - 1][1])) for i in range(1, len(p))]; X = lambda t: (float(b.np.interp(t, L, [q[0] for q in p])), float(b.np.interp(t, L, [q[1] for q in p])))
+            for q in range(10):
+                t = 5 + q * 11.5
+                if t + 7 > L[-1]: break
+                (x0, y0), (x1, y1) = X(t), X(t + 4); n = math.hypot(x1 - x0, y1 - y0); nx, ny, tx, ty = -(y1 - y0) / n * 5.5, (x1 - x0) / n * 5.5, (x1 - x0) / n * 5, (y1 - y0) / n * 5; b.p([(x0 + nx, y0 + ny), (x1 + nx, y1 + ny), (x1 - nx + tx, y1 - ny + ty), (x0 - nx + tx, y0 - ny + ty)], b.C2)
+    for e in (-1, 1): b.c([(50, 70), (50 + e * 20, 60), (50 + e * 22, 78)], b.C3); b.c([(50, 70), (50 + e * 12, 86), (50 + e * 18, 92), (50 + e * 5, 88)], b.pha(b.C3, (0, 0, 0), .25)); b.c([(50 + e * 4, 70), (50 + e * 15, 65), (50 + e * 16, 74)], b.pha(b.C3, b.TR, .25))
+    b.e(50, 70, 5, None, b.pha(b.C3, b.TR, .2)); b.lap(82, 18, 9, .2); b.lap(16, 30, 8, .7)
+
+@_nd('chuong', 'Chuông vàng rung', 'Giáng sinh', 1.0, 14, 50, 14, ['#FFF1B8', '#F5B942', '#B9770E'], .25)
+def _v(b):
+    for e in (-1, 1):
+        with b(50, 24, e * .48 + .20 * b.s_(2, .08 * e)):
+            b.e(-2.5 * b.s_(2, .2), 55, 6, None, b.C3); b.c([(0, 4), (10, 8), (15, 24), (18, 40), (25, 50), (0, 54), (-25, 50), (-18, 40), (-15, 24), (-10, 8)], b.C2); b.c([(-6, 10), (-11, 26), (-14, 42), (-6, 46), (-4, 26)], b.C1); b.c([(8, 10), (13, 26), (16, 42), (22, 49), (12, 50), (10, 28)], b.pha(b.C2, b.C3, .55)); b.r(-25, 47, 25, 53, 3, b.pha(b.C2, b.C3, .3))
+    for e in (-1, 1): b.c([(50, 20), (50 + e * 27, 4), (50 + e * 32, 24), (50 + e * 14, 28)], _DO); b.c([(50, 20), (50 + e * 22, 11), (50 + e * 24, 20)], (240, 80, 90)); b.c([(50, 22), (50 + e * 8, 40), (50 + e * 20, 46), (50 + e * 14, 34)], (160, 22, 36)); [b.c([(50, 18), (50 + e * 16, 30 + 4), (50 + e * 34, 36), (50 + e * 22, 24)], _XL) if False else None]
+    b.e(50, 20, 7, 6, (240, 80, 90)); [b.e(x, y, 3.4, None, (236, 60, 70)) for x, y in ((42, 10), (50, 7), (58, 10))]
+
+@_nd('tat_noel', 'Tất Noel đựng quà', 'Giáng sinh', 1.25, 12, 90, 18, _NOEL)
+def _v(b):
+    with b(48, 4, .09 * b.s_(1)):
+        b.a(0, 8, 5, 6, 120, 420, _VA, 2); b.r(-18, 8, -6, 36, 2, (59, 130, 246)); b.r(-13.5, 8, -10.5, 36, 0, _VA); b.cl([(10, 40), (10, 12), (18, 7), (23, 15)], b.TR, 5); b.cl([(10, 34), (10, 28)], _DO, 5); b.cl([(10, 20), (11, 13)], _DO, 5); b.e(1, 16, 8, None, (180, 120, 72)); b.e(-5, 10, 3.4, None, (180, 120, 72)); b.e(7, 10, 3.4, None, (180, 120, 72)); b.e(-2, 15, 1.2, None, b.DEN); b.e(4, 15, 1.2, None, b.DEN); b.e(1, 19, 2, 1.5, b.DEN)
+        b.c([(-19, 34), (20, 34), (21, 70), (36, 82), (40, 98), (28, 108), (6, 104), (-16, 92), (-20, 70)], b.C2); b.c([(26, 76), (36, 82), (40, 98), (28, 108), (20, 106), (28, 94)], b.TR); b.c([(-19, 76), (-20, 90), (-6, 99), (-2, 88), (-8, 78)], b.TR); [b.sao(x, y, 4.5, b.C1, x, .5, 3) for x, y in ((-8, 58), (9, 66), (2, 82), (17, 90))]
+        b.r(-25, 26, 26, 42, 7, (222, 229, 238)); b.r(-25, 26, 26, 40, 7, b.TR)
+
+@_nd('cau_tuyet', 'Quả cầu tuyết', 'Giáng sinh', 1.12, 16, 12, 76, ['#DBEAFE', '#7DB5E8', '#8B4A2B'], .2)
+def _v(b):
+    b.e(50, 48, 42, None, b.pha(b.C2, (20, 40, 90), .45)); b.e(50, 48, 39.5, None, (46, 78, 140)); b.e(50, 46, 34, 33, (62, 100, 168)); b.c([(14, 64), (30, 58), (50, 62), (72, 57), (86, 64), (74, 80), (50, 87), (26, 80)], b.TR)
+    for x, k in ((30, .8), (72, .7)): b.r(x - 2, 60, x + 2, 68, 0, (110, 70, 44)); [b.p([(x, 62 - (14 + q * 9) * k), (x + (14 - q * 3) * k, 62 - q * 9 * k), (x - (14 - q * 3) * k, 62 - q * 9 * k)], b.pha((20, 110, 62), (60, 170, 100), q / 3.0)) for q in range(3)]; b.p([(x, 62 - 33 * k), (x + 5 * k, 62 - 24 * k), (x - 5 * k, 62 - 24 * k)], b.TR)
+    b.r(42, 50, 62, 68, 0, (222, 160, 100)); b.p([(38, 52), (52, 38), (66, 52)], b.TR); b.p([(43, 52), (52, 43), (61, 52)], (190, 60, 50)); b.r(49, 58, 55, 68, 1, (120, 70, 40)); b.r(44, 55, 48, 59.5, .5, (255, 226, 120)); b.r(56, 55, 60.5, 59.5, .5, (255, 226, 120))
+    for q in range(34): t = (b.u * (1 + q % 2) + q * .7549) % 1; x, y = 50 + 34 * math.sin(q * 2.4 + t * 3), 14 + 66 * t; (b.e(x, y, .9 + .7 * ((q * 3) % 4) / 3.0, None, b.TR) if (x - 50) ** 2 + (y - 48) ** 2 < 36 ** 2 else None)
+    b.cl([(20, 42), (25, 28), (36, 18)], (190, 214, 246), 3.4); b.e(18.8, 50, 1.8, None, (190, 214, 246)); b.c([(18, 84), (82, 84), (88, 104), (12, 104)], b.C3); b.r(10, 98, 90, 108, 4, b.pha(b.C3, (0, 0, 0), .25)); b.r(16, 82, 84, 88, 3, _VA); b.chu('MERRY XMAS', 50, 94, 50, 8, _VA)
+
+@_nd('vong_thong', 'Vòng thông Noel', 'Giáng sinh', 1.08, 18, 50, 24, ['#DC2626', '#15803D', '#14532D'])
+def _v(b):
+    for lop in range(3):
+        for q in range(46): a = q * 6.2832 / 46 + lop * .05; R = 34 + (lop - 1) * 4; x, y = 50 + R * math.cos(a), 50 + R * math.sin(a); g = a + (2.1 if q % 2 else 1.0) + .04 * b.s_(1, q / 23.0); b.l([(x, y), (x + 11 * math.cos(g), y + 11 * math.sin(g))], b.pha(b.C3, (74, 190, 110), ((q * 5 + lop * 3) % 7) / 8.0), 2.4)
+    for q in range(14): a = q * 6.2832 / 14 + .2; z = .35 + .65 * max(0, b.s_(2, (q % 4) / 4.0)); m = ((255, 70, 80), (255, 214, 80), (90, 170, 255), (255, 255, 255))[q % 4]; x, y = 50 + (36 + 3 * (q % 2)) * math.cos(a), 50 + (36 + 3 * (q % 2)) * math.sin(a); b.e(x, y, 4, None, b.pha(b.pha(m, (30, 30, 30), .5), m, z)); b.e(x - 1.2, y - 1.2, 1.1, None, b.TR)
+    for e in (-1, 1): b.c([(50, 86), (50 + e * 26, 72), (50 + e * 28, 96)], b.C1); b.c([(50 + e * 4, 86), (50 + e * 19, 79), (50 + e * 20, 91)], b.pha(b.C1, (0, 0, 0), .25)); b.c([(50, 88), (50 + e * 10, 102), (50 + e * 20, 106), (50 + e * 6, 106)], b.pha(b.C1, (0, 0, 0), .12))
+    b.e(50, 86, 6, None, b.pha(b.C1, b.TR, .2))
+
+@_nd('den_noel', 'Dây đèn Noel nhiều màu', 'Giáng sinh', .12, 100, 50, 5, ['#FDE68A', '#22C55E', '#14532D'], 1.0)
+def _v(b):
+    f = lambda x: 2 + 4.2 * math.sin(math.pi * ((x / 25.0) % 1)); b.l([(x, f(x)) for x in b.np.linspace(0, 100, 120)], b.C3, .5); ms = ((255, 64, 72), (255, 206, 60), (60, 200, 110), (80, 160, 255), (240, 100, 220))
+    for q in range(28):
+        x = (q + .5) * 100 / 28; y = f(x); z = .30 + .70 * max(0, b.s_(2, (q % 3) / 3.0)); m = ms[q % 5]
+        with b(x, y, .25 * math.sin(q * 1.9)): b.r(-.5, 0, .5, 1.1, .1, b.C3); b.e(0, 2.5, .95, 1.6, b.pha(b.pha(m, (20, 20, 20), .55), b.pha(m, b.TR, .25), z)); b.e(-.25, 2.1, .25, .5, b.pha(m, b.TR, .6 * z + .1))
+
+@_nd('goc_thong', 'Góc cành thông', 'Giáng sinh', .92, 26, 13, 15, ['#DC2626', '#15803D', '#14532D'])
+def _v(b):
+    for q, (g, L) in enumerate(((.02, 92), (.28, 78), (.55, 66), (.85, 62), (1.18, 74), (1.50, 84))):
+        g += .02 * b.s_(1, q * .15); co, si = math.cos(g), math.sin(g)
+        for z in b.np.linspace(.04, 1, 22):
+            for e in (-1, 1): n = 15 * (1 - .55 * z); x, y = L * z * co, L * z * si; a = g + e * .75; b.l([(x, y), (x + n * math.cos(a), y + n * math.sin(a))], b.pha(b.C3, (86, 190, 116), (z * 5.3 + q * .37 + (e > 0) * .3) % 1 * .9), 1.3)
+        b.l([(0, 0), (L * co, L * si)], (96, 66, 44), 1.2)
+    for x, y, R, m, p in ((62, 8, 7, b.C1, 0), (40, 24, 9, _VA, .3), (14, 46, 8, b.C1, .6), (30, 44, 6, (230, 236, 245), .15), (78, 6, 5, _VA, .5), (8, 70, 5.5, (96, 165, 250), .8)):
+        with b(x, y, .16 * b.s_(1, p)): b.l([(0, 0), (0, 6)], (230, 200, 120), .6); b.r(-1.6, 5, 1.6, 8, .5, _VA); b.e(0, 7.5 + R, R, None, b.pha(m, (0, 0, 0), .28)); b.e(-R * .08, 7.2 + R, R * .90, None, m); b.e(-R * .35, 7 + R * .65, R * .24, R * .32, b.pha(m, b.TR, .7), .5)
+    for x, y in ((22, 14), (27, 20), (20, 22)): b.e(x, y, 3.6, None, (200, 24, 40)); b.e(x - 1, y - 1, 1, None, b.TR)
+    for e in (-1, 1): b.c([(23, 10), (23 + e * 10, 2), (23 + e * 20, 6), (23 + e * 14, 12)], (40, 150, 84))
+
+@_nd('chu_merry', 'Chữ Merry Christmas', 'Giáng sinh', .46, 34, 50, 18, ['#FFFFFF', '#DC2626', '#15803D'], .3)
+def _v(b):
+    with b(0, .7 * b.s_(1)): b.chu('Merry', 40, 13, 46, 20, b.C1, 1.5, b.C2); b.chu('Christmas', 50, 33, 88, 20, b.C1, 1.5, b.C2)
+    with b(67, 17, .05 * b.s_(1), 1): b.p([(0, -12), (6, -3), (3.4, -3), (8, 4), (-8, 4), (-3.4, -3), (-6, -3)], b.C3); b.sao(0, -12, 2.8 * (1 + .15 * b.s_(2)), _VA); [b.e(x, y, 1.1, None, m) for x, y, m in ((-2, -3, _VA), (2.5, 1.5, (255, 90, 90)), (-3.5, 2, (120, 190, 255)))]
+    with b(19.5, 9, -.34): _mu_noel(b, 5.5, b.s_(1, .2))
+    b.lap(88, 8, 6, 0); b.lap(6, 40, 5, .4); b.lap(92, 42, 5, .7)
+
+@_nd('chau_treo', 'Quả châu treo', 'Giáng sinh', .62, 34, 50, 12, ['#DC2626', '#F5B942', '#E5E7EB'], .2)
+def _v(b):
+    for q, (x, L, R) in enumerate(((10, 14, 8), (28, 32, 9.5), (48, 20, 10.5), (69, 36, 9), (88, 16, 8.5))):
+        m = (b.C1, b.C2, b.C3, b.C1, b.C2)[q]
+        with b(x, -2, .07 * b.s_(1, q * .22)):
+            b.l([(0, 0), (0, L)], (240, 226, 190), .5); b.r(-2, L - 1, 2, L + 2.4, .6, _VA); y = L + 2 + R; b.e(0, y, R, None, b.pha(m, (0, 0, 0), .30)); b.e(-R * .07, y - R * .05, R * .91, None, m)
+            if q % 2 == 0: b.sao(0, y, R * .5, b.pha(m, b.TR, .85), 0, .42)
+            else: [b.l([(-R * .8 + z * R * .2, y + (1 if z % 2 else -1) * R * .16), (-R * .6 + z * R * .2, y + (-1 if z % 2 else 1) * R * .16)], b.pha(m, b.TR, .8), .9) for z in range(8)]
+            b.e(-R * .40, y - R * .45, R * .20, R * .28, b.pha(m, b.TR, .75), .6)
+
+@_nd('nen_noel', 'Nến Giáng sinh', 'Giáng sinh', 1.0, 15, 12, 80, ['#FFF7ED', '#DC2626', '#15803D'], .3)
+def _v(b):
+    for x, y, w, p in ((28, 46, 7, .1), (50, 30, 8.5, .4), (72, 52, 7, .8)):
+        b.r(x - w, y, x + w, 88, 2, b.C2); b.r(x - w, y, x - w * .45, 88, 2, b.pha(b.C2, b.TR, .25)); b.e(x, y, w, w * .28, b.pha(b.C2, b.TR, .35)); b.c([(x - w, y), (x - w, y + 9), (x - w * .6, y + 6), (x - w * .2, y + 13), (x + w * .2, y + 5), (x + w * .6, y + 8), (x + w, y)], b.pha(b.C2, b.TR, .35)); b.l([(x, y), (x, y - 4)], (60, 40, 30), 1)
+        h = 14 + 2 * b.s_(5, p); t = 1.6 * b.s_(3, p)
+        for k, f in ((1, (255, 140, 30)), (.66, (255, 205, 70)), (.34, (255, 250, 220))): b.c([(x, y - 2), (x + 4.5 * k, y - 2 - h * .34 * k), (x + t * k, y - 2 - h * k), (x - 4.5 * k, y - 2 - h * .34 * k)], f)
+    for q in range(24): a = q * .55; x = 8 + q * 3.65; b.l([(x, 88 + 3 * math.sin(q)), (x + 9 * math.cos(a), 88 + 8 * math.sin(a) * .7)], b.pha(b.C3, (90, 200, 120), (q % 5) / 6.0), 2.6)
+    for x, y in ((24, 90), (50, 91), (77, 90), (38, 93), (64, 93)): b.e(x, y, 3.4, None, (220, 36, 50)); b.e(x - 1, y - 1, .9, None, b.TR)
+
+@_nd('bong_tuyet_x', 'Bông tuyết xoay', 'Giáng sinh', 1, 13, 88, 20, ['#FFFFFF', '#BAE6FD', '#7DD3FC'], .7)
+def _v(b):
+    def bt(x, y, R, g, f):
+        with b(x, y, g, R / 40.0):
+            for q in range(6):
+                with b(0, 0, q * math.pi / 3): b.l([(0, 0), (0, -40)], f, 3.4); [b.l([(e * k, -h - k * .8), (0, -h), ], f, 2.8) for h, k in ((12, 8), (23, 10), (33, 6)) for e in (-1, 1)]
+            b.e(0, 0, 5, None, f)
+    bt(50, 50, 40, b.u * math.pi / 3, b.C1); bt(86, 16, 12, -b.u * math.pi / 3, b.C2); bt(14, 84, 13, -b.u * math.pi / 3, b.C2); b.lap(84, 82, 8, .3)
+
+@_nd('nha_tuyet', 'Ngôi nhà tuyết', 'Giáng sinh', .88, 22, 14, 80, ['#FDE68A', '#B45309', '#7C2D12'], .15)
+def _v(b):
+    for q, x, y, r, f in ((q, 72 + 5 * math.sin(a * 5) + a * 5, 18 - 16 * a, 2 + 3.5 * a, (1 - a)) for q in range(4) for a in [(b.u + q / 4.0) % 1]): b.e(x, y, r, None, (235, 240, 248, int(190 * min(1, f * 2))))
+    b.r(67, 16, 78, 38, 0, (150, 66, 50)); b.r(65, 13, 80, 18, 1.5, b.TR); b.r(20, 42, 80, 82, 0, b.C2); [b.l([(20, y), (80, y)], b.C3, .7) for y in range(48, 82, 7)]; b.p([(50, 8), (94, 48), (6, 48)], b.C3); b.c([(50, 4), (60, 12), (92, 42), (96, 50), (86, 51), (78, 45), (68, 50), (58, 44), (50, 49), (42, 44), (32, 50), (22, 45), (14, 51), (4, 50), (8, 42), (40, 12)], b.TR); z = .75 + .25 * b.s_(2)
+    for x in (27, 60): b.r(x - 1, 54, x + 14, 69, 1, b.TR); b.r(x, 55, x + 13, 68, .6, b.pha(b.C2, b.C1, z)); b.l([(x + 6.5, 55), (x + 6.5, 68)], b.TR, .9); b.l([(x, 61.5), (x + 13, 61.5)], b.TR, .9)
+    b.r(44, 58, 57, 82, 5, (110, 30, 34)); b.e(54, 71, 1, None, _VA); b.a(50.5, 64, 3.4, 3.4, 0, 359, _XL, 1.6); b.c([(2, 82), (20, 77), (40, 80), (60, 77), (82, 80), (98, 82), (94, 87), (50, 87.5), (6, 87)], b.TR)
+
+# ---------------------------------------------------------------- TẾT & NĂM MỚI
+@_nd('chu_hny', 'Chữ Happy New Year', 'Tết & Năm mới', .50, 34, 50, 20, ['#FFF7D6', '#F5B942', '#8A5A0B'], .8)
+def _v(b):
+    b.chu('HAPPY', 50, 10, 46, 14, b.C2, .8, b.C3); b.chu('NEW YEAR', 50, 29, 90, 19, b.C1, 1.2, b.C3); b.l([(16, 43), (40, 43)], b.C2, .7); b.l([(60, 43), (84, 43)], b.C2, .7); b.sao(50, 43, 3.6 * (1 + .15 * b.s_(2)), b.C2)
+    for q, (x, y) in enumerate(((8, 8), (20, 4), (80, 6), (92, 10), (5, 40), (30, 46), (70, 46), (95, 40), (50, 2))): b.lap(x, y, 4 + 2 * (q % 3), q / 9.0)
+
+@_nd('chu_tet', 'Chúc Mừng Năm Mới', 'Tết & Năm mới', .40, 36, 50, 16, ['#FFF1B8', '#D62828', '#F5B942'], .2)
+def _v(b):
+    dy = .6 * b.s_(1)
+    with b(0, dy):
+        for e in (-1, 1): b.p([(50 + e * 34, 12), (50 + e * 49, 12), (50 + e * 44, 22), (50 + e * 49, 32), (50 + e * 34, 32)], b.pha(b.C2, (0, 0, 0), .35))
+        b.r(9, 5, 91, 28, 3, b.C3); b.r(10, 6, 90, 27, 2.4, b.C2); b.r(12, 7.6, 88, 25.4, 1.6, b.pha(b.C2, (255, 90, 60), .25)); b.chu('CHÚC MỪNG NĂM MỚI', 50, 16.5, 70, 12, b.C1)
+        for x, y in ((10, 6), (90, 6), (16, 27), (84, 27)): [b.e(x + 3 * math.cos(q * 1.2566), y + 3 * math.sin(q * 1.2566), 2.2, None, (255, 205, 60)) for q in range(5)]; b.e(x, y, 1.6, None, (190, 60, 20))
+    b.lap(30, 34, 5, .1); b.lap(70, 3, 5, .6)
+
+@_nd('li_xi', 'Bao lì xì', 'Tết & Năm mới', 1.15, 13, 12, 78, ['#FFE8A3', '#DC2626', '#F5B942'], .1)
+def _v(b):
+    for q, g in enumerate((-.34, .34, 0)):
+        with b(50, 100, g * (1 + .12 * b.s_(1)) + .03 * b.s_(2)):
+            b.r(-21, -78, 21, 0, 3, b.pha(b.C2, (0, 0, 0), .30)); b.r(-20, -77, 20, -1, 2.6, b.C2 if q == 2 else b.pha(b.C2, (0, 0, 0), .15)); b.c([(-20, -74), (20, -74), (14, -60), (0, -54), (-14, -60)], b.pha(b.C2, (0, 0, 0), .22)); b.l([(-17, -5), (17, -5)], b.C3, .9)
+            if q == 2: b.e(0, -56, 6, None, b.C3); b.r(-2, -58, 2, -54, 0, b.C2); b.e(0, -29, 14, None, b.C3); b.e(0, -29, 12.4, None, b.C2); b.chu_xoay('LỘC', 0, -29, 19, 11, b.C1)
+    for q, x, y, f, a in b.bay(4, 50, 60, 56, 26): b.e(x, y, 4.6, 4.6 * max(.2, abs(math.cos(a * 12.566))), b.M(b.C3, f)); b.r(x - 1.2, y - 1.2 * abs(math.cos(a * 12.566)), x + 1.2, y + 1.2 * abs(math.cos(a * 12.566)), 0, b.M((170, 90, 10), f))
+
+@_nd('day_phao', 'Dây pháo đỏ', 'Tết & Năm mới', 2.0, 8, 94, 32, ['#FDE68A', '#DC2626', '#991B1B'], .3)
+def _v(b):
+    with b(50, 0, .05 * b.s_(1)):
+        b.l([(0, 0), (0, 170)], (150, 100, 50), 2); b.c([(-12, 14), (0, 8), (12, 14), (14, 26), (-14, 26)], _VA)
+        for q in range(12):
+            for e in (-1, 1):
+                with b(0, 30 + q * 11, e * (.95 + .10 * b.s_(2, q * .13))): b.r(-5, 0, 5, 24, 2, b.C2 if (q + e) % 3 else b.C3); b.r(-5, 3, 5, 6, 0, _VA); b.r(-5, 18, 5, 21, 0, _VA); b.e(-2.4, 11, 1.2, 4, b.pha(b.C2, b.TR, .5))
+        n = int(b.u * 24) % 6; R = 18 + 8 * ((n * 3) % 4) / 3.0; b.sao(0, 176, R, (255, 140, 30), n * .7, .5, 9); b.sao(0, 176, R * .62, b.C1, n * 1.1, .5, 8); b.e(0, 176, 5, None, b.TR); [b.e(40 * math.cos(q * 2.4 + n) * ((b.u * 6 + q * .3) % 1), 176 + 22 * math.sin(q * 2.4 + n) * ((b.u * 6 + q * .3) % 1), 1.6, None, b.C1) for q in range(9)]
+
+@_nd('than_tai', 'Ông Thần Tài', 'Tết & Năm mới', 1.22, 17, 88, 72, ['#FDE68A', '#D62828', '#8E1B1B'], .1)
+def _v(b):
+    with b(0, 1.2 * b.s_(2)):
+        b.c([(24, 74), (12, 100), (14, 116), (50, 120), (86, 116), (88, 100), (76, 74), (50, 66)], b.C2); b.c([(24, 76), (13, 101), (15, 115), (32, 118), (30, 92)], b.C3); b.r(13, 110, 87, 117, 3, _VA); b.e(50, 92, 13, None, _VA); b.e(50, 92, 11, None, b.C2); b.chu('福' if False else 'TÀI', 50, 92, 16, 9, b.C1)
+        b.cl([(26, 80), (16, 88), (27, 96)], b.C3, 14); b.cl([(74, 80), (86, 78), (84, 64 + 3 * b.s_(2))], b.C2, 14); b.r(77, 58 + 3 * b.s_(2), 92, 64 + 3 * b.s_(2), 2, _VA); b.e(84.5, 54 + 3 * b.s_(2), 6, None, b.DA)
+        with b(84, 40 + 3 * b.s_(2), .06 * b.s_(2)): b.c([(-15, -1), (-18, -9), (-9, -6), (0, -11), (9, -6), (18, -9), (15, -1), (10, 7), (-10, 7)], (214, 150, 20)); b.c([(-13, -1), (-8, -4), (0, -9), (8, -4), (13, -1), (9, 4.5), (-9, 4.5)], _VA); b.e(0, -4, 5.5, 3.6, (255, 240, 170))
+        b.e(28, 96, 6, None, b.DA); b.e(50, 50, 22, 20, b.DA); [b.e(50 + e * 21, 51, 4, 6, b.DA) for e in (-1, 1)]; b.mat(50, 46, 22, .40, .11, True, ''); [b.l([(50 + e * 5, 39), (50 + e * 13, 38)], b.DEN, 1.6) for e in (-1, 1)]; b.p([(50 + 6 * math.cos(t), 57 + 5 * math.sin(t)) for t in b.np.linspace(0, math.pi, 14)], (170, 44, 54)); b.e(50, 52, 3.4, 2.6, (246, 178, 150))
+        for e in (-1, 1): b.cl([(50 + e * 2, 56), (50 + e * 10, 57), (50 + e * 14, 66 + b.s_(2, .1))], b.DEN, 2.0)
+        b.c([(45, 64), (55, 64), (53, 78), (50, 84), (47, 78)], b.DEN); b.c([(27, 34), (73, 34), (70, 24), (60, 12), (40, 12), (30, 24)], b.C2); b.r(26, 29, 74, 36, 3, _VA); b.e(50, 23, 5.5, None, _VA); b.e(50, 23, 2.8, None, (34, 197, 94)); [b.c([(50 + e * 22, 27), (50 + e * 44, 22 + 3 * b.s_(2)), (50 + e * 46, 29 + 3 * b.s_(2)), (50 + e * 23, 34)], b.pha(b.C2, (0, 0, 0), .2)) for e in (-1, 1)]; b.e(50, 11, 3.6, None, _VA)
+    b.lap(94, 28, 8, .1); b.lap(68, 30, 6, .6)
+
+@_nd('thoi_vang', 'Vàng thỏi & xu rơi', 'Tết & Năm mới', .90, 18, 88, 82, ['#FFF6C9', '#F5B942', '#B9770E'], .35)
+def _v(b):
+    for q in range(7): a = (b.u + q / 7.0) % 1; x, y, k = 14 + 72 * ((q * .618) % 1), 7 + 54 * a, abs(math.cos(a * 18.85 + q)) * min(1, a * 6); m = min(1, a * 6) + .01; b.e(x, y, 5.4 * max(.18 * m, k), 5.4 * m, b.C3); b.e(x - .6 * m, y, 4.5 * max(.14 * m, k), 4.5 * m, b.C2); b.e(x - .6 * m, y, 2.6 * max(.1 * m, k), 2.6 * m, b.C1)
+    for x, y, k in ((28, 68, 1), (72, 68, 1), (50, 54, 1.05), (50, 78, 1.15)):
+        with b(x, y, 0, k): b.c([(-24, -2), (-26, -13), (-13, -7), (0, -15), (13, -7), (26, -13), (24, -2), (15, 9), (-15, 9)], b.C3); b.c([(-22, -2), (-23, -9.5), (-11, -5), (0, -12), (11, -5), (23, -9.5), (21, -2), (13, 6.5), (-13, 6.5)], b.C2); b.e(0, -5.5, 9, 5, b.C1); b.cl([(-16, 1), (-8, 4.4), (2, 4.8)], b.C1, 1.2)
+    b.lap(22, 56, 8, 0); b.lap(62, 40, 8, .35); b.lap(82, 74, 7, .7)
+
+@_nd('banh_chung', 'Bánh chưng ngày Tết', 'Tết & Năm mới', .82, 15, 12, 82, ['#FEF3C7', '#3F8F4F', '#1F5A30'])
+def _v(b):
+    with b(50, 46, .03 * b.s_(1), 1 + .02 * b.s_(2)):
+        b.p([(-38, -14), (2, -30), (38, -12), (38, 14), (0, 34), (-38, 10)], b.C3); b.p([(-38, -14), (2, -30), (38, -12), (0, 6)], b.pha(b.C2, b.TR, .14)); b.p([(-38, -14), (0, 6), (0, 34), (-38, 10)], b.C2); b.p([(38, -12), (0, 6), (0, 34), (38, 14)], b.pha(b.C2, b.C3, .6)); lat = (222, 60, 60)
+        for t in (.33, .67): L = lambda p, q: (p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t); A0, B0, C0, D0 = (-38, -14), (2, -30), (38, -12), (0, 6); p1, p2, p3, p4 = L(A0, B0), L(D0, C0), L(A0, D0), L(B0, C0); b.l([p1, p2, (p2[0], p2[1] + 27)], lat, 1.8); b.l([p4, p3, (p3[0], p3[1] + 26)], lat, 1.8)
+        b.c([(0, -12), (-14, -22), (-15, -8)], lat); b.c([(0, -12), (14, -22), (15, -6)], lat); b.e(0, -12, 3.4, None, (170, 30, 36)); b.c([(-2, -10), (-8, 3), (-2, 1)], lat); b.c([(2, -10), (9, 2), (3, 2)], lat)
+
+# ---------------------------------------------------------------- KÊU GỌI KÊNH
+def _ban_tay_like(b, f, t):
+    b.c([(-14, 0), (-4, -8), (-1, -26), (6, -28), (10, -20), (8, -8), (24, -8), (28, -2), (26, 22), (20, 27), (-14, 24)], f); [b.l([(12, y), (26, y)], t, 1.2) for y in (1, 9.5, 18)]; b.r(-28, -3, -16, 28, 3, b.TR)
+
+@_nd('nut_like', 'Ngón tay LIKE', 'Kêu gọi kênh', 1, 12, 10, 24, ['#93C5FD', '#2563EB', '#1E3A8A'], .2)
+def _v(b):
+    z = 1 + .06 * max(0, b.s_(2)); b.e(50, 52, 42 * z, None, b.C3); b.e(50, 50, 42 * z, None, b.C2); b.e(50, 46, 36 * z, 34 * z, b.pha(b.C2, b.C1, .22))
+    with b(50, 52, -.18 * max(0, b.s_(2)) ** 2, .92 * z): _ban_tay_like(b, b.TR, b.C2)
+    for q, x, y, f, a in b.bay(3, 78, 34, 30, 8): b.tim(x, y, 10, b.M((244, 63, 94), f))
+
+@_nd('nut_like_sh', 'LIKE • SHARE • SUBSCRIBE', 'Kêu gọi kênh', .30, 36, 50, 88, ['#FFFFFF', '#EF4444', '#2563EB'], .1)
+def _v(b):
+    ch = int(b.u * 4) % 4
+    for q, (x, t, m) in enumerate(((17, 'LIKE', b.C3), (50, 'SHARE', (22, 163, 74)), (83, 'SUBSCRIBE', b.C2))):
+        t_ = (b.u * 4) % 1; k = 1 + (.08 * math.sin(math.pi * t_) if ch == q else 0)
+        with b(x, 15, 0, k):
+            b.r(-15.6, -12, 15.6, 12.6, 4, b.pha(m, (0, 0, 0), .35)); b.r(-15.6, -12.6, 15.6, 11.4, 4, m); b.chu(t, 0, 6.6, 26, 6.2, b.C1)
+            if q == 0:
+                with b(0, -4.5, 0, .22): _ban_tay_like(b, b.TR, m)
+            elif q == 1: b.c([(-7, 1), (-6, -5), (0, -7), (0, -10), (8, -4.5), (0, 1), (0, -2.4), (-4, -2)], b.C1)
+            else: b.c([(-5, -1.6), (-3.6, -8), (0, -10.4), (3.6, -8), (5, -1.6)], b.C1); b.r(-6, -2.6, 6, -1, .8, b.C1); b.e(0, .2, 1.4, None, b.C1)
+
+@_nd('nut_chuong', 'Bật chuông thông báo', 'Kêu gọi kênh', 1.05, 12, 90, 24, ['#FFF1B8', '#F5B942', '#B9770E'], .4)
+def _v(b):
+    r = .38 * math.sin(b.u * 4 * 6.2832) * max(0, 1 - (b.u * 2 % 1) * 1.6)
+    with b(50, 20, r): b.e(0, 0, 6, None, b.C3); b.e(0, 60, 9, None, b.C3); b.c([(0, 2), (17, 8), (24, 28), (28, 46), (36, 56), (0, 60), (-36, 56), (-28, 46), (-24, 28), (-17, 8)], b.C2); b.c([(-12, 12), (-18, 30), (-21, 46), (-10, 48), (-8, 28)], b.C1); b.r(-37, 51, 37, 59, 4, b.pha(b.C2, b.C3, .4))
+    for e in (-1, 1): [b.a(50, 42, 38 + q * 7, 38 + q * 7, *((-35, 5) if e > 0 else (175, 215)), b.M(b.C1, 255 * min(1, abs(r) * 6)), 2.6) for q in (0, 1)]
+    z = 1 + .10 * b.s_(2); b.e(78, 22, 14 * z, None, (239, 40, 50)); b.chu('1', 78, 22, 14 * z, 19 * z, b.TR)
+
+@_nd('binh_luan', 'Comment your favorite song', 'Kêu gọi kênh', .44, 30, 24, 18, ['#1E293B', '#FFFFFF', '#F43F5E'])
+def _v(b):
+    with b(50, 22, .015 * b.s_(1), 1 + .012 * b.s_(2)):
+        b.r(-47, -18, 47, 11, 9, (203, 213, 225)); b.c([(-30, 8), (-12, 8), (-32, 21)], (203, 213, 225)); b.r(-47, -19, 47, 9.6, 9, b.C2); b.p([(-28, 8), (-13, 8), (-31, 19)], b.C2); b.chu('COMMENT YOUR', 8, -11, 66, 7, b.C3); b.chu('FAVORITE SONG', 8, -1, 68, 10, b.C1); b.tim(-38, -5, 13 * (1 + .12 * b.s_(4)), b.C3)
+        n = int(b.u * 12) % 4; [b.e(-1 + q * 6, 6.2, 1.1, None, b.C3 if q < n else (203, 213, 225)) for q in range(3)]
+
+@_nd('cam_on', 'Thanks For Watching', 'Kêu gọi kênh', .42, 32, 50, 20, ['#FFFFFF', '#F472B6', '#A78BFA'], .9)
+def _v(b): b.chu('THANKS', 50, 12, 62, 17, b.C1, 1.0, b.C2); b.chu('FOR WATCHING', 50, 29, 84, 12, b.C1, .8, b.C3); [b.tim(50 + e * 42, 12 + 1.5 * b.s_(2, .25 * e), 12 * (1 + .12 * b.s_(2)), b.C2, e * .25) for e in (-1, 1)]; b.l([(50 - 34 * abs(b.s_(1)), 38.5), (50 + 34 * abs(b.s_(1)), 38.5)], b.C2, .7)
+
+@_nd('tang_tieng', 'Turn Up The Volume', 'Kêu gọi kênh', .36, 28, 24, 16, ['#FFFFFF', '#22C55E', '#0F172A'], .2)
+def _v(b):
+    b.r(2, 3, 98, 33, 9, b.C3); b.p([(8, 14), (14, 14), (21, 8), (21, 28), (14, 22), (8, 22)], b.C1); [b.a(21, 18, 5 + q * 4, 6 + q * 4.2, -48, 48, b.pha(b.C3, b.C2, .25 + .75 * max(0, b.s_(2, -q * .16))), 1.5) for q in range(3)]; b.chu('TURN UP', 64, 12, 48, 9, b.C1); b.chu('THE VOLUME', 64, 21.5, 52, 7, b.C2)
+    for q in range(18): x = 39.5 + q * 2.9; h = .6 + 2.6 * abs(math.sin(q * 1.3 + b.u * 12.566) * math.cos(q * .7 + b.u * 6.2832)); b.r(x - .7, 29 - h, x + .7, 29.4, .4, b.pha(b.C2, b.C1, q / 24.0))
+
+@_nd('luu_lai', 'Save This Playlist', 'Kêu gọi kênh', .30, 30, 24, 14, ['#FFFFFF', '#7C3AED', '#FACC15'], .1)
+def _v(b):
+    b.r(2, 3, 98, 28.6, 13, b.pha(b.C2, (0, 0, 0), .35)); b.r(2, 2, 98, 27, 13, b.C2); b.e(15.5, 14.5, 9.5 + .8 * b.s_(2), None, b.C1); dy = 1.2 * b.s_(2); b.p([(11.5, 8.4 + dy), (19.5, 8.4 + dy), (19.5, 20.5 + dy), (15.5, 16.6 + dy), (11.5, 20.5 + dy)], b.C3); b.chu('SAVE THIS PLAYLIST', 59, 11.4, 64, 10, b.C1); b.r(28, 19.5, 90, 21.3, .9, b.pha(b.C2, b.TR, .28)); b.r(28, 19.5, 28 + 62 * b.u + .01, 21.3, .9, b.C3); b.e(28 + 62 * b.u, 20.4, 1.9, None, b.C1)
+
+@_nd('bai_tiep', 'Best Oldies Playlist', 'Kêu gọi kênh', .36, 30, 24, 16, ['#FEF3C7', '#B45309', '#451A03'], 0)
+def _v(b):
+    b.r(1, 3, 99, 33, 4, b.C2); b.r(2.2, 4.2, 97.8, 31.8, 3.2, b.C3); b.r(3.6, 5.6, 96.4, 30.4, 2.4, b.pha(b.C3, b.C2, .22))
+    with b(19, 18, b.u * 6.2832): b.e(0, 0, 11.4, None, (14, 14, 18)); [b.a(0, 0, r, r, a, a + 46, (84, 84, 96), .5) for r in (9.6, 8, 6.6) for a in (20, 200)]; b.e(0, 0, 4.6, None, b.C2); b.e(2.4, 0, .9, None, b.C1); b.e(0, 0, 1, None, b.C1)
+    b.chu('BEST OLDIES', 64, 13.4, 58, 11, b.C1); b.chu('PLAYLIST', 64, 24.2, 34, 7, (245, 185, 66)); [b.sao(64 + e * 24, 24.2, 2.2, (245, 185, 66), .25 * b.s_(1)) for e in (-1, 1)]
+
+@_nd('tay_chi', 'Bàn tay chỉ xuống', 'Kêu gọi kênh', 1.25, 9, 88, 72, ['#FFE0C2', '#FBBF78', '#2563EB'])
+def _v(b):
+    with b(50, 8 + 9 * abs(b.s_(2))): b.r(26, 0, 74, 20, 4, b.C3) if False else None; b.r(-25, 0, 25, 18, 4, b.C3); b.r(-21, 15, 21, 23, 3, b.TR); b.c([(-19, 22), (19, 22), (25, 40), (22, 58), (-18, 60), (-24, 42)], b.C1); b.r(-17, 50, -4, 98, 6.5, b.C1); b.r(-13, 88, -8, 95, 2, (255, 240, 230)); [b.r(-4 + q * 9, 50, 5.6 + q * 9, 69 - q * 3, 4.8, b.pha(b.C1, b.C2, .30 + .2 * q)) for q in range(3)]; b.cl([(-20, 34), (-30, 44), (-27, 56)], b.C1, 9)
+
+# ---------------------------------------------------------------- BIỂU CẢM
+def _vang(b, g=0.0): b.e(50, 52, 44, None, b.C3); b.e(50, 50, 44, None, b.C2); b.e(47, 44, 36, 34, b.pha(b.C2, b.C1, .45))
+_MV = ['#FFF3B0', '#FFCC33', '#E89A12']
+@_nd('mat_cuoi', 'Mặt cười tươi', 'Biểu cảm', 1, 11, 90, 22, _MV)
+def _v(b):
+    with b(50, 50, .10 * b.s_(1)):
+        with b(-50, -50): _vang(b)
+        for e in (-1, 1): (b.l([(e * 15 - 5, -8), (e * 15 + 5, -8)], (92, 50, 10), 3) if b.nh else b.e(e * 15, -8, 5, 7.5, (92, 50, 10))); b.e(e * 28, 8, 6.5, 4.6, (255, 150, 110))
+        b.p([(22 * math.cos(t), 6 + 20 * math.sin(t)) for t in b.np.linspace(0, math.pi, 24)], (130, 34, 30)); b.r(-18, 6, 18, 10.5, 1.5, b.TR); b.e(0, 20, 10, 5, (250, 110, 110))
+
+@_nd('mat_yeu', 'Mặt mắt trái tim', 'Biểu cảm', 1, 11, 90, 22, _MV)
+def _v(b):
+    with b(50, 50, .07 * b.s_(1)):
+        with b(-50, -50): _vang(b)
+        z = 1 + .14 * max(0, b.s_(4)); [b.tim(e * 16, -9, 23 * z, (236, 40, 70), e * .08) for e in (-1, 1)]; b.p([(20 * math.cos(t), 9 + 17 * math.sin(t)) for t in b.np.linspace(0, math.pi, 24)], (130, 34, 30)); b.e(0, 21, 9, 4.4, (250, 110, 110))
+    for q, x, y, f, a in b.bay(3, 82, 44, 40, 8): b.tim(x, y, 12, b.M((244, 63, 94), f))
+
+@_nd('mat_ngau', 'Mặt đeo kính ngầu', 'Biểu cảm', 1, 11, 90, 22, _MV)
+def _v(b):
+    with b(50, 50, .12 * b.s_(2)):
+        with b(-50, -50): _vang(b)
+        dy = -2 * max(0, b.s_(1)) ** 4 * 3; b.l([(-40, -14 + dy), (40, -14 + dy)], (24, 24, 32), 4); [b.c([(e * 4, -15 + dy), (e * 32, -16 + dy), (e * 31, 0 + dy), (e * 18, 6 + dy), (e * 6, -1 + dy)], (24, 24, 32)) for e in (-1, 1)]; [b.l([(x - 4, -2 + dy), (x + 2, -11 + dy)], (130, 140, 165), 2.4) for x in (-19, 17)]; b.cl([(-16, 20), (0, 27), (20, 17)], (110, 52, 14), 3.4)
+
+@_nd('mat_khoc', 'Cười ra nước mắt', 'Biểu cảm', 1, 11, 90, 22, _MV)
+def _v(b):
+    with b(50, 50 + 1.5 * abs(b.s_(4)), .10 * b.s_(2)):
+        with b(-50, -50): _vang(b)
+        [b.cl([(e * 24, -5), (e * 16, -14), (e * 8, -5)], (92, 50, 10), 3.6) for e in (-1, 1)]; b.p([(24 * math.cos(t), 4 + 23 * math.sin(t)) for t in b.np.linspace(0, math.pi, 24)], (130, 34, 30)); b.r(-20, 4, 20, 9, 1.5, b.TR); b.e(0, 20, 11, 5, (250, 110, 110)); [b.c([(e * 28, -4), (e * 42, 4 + b.s_(2)), (e * 44, 14), (e * 35, 16), (e * 30, 6)], (96, 176, 250)) for e in (-1, 1)]
+
+@_nd('ngon_lua', 'Ngọn lửa HOT', 'Biểu cảm', 1.25, 10, 90, 24, ['#FFF1A8', '#FB923C', '#DC2626'], .7)
+def _v(b):
+    for k, f, p in ((1, b.C3, 0), (.74, b.C2, .2), (.46, b.C1, .45)): w = 5 * b.s_(2, p); b.c([(50, 118), (50 - 34 * k, 108), (50 - 38 * k, 118 - 42 * k), (50 - 24 * k + w * .4, 118 - 66 * k), (50 - 14 * k, 118 - 56 * k), (50 + 2 * k + w, 118 - 106 * k - 4 * b.s_(3, p)), (50 + 18 * k + w * .5, 118 - 72 * k), (50 + 28 * k - w * .3, 118 - 60 * k), (50 + 38 * k, 118 - 36 * k), (50 + 32 * k, 110)], f)
+    [b.e(x, y, 2.4, None, b.M(b.C2, f)) for q, x, y, f, a in b.bay(5, 50, 60, 56, 26)]
+
+@_nd('moi_hon', 'Nụ hôn son đỏ', 'Biểu cảm', .78, 12, 88, 24, ['#FDA4AF', '#E11D48', '#881337'], .2)
+def _v(b):
+    with b(50, 38, -.16, 1 + .07 * max(0, b.s_(2))): b.c([(-42, 0), (-20, -20), (-6, -22), (0, -17), (6, -22), (20, -20), (42, 0), (18, 4), (0, 2), (-18, 4)], b.C2); b.c([(-40, 2), (-18, 7), (0, 5), (18, 7), (40, 2), (22, 23), (0, 28), (-22, 23)], b.C2); b.c([(-30, 1), (-12, 0), (0, 2), (12, 0), (30, 1), (12, 6), (0, 4.6), (-12, 6)], b.C3); b.cl([(-14, 17), (0, 20), (12, 18)], b.C1, 3); b.cl([(-22, -13), (-12, -16)], b.C1, 2.4)
+    for q, x, y, f, a in b.bay(3, 80, 32, 26, 8): b.tim(x, y, 10, b.M(b.C2, f))
+
+@_nd('tim_tay', 'Ngón tay thả tim', 'Biểu cảm', 1.2, 11, 12, 74, ['#FFE0C2', '#F3B98A', '#F43F5E'])
+def _v(b):
+    with b(50, 118, .06 * b.s_(1)): b.r(-22, -18, 22, 2, 4, (99, 102, 241)); b.r(-19, -24, 19, -15, 3, b.TR); b.c([(-18, -20), (18, -20), (27, -42), (22, -58), (-16, -60), (-24, -42)], b.C1); b.c([(-16, -56), (-12, -72), (0, -78), (12, -70), (17, -54)], b.C1); b.cl([(16, -50), (12, -66), (-4, -80)], b.pha(b.C1, b.C2, .15), 13); b.cl([(-16, -48), (-12, -66), (6, -81)], b.C1, 12.5); b.l([(4, -84), (7, -81)], (255, 244, 236), 4.6); [b.r(-19 + q * 12.4, -57, -7.4 + q * 12.4, -36, 5.6, b.pha(b.C1, b.C2, .28 + .16 * q)) for q in range(3)]
+    for q, x, y, f, a in b.bay(3, 50, 34, 30, 12): b.tim(x, y, 13 + 8 * a, b.M(b.C3, f))
+
+# ---------------------------------------------------------------- THÚ CƯNG
+def _thu(b, f, be, tai=None, muom='cuoi', lac=0.0):      # thân thú ngồi, gốc = chân giữa; tai = hàm vẽ tai
+    b.e(0, -24, 25, 26, f); b.e(0, -20, 15, 19, be); [b.e(e * 14, -3, 10, 5.5, f) for e in (-1, 1)]; [b.e(e * 14, -2.4, 5, 2.6, be) for e in (-1, 1)]
+@_nd('cun', 'Cún con vẫy đuôi', 'Thú cưng', 1.12, 14, 12, 76, ['#FFF3E0', '#D9954E', '#8A5426'])
+def _v(b):
+    with b(50, 108):
+        with b(20, -14, .5 * b.s_(6)): b.cl([(0, 0), (12, -8), (15, -22)], b.C2, 8)
+        _thu(b, b.C2, b.C1)
+        with b(0, -62, .07 * b.s_(2)): b.e(0, 0, 29, 26, b.C2); b.c([(-7, -25), (7, -25), (8, -4), (16, 12), (0, 22), (-16, 12), (-8, -4)], b.C1); [b.c([(e * 20, -20), (e * 36, -14), (e * 37, 10 + 3 * b.s_(2, .1)), (e * 27, 12), (e * 23, -2)], b.C3) for e in (-1, 1)]; b.mat(0, -3, 27, .44, .14, True, ''); b.e(0, 7, 5.4, 4, b.DEN); b.e(-1.6, 5.8, 1.4, .9, b.TR); b.cl([(-9, 13), (-4, 16), (0, 12), (4, 16), (9, 13)], b.DEN, 1.5); b.c([(-4, 15.5), (4, 15.5), (3.4, 23 + 1.5 * b.s_(4)), (-3.4, 23 + 1.5 * b.s_(4))], (244, 110, 124))
+        b.r(-17, -42, 17, -37, 2.4, (220, 40, 50)); b.e(0, -35, 4, None, _VA)
+
+@_nd('tho', 'Thỏ trắng', 'Thú cưng', 1.40, 12, 88, 72, ['#FFFFFF', '#F1F5F9', '#FBC2CF'])
+def _v(b):
+    with b(50, 136, 0, 1):
+        _thu(b, b.C2, b.C1)
+        with b(0, -60, .05 * b.s_(1)):
+            for e in (-1, 1):
+                with b(e * 12, -18, e * (.16 + .14 * max(0, b.s_(2, .1 + .2 * e)))): b.e(0, -26, 9, 28, b.C2); b.e(0, -25, 5, 21, b.C3)
+            b.e(0, 0, 28, 25, b.C2); b.e(0, 2, 24, 20, b.C1); b.mat(0, -2, 27, .42, .14, True, ''); b.c([(-3.6, 6), (3.6, 6), (0, 10)], (240, 110, 130)); b.cl([(-6, 12), (-3, 14), (0, 10.5), (3, 14), (6, 12)], b.DEN, 1.3); b.r(-3, 14, 3, 18.5, .8, b.TR)
+        b.p([(-6, -26), (6, -26), (0, -2)], (250, 130, 40)); [b.l([(0, -26), (x, -36)], (50, 160, 80), 2.6) for x in (-5, 0, 5)]; [b.e(e * 8, -20, 6, 5, b.C2) for e in (-1, 1)]
+
+@_nd('gau_truc', 'Gấu trúc ôm tim', 'Thú cưng', 1.12, 14, 12, 76, ['#FFFFFF', '#1F2430', '#F43F5E'])
+def _v(b):
+    with b(50, 105, .05 * b.s_(1)):
+        b.e(0, -24, 26, 26, b.TR); [b.e(e * 17, -4, 11, 8, b.C2) for e in (-1, 1)]; [b.e(e * 18, -4, 5.4, 4.4, (110, 116, 130)) for e in (-1, 1)]; [b.e(e * 23, -88, 10, None, b.C2) for e in (-1, 1)]; b.e(0, -65, 31, 27, (226, 231, 238)); b.e(0, -66, 30, 26, b.TR); [b.e(e * 12.5, -66, 8, 10, b.C2, e * .5) for e in (-1, 1)]
+        for e in (-1, 1): (b.l([(e * 12 - 3.4, -66), (e * 12 + 3.4, -66)], b.TR, 1.6) if b.nh else (b.e(e * 12, -67, 4.4, None, b.TR), b.e(e * 12, -66.4, 3, None, b.DEN), b.e(e * 12 - 1, -68, 1, None, b.TR))); b.e(e * 21, -55, 4.4, 2.8, b.HG)
+        b.e(0, -57, 4, 2.8, b.DEN); b.a(0, -54, 5, 4, 10, 170, b.DEN, 1.4); b.tim(0, -27, 33 * (1 + .07 * max(0, b.s_(4))), b.C3); b.e(-8, -34, 3, 2.2, (255, 200, 210), -.5); [b.cl([(e * 21, -38), (e * 24, -26), (e * 13, -18)], b.C2, 10) for e in (-1, 1)]
+
+@_nd('meo_den', 'Mèo đen rình mò', 'Thú cưng', .80, 15, 88, 90, ['#FDE047', '#22242E', '#3A3D4C'])
+def _v(b):
+    dy = 10 * (.5 - .5 * math.cos(6.2832 * b.u)); g = .10 * b.s_(1)
+    with b(50, 62 - dy + 8, g * .4):
+        [b.c([(e * 32, -10), (e * 33, -46), (e * 8, -30)], b.C2) for e in (-1, 1)]; [b.c([(e * 27, -18), (e * 28, -37), (e * 14, -28)], (230, 130, 150)) for e in (-1, 1)]; b.e(0, 2, 38, 32, b.C2); b.e(0, 12, 20, 13, b.C3); x = 2.4 * b.s_(1)
+        for e in (-1, 1): (b.l([(e * 16 - 8, -3), (e * 16 + 8, -3)], b.C1, 2.4) if b.nh else (b.e(e * 16, -3, 10, 10.5, b.C1), b.e(e * 16 + x, -3, 3.6, 8.6, (14, 14, 20)), b.e(e * 16 + x - 1.6, -7, 1.6, None, b.TR))); [b.l([(e * 22, 12 + q * 4), (e * 42, 9 + q * 6)], (200, 206, 220), .8) for q in (0, 1)]
+        b.c([(-4, 9), (4, 9), (0, 13)], (240, 130, 150)); b.cl([(-6, 15), (-3, 17), (0, 13), (3, 17), (6, 15)], (200, 206, 220), 1.1)
+    [(b.e(50 + e * 24, 75, 9.5, 7, b.C2), [b.l([(50 + e * 24 + q * 4, 74), (50 + e * 24 + q * 4, 79)], b.C3, 1) for q in (-1, 0, 1)]) for e in (-1, 1)]
+
+@_nd('vit', 'Vịt con vàng', 'Thú cưng', .98, 12, 12, 86, ['#FFF3A8', '#FACC15', '#F97316'])
+def _v(b):
+    with b(50, 88, .08 * b.s_(1), 1): 
+        with b(0, -3 * abs(b.s_(2))): b.c([(-38, -40), (-30, -32), (-6, -36), (14, -38), (30, -26), (24, -6), (0, 0), (-26, -8)], b.C2); b.c([(-18, -26), (2, -30), (10, -20), (-4, -11 - 3 * b.s_(2)), (-20, -16)], b.pha(b.C2, b.C3, .35)); b.e(14, -56, 22, 21, b.C2); b.e(10, -61, 14, 12, b.pha(b.C2, b.C1, .5)); m = 2.4 * max(0, b.s_(4)); b.c([(30, -58), (42, -55 - m * .4), (46, -51), (32, -50)], b.C3); b.c([(30, -51), (43, -50 + m), (32, -45 + m * .6)], b.pha(b.C3, (0, 0, 0), .2)); (b.l([(16, -61), (23, -61)], b.DEN, 2) if b.nh else (b.e(20, -61, 3.6, 4.2, b.DEN), b.e(18.8, -62.6, 1.3, None, b.TR))); b.e(21, -51, 4, 2.6, b.HG); b.cl([(12, -76), (10, -84), (16, -85)], b.C2, 3)
+
+@_nd('gau_tim', 'Gấu bông tặng tim', 'Thú cưng', 1.16, 14, 12, 75, ['#F3D3A8', '#B9794A', '#F43F5E'])
+def _v(b):
+    with b(50, 109, .05 * b.s_(1)):
+        [(b.e(e * 20, -6, 12, 10, b.C2), b.e(e * 21, -6, 7, 6, b.C1)) for e in (-1, 1)]; b.e(0, -28, 25, 26, b.C2); [(b.e(e * 22, -88, 10.5, None, b.C2), b.e(e * 22, -88, 6, None, b.C1)) for e in (-1, 1)]; b.e(0, -68, 30, 27, b.C2); b.e(0, -60, 13.5, 11, b.C1); b.mat(0, -71, 28, .44, .13, True, ''); b.e(0, -65, 4.4, 3.2, b.DEN); b.cl([(-5, -58), (0, -55), (5, -58)], b.DEN, 1.5); b.tim(0, -27, 38 * (1 + .06 * max(0, b.s_(4))), b.C3); b.chu_xoay('LOVE', 0, -29, 22, 8, b.TR); [b.cl([(e * 20, -42), (e * 26, -30), (e * 16, -20)], b.C2, 11) for e in (-1, 1)]
+
+@_nd('ca_vang', 'Cá vàng bơi', 'Thú cưng', .70, 15, 82, 70, ['#FFE3B0', '#FB8C2B', '#DC4A16'])
+def _v(b):
+    w = b.s_(3)
+    with b(54 + 2 * b.s_(1), 36 + 3 * b.s_(1, .25), .05 * b.s_(1)):
+        b.c([(-18, 0), (-36, -22 + 4 * w), (-50, -18 + 8 * w), (-42, 0 + 6 * w), (-50, 18 + 8 * w), (-36, 22 + 4 * w)], b.C3); b.c([(-14, -14), (0, -30 + 2 * w), (14, -14)], b.C3); b.c([(-22, 0), (-8, -19), (16, -19), (34, -4), (34, 5), (14, 19), (-8, 18)], b.C2); b.c([(-12, 8), (10, 14), (28, 9), (14, 18), (-6, 17)], b.C1); [b.a(x, y, 5, 5, -70, 70, b.pha(b.C2, b.C3, .5), 1.2) for x, y in ((-10, -5), (-10, 5), (-1, 0), (0, -10))]; b.c([(4, 4), (-9, 12 + 4 * w), (-6, 18 + 4 * w), (8, 10)], b.C3); b.e(22, -4, 5.6, None, b.TR); b.e(23.4, -4, 3.2, None, b.DEN); b.e(22.4, -5.4, 1.1, None, b.TR); b.a(31, 5, 4, 3, 60, 170, b.C3, 1.3)
+    for q, x, y, f, a in b.bay(4, 92, 34, 32, 3): b.e(x, y, 1.6 + 2 * a, None, (190, 226, 255, int(f * .85)))
+
+# ---------------------------------------------------------------- NHÂN VẬT
+def _dau_nguoi(b, R, toc, mieng='cuoi', sau=None):      # đầu người, gốc = giữa mặt
+    if sau: sau()
+    [b.e(e * R * .97, R * .08, R * .16, R * .20, b.DA) for e in (-1, 1)]; b.e(0, 0, R, R * .95, b.DA); b.mat(0, R * .06, R, .40, .13, True, mieng)
+
+@_nd('ca_si', 'Cô ca sĩ cổ điển', 'Nhân vật', 1.45, 15, 12, 68, ['#FDA4AF', '#E11D48', '#9F1239'])
+def _v(b):
+    toc = (84, 44, 30); lac = b.s_(2)
+    with b(50, 142, .035 * lac):
+        [b.l([(e * 6, -22), (e * 7, -4)], b.DA, 5.5) for e in (-1, 1)]; [b.c([(e * 3, -6), (e * 11, -6), (e * 15, 0), (e * 3, 0)], b.C2) for e in (-1, 1)]; b.c([(-13, -66), (13, -66), (11, -50), (33 + 2 * lac, -20), (20, -16), (0, -18), (-20, -16), (-33 + 2 * lac, -20), (-11, -50)], b.C2); [b.e(x + lac, y, 2.3, None, b.TR) for x, y in ((-20, -26), (-8, -24), (5, -26), (18, -24), (-12, -36), (1, -36), (12, -36), (-4, -46), (6, -47))]; b.r(-12, -53, 12, -48, 2, b.TR)
+        b.cl([(-13, -63), (-24, -54), (-20 - 3 * lac, -42)], b.DA, 6)
+        with b(0, -88, .04 * b.s_(1)):
+            def sau(): b.c([(-30, -4), (-27, -26), (0, -35), (27, -26), (30, -4), (34, 14), (26, 22), (18, 12), (-18, 12), (-26, 22), (-34, 14)], toc)
+            _dau_nguoi(b, 23, toc, 'ha', sau); b.c([(-25, 2), (-25, -18), (0, -29), (25, -18), (25, 2), (18, -10), (4, -16), (-8, -8)], toc); b.c([(14, -22), (26, -32), (28, -18)], b.C2); b.c([(14, -22), (4, -33), (10, -15)], b.C2); b.e(14, -22, 3, None, b.C3)
+        b.cl([(13, -62), (25, -62), (16, -74 + lac)], b.DA, 6); b.l([(15, -70 + lac), (9, -79 + lac)], (50, 54, 66), 3.4); b.e(8, -80.5 + lac, 4.4, None, (176, 186, 204)); b.l([(5, -81 + lac), (10, -77.6 + lac)], (110, 120, 140), .9)
+    for q, x, y, f, a in b.bay(4, 89, 66, 50, 3): b.not_nhac(x, y, 14, b.M(b.C1, f), q % 2 == 0, .2 * math.sin(a * 6))
+
+@_nd('cao_boi', 'Cao bồi đàn guitar', 'Nhân vật', 1.34, 17, 88, 70, ['#F0B36B', '#2F6DB5', '#7A4A24'])
+def _v(b):
+    lac = b.s_(2); nau = b.C3
+    with b(48, 131, .03 * lac):
+        [b.r(e * 11 - 8, -38, e * 11 + 8, -8, 4, (52, 72, 116)) for e in (-1, 1)]; [b.c([(e * 11 - 8, -13), (e * 11 + 8, -13), (e * 11 + 8 + 5 * (e > 0), 0), (e * 11 - 8 - 5 * (e < 0), 0)], nau) for e in (-1, 1)]; b.c([(-21, -72), (21, -72), (22, -34), (-22, -34)], b.C2); b.r(-22, -39, 22, -34, 1, (60, 36, 20)); b.r(-4, -40, 4, -33, 1, _VA); b.c([(-12, -73), (12, -73), (0, -60)], (220, 50, 50))
+        b.cl([(-20, -66), (-30, -54), (-18, -46)], b.pha(b.C2, (0, 0, 0), .15), 11)
+        with b(0, -46, -.42 + .02 * lac): b.e(-9, 0, 15, 14, nau); b.e(8, -1, 12, 11, nau); b.e(-9, 0, 13.4, 12.4, b.C1); b.e(8, -1, 10.4, 9.4, b.C1); b.r(16, -3.6, 52, 1.8, 1, nau); b.r(50, -5, 60, 3, 1.6, (60, 36, 20)); b.e(2, -1, 5, None, (50, 28, 16)); b.r(-17, -4, -14.6, 4, .6, nau); [b.l([(-15.6, -2 + q * 1.3), (54, -2 + q * 1.1)], (245, 238, 220), .35) for q in range(4)]
+        with b(-12, -47, .28 * b.s_(8)): b.l([(-6, -2), (5, 2)], b.DA, 6.5)
+        b.cl([(20, -66), (32, -62), (32, -62)], b.C2, 11); b.e(33, -61, 5, None, b.DA)
+        with b(0, -93, .07 * lac): _dau_nguoi(b, 21, nau); [b.cl([(0, 10), (e * 6, 9), (e * 11, 12)], nau, 3) for e in (-1, 1)]; b.e(0, -13, 39, 7, b.pha(nau, (0, 0, 0), .25)); b.c([(-38, -18), (-22, -11), (0, -9), (22, -11), (38, -18), (30, -7), (0, -4), (-30, -7)], b.C1); b.c([(-20, -12), (-17, -33), (-7, -36), (0, -31), (7, -36), (17, -33), (20, -12), (0, -9)], b.C1); b.c([(-20, -16), (0, -12), (20, -16), (20, -11), (0, -8), (-20, -11)], nau)
+    for q, x, y, f, a in b.bay(4, 92, 56, 46, 2.5): b.not_nhac(x, y, 10, b.M(_VA, f), q % 2 == 1, .2 * math.sin(a * 6))
+
+@_nd('khieu_vu', 'Đôi tình nhân khiêu vũ', 'Nhân vật', 1.18, 18, 50, 74, ['#FECDD3', '#E11D48', '#1F2937'], .1)
+def _v(b):
+    g = .07 * b.s_(1); w = b.s_(1, .15)
+    b.e(50, 113, 32, 4, (20, 20, 30, 70))
+    with b(50, 112, g):
+        b.l([(-13, -42), (-15, 0)], b.C3, 9); b.l([(-9, -42), (-4, -1)], b.C3, 9); b.c([(-20, -1), (-10, -4), (-9, 1), (-20, 1)], (14, 18, 26)); b.c([(-22, -82), (-4, -82), (-4, -40), (-20, -40)], b.C3); b.l([(13, -24), (12, -2)], b.DA, 4.4); b.l([(18, -24), (21, -3)], b.DA, 4.4); b.c([(8, -2), (14, -5), (15, 0), (8, 0)], b.C2); b.c([(18, -2), (24, -5), (25, 0), (18, 0)], b.C2)
+        b.c([(5, -76), (17, -76), (16, -56), (40 + 6 * w, -20), (24, -15), (6, -16), (-4 + 2 * w, -20), (5, -56)], b.C2); b.c([(12, -54), (34 + 6 * w, -21), (26, -18)], b.pha(b.C2, b.C1, .4)); b.cl([(15, -73), (6, -64), (-8, -74)], b.DA, 5); b.cl([(-8, -76), (2, -64), (15, -58)], b.C3, 7); b.e(15, -57, 3.2, None, b.DA); b.cl([(-18, -78), (-32, -82), (-38, -94)], b.C3, 6.5); b.cl([(14, -75), (-10, -92), (-37, -96)], b.DA, 4.2) if False else None
+        with b(-13, -95, .10): b.e(0, 0, 12, 12.4, b.DA); b.c([(-13, 2), (-13, -10), (0, -16), (12, -10), (10, -4), (-4, -6), (-9, 4)], (58, 38, 28)); b.a(5, -1, 2, 1.6, 190, 350, b.DEN, 1.2); b.a(4, 4, 3, 2.4, 10, 130, b.DEN, 1.1)
+        with b(13, -89, -.10): b.c([(-2, -14), (12, -11), (16, 6), (20 + 2 * w, 22), (10, 24), (4, 8)], (120, 66, 34)); b.e(0, 0, 11.4, 11.6, b.DA); b.c([(-10, -6), (-2, -14), (11, -10), (13, 6), (7, -3)], (120, 66, 34)); b.a(-5, -1, 2, 1.6, 190, 350, b.DEN, 1.2); b.a(-4, 4, 3, 2.2, 40, 170, (200, 40, 60), 1.3); b.e(-7, 3.4, 2.2, 1.5, b.HG); b.e(8, -9, 3.4, None, b.C2)
+    for q, x, y, f, a in b.bay(4, 50, 30, 28, 30): b.tim(x, y, 9, b.M(b.C2, f))
+
+@_nd('thien_than', 'Thiên thần nhỏ', 'Nhân vật', 1.05, 15, 88, 24, ['#FFFFFF', '#DDEBFF', '#F5B942'], .5)
+def _v(b):
+    with b(50, 52 + 3 * b.s_(1)):
+        for e in (-1, 1):
+            with b(e * 12, 8, 0, 1, e * (1 - .18 * max(0, b.s_(4)))): b.c([(0, 0), (12, -22), (30, -26), (36, -16), (30, -10), (34, -3), (25, 1), (26, 8), (12, 10)], b.C2); b.c([(2, 0), (12, -17), (27, -21), (31, -15), (18, -6), (14, 4)], b.TR)
+        b.c([(-10, 12), (10, 12), (21, 44), (8, 47), (0, 44), (-8, 47), (-21, 44)], b.TR); b.c([(-10, 14), (-21, 44), (-9, 46), (-5, 22)], b.C2); b.l([(-8, 24), (0, 20), (8, 24)], b.DA, 5)
+        b.e(0, -6, 20, 19, b.DA); [b.e(x, y, 6.6, None, (250, 206, 110)) for x, y in ((-18, -12), (-12, -20), (-3, -24), (7, -23), (15, -17), (19, -9))]; b.mat(0, -3, 20, .42, .13); b.np and b.a(0, -33 + .8 * b.s_(2), 13, 4.4, 0, 359, b.C3, 2.6)
+    b.lap(14, 18, 8, 0); b.lap(88, 80, 7, .5); b.lap(12, 84, 6, .75)
+
+# ---------------------------------------------------------------- XE & DU LỊCH
+def _banh(b, x, y, R, f=(226, 232, 240)):
+    b.e(x, y, R, None, (28, 28, 34)); b.e(x, y, R * .66, None, (250, 250, 245)); b.e(x, y, R * .52, None, (120, 128, 142))
+    with b(x, y, b.u * 6.2832 * 4): [b.l([(0, 0), (R * .48 * math.cos(q * 1.2566), R * .48 * math.sin(q * 1.2566))], f, R * .12) for q in range(5)]
+    b.e(x, y, R * .16, None, f)
+@_nd('xe_co', 'Xe hơi cổ', 'Xe & Du lịch', .50, 24, 16, 88, ['#A5F3E4', '#2BB5A0', '#12695D'])
+def _v(b):
+    with b(2.5, 1, 0, .95):
+        with b(0, .5 * b.s_(6)): b.c([(26, 22), (36, 7), (60, 6), (72, 21)], b.C3); b.c([(30, 21), (38, 9.5), (48, 9.3), (48, 21)], (214, 238, 250)); b.c([(51, 21), (51, 9.2), (59, 9.4), (68, 21)], (214, 238, 250)); b.c([(3, 24), (20, 20), (74, 20), (93, 23), (97, 31), (95, 38), (5, 38), (2, 30)], b.C2); b.c([(5, 27), (22, 24.5), (72, 24.5), (88, 27), (72, 29), (22, 29)], b.C1); b.r(0, 34, 12, 38, 2, (214, 222, 232)); b.r(88, 34, 100, 38, 2, (214, 222, 232)); b.e(93, 28, 3, 3.4, (255, 240, 170)); b.r(2, 26, 5, 31, 1, (230, 50, 50)); b.l([(49.5, 21), (49.5, 36)], b.C3, .6); b.r(53, 28, 58, 29.4, .6, b.TR)
+        _banh(b, 23, 39, 8.6); _banh(b, 76, 39, 8.6); [b.e(x, y, 1.4 + 2 * a, None, (235, 235, 240, int(f * .6))) for q, x, y, f, a in ((q, 1 - 6 * a + 2, 36 - 5 * a, 255 * (1 - a), a) for q in range(3) for a in [(b.u * 2 + q / 3.0) % 1])]
+
+@_nd('xe_van', 'Xe van Hippie hoa', 'Xe & Du lịch', .71, 22, 16, 86, ['#FFF7E6', '#F2784B', '#B8431F'])
+def _v(b):
+    with b(0, 4.5):
+        with b(0, .6 * b.s_(6)):
+            b.r(4, 8, 96, 54, 11, b.C2); b.r(4, 8, 96, 32, 11, b.C1); b.r(4, 24, 96, 32, 0, b.C1); b.r(4, 31, 96, 33.4, 0, b.C3); [b.r(x, 13, x + w, 26, 2.4, (190, 226, 244)) for x, w in ((9, 16), (28, 16), (47, 16), (67, 24))]; [b.l([(x + 3, 24), (x + 9, 15)], b.TR, 1.6) for x in (9, 28, 47, 69)]; b.r(2, 50, 98, 55, 2.4, (214, 222, 232)); b.e(91, 41, 4, None, (255, 240, 170)); b.r(18, 4.5, 78, 7, 1, (140, 90, 50)); b.r(24, -2, 40, 5, 1.4, (190, 120, 60)); b.r(44, 0, 64, 5, 1.4, (70, 140, 190))
+            for x, y, R, m in ((16, 42, 5, (255, 214, 80)), (50, 43, 6.4, b.TR), (72, 42, 4.6, (255, 150, 190))): [b.e(x + R * .62 * math.cos(q * 1.2566 + b.u * 1.2566), y + R * .62 * math.sin(q * 1.2566 + b.u * 1.2566), R * .46, None, m) for q in range(5)]; b.e(x, y, R * .34, None, (250, 160, 40))
+        _banh(b, 24, 55, 9.4); _banh(b, 77, 55, 9.4)
+
+@_nd('xe_may', 'Xe máy Vespa', 'Xe & Du lịch', .86, 18, 14, 84, ['#CFF5EC', '#5CC4B0', '#2A7C6E'])
+def _v(b):
+    with b(0, .5 * b.s_(6)):
+        b.c([(10, 50), (20, 36), (44, 38), (50, 62), (40, 72), (14, 70)], b.C2); b.c([(14, 50), (22, 42), (38, 44), (40, 58), (22, 62)], b.C1); b.r(38, 64, 70, 70, 2, b.C3); b.c([(64, 70), (70, 66), (78, 26), (72, 22), (62, 40), (60, 62)], b.C2); b.l([(76, 30), (84, 68)], (150, 158, 170), 3.4); b.c([(74, 56), (88, 54), (96, 64), (90, 64), (84, 60), (74, 64)], b.C2); b.c([(66, 14), (82, 14), (84, 24), (74, 30), (66, 24)], b.C2); b.e(82, 20, 5, 5.6, (255, 240, 170)); b.l([(70, 15), (60, 10)], (50, 50, 60), 3.4); b.r(16, 29, 46, 37, 4, (122, 70, 40)); b.r(4, 22, 20, 36, 2, (150, 96, 56)); b.l([(4, 29), (20, 29)], (110, 66, 36), 1.4); b.l([(70, 14), (66, 3)], (150, 158, 170), 1.4); b.e(66, 2.6, 4, 3, (200, 210, 224))
+    _banh(b, 25, 72, 11); _banh(b, 85, 72, 11); [b.tim(x, y, 8, b.M((244, 63, 94), f)) for q, x, y, f, a in b.bay(3, 14, 22, 18, 5)]
+
+@_nd('khinh_khi', 'Khinh khí cầu', 'Xe & Du lịch', 1.32, 15, 86, 34, ['#FDE68A', '#EF4444', '#B45309'])
+def _v(b):
+    with b(50 + 2 * b.s_(1), 50 + 4 * b.s_(1, .25), .04 * b.s_(1)):
+        for q in range(6): x0, x1 = -42 + q * 14, -28 + q * 14; k = lambda x, t: x * math.sin(math.pi * (.10 + .68 * t) ** .85) ** .8 if t > 0 else x * .25; b.p([(k(x0, t), -46 + 86 * t) for t in b.np.linspace(0, 1, 20)] + [(k(x1, t), -46 + 86 * t) for t in b.np.linspace(1, 0, 20)], (b.C2, b.C1, (70, 150, 220))[q % 3])
+        b.c([(-30, -20), (-22, -36), (-18, -36), (-24, -16), (-24, 2), (-29, -4)], b.pha(b.C2, b.TR, .45)) if False else None; [b.l([(e * 18, 38), (e * 9, 57)], (110, 76, 50), 1.2) for e in (-1, 1)]; z = 5 + 2 * b.s_(6); b.c([(-3, 48), (3, 48), (0, 46 - z)], (255, 180, 50)); b.r(-12, 56, 12, 72, 3, (172, 110, 58)); b.r(-13, 55, 13, 59, 1.6, (130, 78, 40)); [b.l([(-11, y), (11, y)], (140, 86, 44), .8) for y in (63, 67)]
+
+@_nd('may_bay', 'Máy bay kéo băng rôn', 'Xe & Du lịch', .20, 60, 50, 12, ['#FFFFFF', '#EF4444', '#1E3A8A'])
+def _v(b):
+    x0 = -30 + 160 * b.u if False else 78 + 1.2 * b.s_(1); y0 = 9 + 1.2 * b.s_(1, .25); y = lambda x: y0 + 1.1 * math.sin(x * .16 - b.u * 12.566) * (1 - x / 80.0)
+    p = [(x, y(x) - 4.4) for x in b.np.linspace(5, 62, 30)]; b.p([(x, q + .6) for x, q in p] + [(x, q + 9.4) for x, q in p[::-1]], (200, 208, 220)); b.p(p + [(x, q + 8.8) for x, q in p[::-1]], b.C1); b.p([(5, y(5) - 4.4), (5, y(5) + 4.4), (1, y(5) + 3.4), (3.4, y(5)), (1, y(5) - 3.4)], b.C2); b.chu('BEST LOVE SONGS OF ALL TIME', 33.5, y(33), 54, 5, b.C3); b.l([(62, y(62)), (70, y0)], (230, 230, 235), .3)
+    with b(x0, y0, .04 * b.s_(1)): b.c([(-9, -1), (-11, -6), (-8.6, -6), (-5, -2)], b.C2); b.c([(-9, -1.6), (0, -3), (9, -2.2), (11, 0), (8, 2.6), (-2, 2.6)], b.C2); b.c([(-2, -3), (1, -5.4), (4, -3)], (180, 220, 245)); b.r(-4, 1.4, 5, 2.8, .7, b.C3); b.e(12.2, 0, .5, 5 * abs(math.cos(b.u * 6.2832 * 10)) + .6, (226, 232, 240)); b.e(11.2, 0, 1, None, _VA); b.e(3, 4.4, 1.2, None, (40, 40, 48)); b.l([(2.4, 2.8), (3, 4)], (90, 90, 100), .5)
+
+@_nd('tau_hoa', 'Tàu hoả hơi nước', 'Xe & Du lịch', .52, 30, 20, 88, ['#FCA5A5', '#B91C1C', '#1F2937'])
+def _v(b):
+    for q in range(6): a = (b.u + q / 6.0) % 1; b.e(79 - 34 * a, 9 - 5 * math.sin(a * 2.6), 2.2 + 3.2 * a, None, (240, 243, 248, int(235 * min(1, (1 - a) * 2, a * 8))))
+    with b(0, .35 * b.s_(8)): b.r(2, 24, 30, 42, 2, b.C2); b.r(0, 21, 32, 25, 1.4, b.C3); [b.r(x, 28, x + 6.5, 35, 1, (255, 232, 150)) for x in (4, 12.5, 21)]; b.l([(30, 41), (38, 41)], b.C3, 2); b.r(37, 14, 56, 42, 1.5, b.C2); b.r(34, 11, 59, 15, 1.6, b.C3); b.r(41, 19, 52, 28, 1, (255, 232, 150)); b.r(54, 22, 90, 40, 8, b.C3); [b.r(x, 22, x + 1.8, 40, 0, _VA) for x in (62, 72, 82)]; b.p([(76, 22), (74.5, 11), (83.5, 11), (82, 22)], b.C3); b.r(73.5, 9.4, 84.5, 12, 1, _VA); b.e(67, 21, 3.4, None, _VA); b.e(90.5, 30, 3.4, 4.4, _VA); b.p([(88, 40), (100, 48), (86, 48)], b.C2); b.r(36, 40, 90, 43.4, 1, b.C2)
+    for x, R in ((8, 4.6), (24, 4.6), (44, 6), (59, 6), (74, 6)): b.e(x, 45.4 + (4.6 - R) * .8, R, None, b.C2); b.e(x, 45.4 + (4.6 - R) * .8, R * .72, None, (60, 66, 78)); a = b.u * 6.2832 * 4; b.l([(x - R * .6 * math.cos(a), 45.4 + (4.6 - R) * .8 - R * .6 * math.sin(a)), (x + R * .6 * math.cos(a), 45.4 + (4.6 - R) * .8 + R * .6 * math.sin(a))], (200, 206, 216), 1)
+    a = b.u * 6.2832 * 4; b.l([(44 + 3 * math.cos(a), 44 + 3 * math.sin(a)), (74 + 3 * math.cos(a), 44 + 3 * math.sin(a))], (214, 220, 230), 1.6)
+
+@_nd('cay_dua', 'Cây dừa & hoàng hôn', 'Xe & Du lịch', 1.0, 18, 86, 72, ['#FDE68A', '#FB7A3C', '#166534'], .1)
+def _v(b):
+    b.e(52, 50, 38, None, b.C2); [b.e(52, 50 - 0, 38 - q * 8, None, b.pha(b.C2, b.C1, q * .24)) for q in (1, 2, 3)]; [b.r(16, y, 88, y + 1.6 + q * .5, .5, (200, 70, 60)) for q, y in enumerate((60, 66, 72, 78))]
+    for e, x0, y0, k in ((1, 40, 92, 1), (-1, 62, 92, .72)):
+        g = .05 * b.s_(1, .2 * e); p = [(x0, y0), (x0 + e * 3 * k, y0 - 24 * k), (x0 - e * 2 * k, y0 - 46 * k), (x0 - e * 8 * k + 30 * g, y0 - 66 * k)]; b.cl(p, (92, 60, 40), 4.6 * k); tx, ty = p[-1]
+        for q, a in enumerate((-2.9, -2.35, -1.75, -1.2, -.65, -.1, .35, 2.8)): L = 27 * k; a += g * 2; m = b.pha(b.C3, (70, 190, 100), (q % 4) / 4.0); b.c([(tx, ty), (tx + L * .5 * math.cos(a), ty + L * .5 * math.sin(a) - 5 * k), (tx + L * math.cos(a), ty + L * math.sin(a) + 7 * k), (tx + L * .55 * math.cos(a), ty + L * .55 * math.sin(a) + 1 * k)], m)
+        [b.e(tx + x * k, ty + 3 * k, 2.4 * k, None, (120, 72, 40)) for x in (-2.4, 2)]
+    b.c([(8, 92), (30, 87), (56, 90), (80, 87), (96, 92), (80, 97), (24, 97)], (250, 214, 150))
+
+# ---------------------------------------------------------------- HOÀI CỔ (thêm)
+@_nd('may_hat_loa', 'Máy hát loa kèn', 'Hoài cổ', 1.10, 16, 12, 76, ['#FFE7A8', '#D69A2D', '#7A4420'], .1)
+def _v(b):
+    k = 1 + .025 * b.s_(4); b.cl([(34, 78), (28, 62), (36, 55), (46, 50)], b.C2, 5)
+    with b(44, 51, -.62, .80 * k): b.c([(-2, -4), (16, -12), (34, -30), (42, -34), (44, 0), (42, 34), (34, 30), (16, 12), (-2, 4)], b.C2); b.e(41, 0, 12, 35, b.pha(b.C2, b.C3, .35)); b.e(42, 0, 9.6, 31, b.C1); b.e(40, 0, 6.5, 22, b.C2); b.e(38, 0, 3.6, 11, b.C3); [b.l([(12, y * .28), (33, y)], b.C1, .9) for y in (-20, -8, 6, 18)]
+    b.e(52, 80, 33, 7, (24, 24, 30)); b.e(52, 79.4, 24, 5, (60, 60, 72)); b.e(52, 79.4, 20, 4.2, (24, 24, 30)); b.e(52, 79.4, 9, 2.1, (200, 50, 50)); a = b.u * 12.566; b.e(52 + 5.6 * math.cos(a), 79.4 + 1.3 * math.sin(a), 1.2, .6, b.C1); b.l([(30, 76), (44, 77)], (214, 220, 230), 2); b.c([(16, 84), (88, 84), (92, 104), (12, 104)], b.C3); b.c([(20, 87), (84, 87), (87, 101), (17, 101)], b.pha(b.C3, b.C2, .30)); b.r(8, 102, 96, 108, 2, b.pha(b.C3, (0, 0, 0), .25)); b.sao(52, 94, 5, b.C2)
+    for q, x, y, f, a in b.bay(4, 91, 60, 40, 3): b.not_nhac(x, y, 11, b.M(b.C1, f), q % 2 == 0)
+
+@_nd('tivi_co', 'Tivi cổ chân gỗ', 'Hoài cổ', 1.0, 16, 12, 78, ['#FFF3D6', '#A8632E', '#5F3416'])
+def _v(b):
+    [b.l([(50, 24), (50 + e * 22, 4 + b.s_(1, .3 * e))], (170, 178, 190), 1.6) for e in (-1, 1)]; [b.e(50 + e * 22, 4 + b.s_(1, .3 * e), 2.2, None, (214, 220, 230)) for e in (-1, 1)]; [b.l([(50 + e * 24, 80), (50 + e * 30, 97)], b.C3, 4) for e in (-1, 1)]; b.r(6, 22, 94, 84, 8, b.C3); b.r(8, 24, 92, 82, 7, b.C2); b.r(13, 29, 70, 77, 9, (40, 34, 34)); n = int(b.u * 4) % 4; ms = ((90, 190, 220), (250, 170, 90), (150, 130, 220), (240, 120, 150)); b.r(16, 32, 67, 74, 8, ms[n])
+    (b.tim(41.5, 53, 24 * (1 + .08 * b.s_(8)), b.TR) if n in (1, 3) else b.not_nhac(41.5, 53, 28, b.TR, True, .1 * b.s_(8)))
+    y = 34 + 38 * ((b.u * 2) % 1); b.r(17, y, 66, y + 1, .4, b.pha(ms[n], b.TR, .5)); b.cl([(20, 46), (21, 38), (28, 35)], b.pha(ms[n], b.TR, .7), 1.6); [(b.e(81, yy, 5, None, b.C3), b.e(81, yy, 3.8, None, b.C1), b.l([(81, yy), (81 + 3 * math.cos(g), yy + 3 * math.sin(g))], b.C3, 1)) for yy, g in ((36, -1.2), (50, .6))]; [b.l([(76, yy), (86, yy)], b.C3, 1.1) for yy in (60, 64, 68, 72)]
+
+@_nd('radio_co', 'Radio gỗ xưa', 'Hoài cổ', .72, 17, 12, 84, ['#FFE9B8', '#A45A2A', '#55290F'], .1)
+def _v(b):
+    b.l([(80, 10), (92, -4 + 4)], (180, 188, 200), 1.4); b.r(4, 10, 96, 66, 12, b.C3); b.r(6, 12, 94, 64, 11, b.C2); b.r(10, 16, 56, 60, 6, b.pha(b.C2, b.C3, .7)); k = .5 * b.s_(4); [b.l([(13, y), (53, y)], b.pha(b.C2, b.C1, .55), 1.5 + k * .4) for y in range(21, 58, 5)]; b.e(33, 38, 8, None, b.C3); b.e(33, 38, 6.4 + k, None, b.C1); b.r(60, 18, 90, 34, 3, b.C1); [b.l([(63 + q * 4, 21), (63 + q * 4, 25 if q % 2 else 27)], b.C3, .8) for q in range(7)]; x = 75 + 11 * b.s_(1); b.l([(x, 20), (x, 32)], (220, 40, 40), 1.2); b.chu('FM  OLDIES', 75, 30, 22, 4, b.C3)
+    [(b.e(x, 48, 7.4, None, b.C3), b.e(x, 48, 5.8, None, (222, 180, 110)), b.l([(x, 48), (x + 5 * math.cos(g), 48 + 5 * math.sin(g))], b.C3, 1.4)) for x, g in ((67, -1.57 + .8 * b.s_(1)), (84, -.6))]; [b.r(50 + e * 32 - 5, 65, 50 + e * 32 + 5, 70, 1, b.C3) for e in (-1, 1)]
+
+@_nd('dien_thoai', 'Điện thoại quay số', 'Hoài cổ', .86, 14, 12, 82, ['#FFF7ED', '#D6392F', '#8B1D18'])
+def _v(b):
+    r = .10 * math.sin(b.u * 6.2832 * 12) * (1 if (b.u * 2) % 1 < .45 else 0)
+    b.c([(26, 40), (74, 40), (90, 78), (10, 78)], b.C3); b.c([(28, 38), (72, 38), (87, 74), (13, 74)], b.C2); b.r(10, 73, 90, 81, 3, b.C3); b.e(50, 57, 17, 15.6, b.C1); [b.e(50 + 11.4 * math.cos(q * .5585 - 1), 57 + 10.4 * math.sin(q * .5585 - 1), 2.2, None, b.C3) for q in range(10)]; b.e(50, 57, 6, 5.6, b.C2); [b.r(50 + e * 18 - 3.4, 28, 50 + e * 18 + 3.4, 41, 1.4, b.C3) for e in (-1, 1)]
+    with b(50, 25 - abs(r) * 24, r): b.c([(-44, 4), (-36, -10), (0, -14), (36, -10), (44, 4), (38, 12), (24, 11), (20, 0), (0, -3), (-20, 0), (-24, 11), (-38, 12)], b.C3); b.c([(-41, 3), (-34, -8), (0, -12), (34, -8), (41, 3), (36, 8), (27, 7), (21, -4), (0, -6), (-21, -4), (-27, 7), (-36, 8)], b.C2); b.cl([(-30, -6), (-10, -10), (12, -10)], b.pha(b.C2, b.TR, .5), 1.8)
+    if abs(r) > .02 or (b.u * 2) % 1 < .45: [b.a(50, 24, 46 + q * 5, 22 + q * 5, a0, a0 + 26, b.C1, 1.6) for q in (0,) for a0 in (212, 302)]
+
+@_nd('dong_ho_cat', 'Đồng hồ cát', 'Hoài cổ', 1.45, 10, 10, 74, ['#FDE7B0', '#E0A544', '#7A4420'], .1)
+def _v(b):
+    z = max(0, (b.u - .88) / .12); z = z * z * (3 - 2 * z)
+    lat = z >= .5; u_ = 0.0 if lat else b.u      # nằm ngang giữa lúc lật thì coi như cát đã dồn sang bên kia
+    with b(50, 72.5, math.pi * (z - 1 if lat else z), 1 - .22 * math.sin(math.pi * z)), b(-50, -72):
+        b.c([(22, 16), (78, 16), (76, 44), (56, 70), (56, 76), (76, 102), (78, 128), (22, 128), (24, 102), (44, 76), (44, 70), (24, 44)], (214, 232, 244)); b.c([(27, 18), (73, 18), (71, 43), (53, 69), (53, 77), (71, 103), (73, 126), (27, 126), (29, 103), (47, 77), (47, 69), (29, 43)], (238, 247, 252)); t = min(1, u_ / .86); y = 30 + 34 * t ** 1.3; w = 22 * (1 - t ** 2.4 * .9); b.c([(50 - w, y), (50, y + 1), (50 + w, y), (50 + w * .6, 60 + 2 * t), (50, 70), (50 - w * .6, 60 + 2 * t)], b.C2) if t < .96 else None
+        h = 6 + 28 * t; b.c([(28, 126), (30, 126 - h * .4), (50, 126 - h), (70, 126 - h * .4), (72, 126)], b.C2); b.l([(50, 69), (50, 126 - h + 2)], b.C2, 1.8) if t < .96 else None; b.cl([(30, 24), (32, 40), (38, 50)], b.TR, 2.4); [(b.r(12, yy, 88, yy + 12, 4, b.C3), b.r(16, yy + 2, 84, yy + 5, 1.5, b.pha(b.C3, b.C2, .5))) for yy in (6, 126)]; [b.r(x, 16, x + 5, 128, 2, b.pha(b.C3, b.C2, .3)) for x in (14, 81)]
+
+# ---------------------------------------------------------------- MÓN NGON
+@_nd('ruou_vang', 'Cụng ly rượu vang', 'Món ngon', 1.0, 17, 12, 76, ['#FDA4AF', '#9F1239', '#E2E8F0'], .15)
+def _v(b):
+    z = max(0, b.s_(1)) ** 2; g = .16 + .13 * z
+    for e in (-1, 1):
+        with b(50 + e * (25 - 3 * z), 92, -e * g):
+            b.e(0, 0, 13, 3, b.C3); b.l([(0, 0), (0, -30)], b.C3, 2.4); b.c([(-13, -74), (13, -74), (18, -52), (11, -34), (0, -29), (-11, -34), (-18, -52)], (222, 232, 244)); w = 2.4 * b.s_(2, .25 * e); b.c([(-16, -54 + w), (0, -54), (16, -54 - w), (10.5, -36), (0, -31), (-10.5, -36)], b.C2); b.e(0, -54, 15.6, 2.6, b.pha(b.C2, b.C1, .35), -.13 * w / 2.4); b.cl([(-12, -70), (-14.6, -56), (-12, -44)], b.TR, 1.8); b.a(0, -74, 13, 2.4, 0, 359, b.TR, .9)
+    if z > .5: [b.l([(50 + 6 * math.cos(a), 14 + 6 * math.sin(a)), (50 + 12 * math.cos(a), 14 + 12 * math.sin(a))], _VA, 1.6) for a in (-2.6, -2.1, -1.57, -1.0, -.5)]
+    for q, x, y, f, a in b.bay(3, 50, 26, 20, 14): b.tim(x, y, 8, b.M((244, 63, 94), f))
+
+@_nd('champagne', 'Nổ champagne', 'Món ngon', 1.25, 14, 88, 70, ['#FFF1B8', '#1F6B45', '#F5B942'], .3)
+def _v(b):
+    with b(50, 120, .10 + .05 * b.s_(2)):
+        b.r(-17, -62, 17, 0, 6, b.pha(b.C2, (0, 0, 0), .3)); b.r(-16, -62, 15, -1, 6, b.C2); b.c([(-16, -56), (-13, -70), (-6, -80), (6, -80), (13, -70), (16, -56)], b.C2); b.r(-6.4, -96, 6.4, -72, 2, b.C3); b.r(-7.4, -98, 7.4, -93, 2, b.pha(b.C3, b.TR, .4)); b.r(-16, -44, 15, -16, 0, b.C1); b.r(-13, -41, 12, -19, 0, b.TR); b.sao(0, -33, 5.5, b.C3); b.l([(-9, -23), (8, -23)], b.C3, 1.4); b.l([(-11, -56), (-11, -8)], b.pha(b.C2, b.TR, .4), 2) if False else None
+        for q in range(22): a = (b.u * 2 + q / 22.0) % 1; g = -1.57 + (((q * 7) % 11) / 10.0 - .5) * 1.5; r = 30 * a; b.e(r * math.cos(g), -98 + r * math.sin(g) + 26 * a * a, 2.6 * (1 - a * .6), None, b.M(b.C1, 255 * min(1, (1 - a) * 2)))
+    a = b.u; b.r(66 + 12 * a, 16 - 10 * math.sin(a * 3.14), 74 + 12 * a, 24 - 10 * math.sin(a * 3.14), 2, (200, 150, 96, int(255 * min(1, (1 - a) * 4, a * 8)))); b.lap(16, 24, 9, .1); b.lap(86, 44, 8, .6)
+
+@_nd('kem', 'Kem ốc quế', 'Món ngon', 1.5, 10, 88, 72, ['#FFF1F5', '#F9A8C9', '#D98F4A'])
+def _v(b):
+    with b(50, 140, .07 * b.s_(1)):
+        b.p([(-25, -72), (25, -72), (0, 0)], b.C3); [b.l([(e * x, -72), (e * (x + 25) / 2.0, -72 * (x + 25) / 50.0)], b.pha(b.C3, (120, 60, 20), .35), 1.4) for x in (-15, -5, 5, 15) for e in (-1, 1)]; b.e(-13, -82, 18, 17, (150, 94, 60)); b.e(14, -82, 18, 17, (250, 236, 200)); b.e(0, -103, 20, 19, b.C2); b.c([(-28, -76), (28, -76), (24, -68), (16, -62), (8, -69), (0, -61), (-9, -69), (-17, -63), (-25, -69)], b.C1); b.e(-7, -110, 5, 3.6, b.C1, -.6); [b.l([(x, y), (x + 3 * math.cos(x), y + 3 * math.sin(x))], m, 1.8) for x, y, m in ((6, -108, (59, 130, 246)), (-12, -98, _VA), (9, -96, (34, 197, 94)), (1, -116, (239, 68, 68)), (-3, -101, (139, 92, 246)))]; b.e(2, -125, 6.5, None, (220, 30, 50)); b.e(0, -127, 1.8, None, b.TR); b.cl([(3, -130), (6, -138), (12, -139)], (70, 130, 60), 1.5)
+
+@_nd('banh_donut', 'Bánh donut', 'Món ngon', 1, 11, 90, 24, ['#FFF1F5', '#F472B6', '#C98A4B'])
+def _v(b):
+    with b(50, 50, b.u * 6.2832 / 1 * 0 + .18 * b.s_(1), 1 + .03 * b.s_(2)):
+        p = [(math.cos(q * math.pi / 60), math.sin(q * math.pi / 60)) for q in range(121)]; vong = lambda r0, r1, f: b.p([(x * r1(q), y * r1(q)) for q, (x, y) in enumerate(p)] + [(x * r0, y * r0) for x, y in p[::-1]], f); vong(14, lambda q: 43, b.pha(b.C3, (90, 50, 20), .3)); vong(14.6, lambda q: 41.5, b.C3); vong(16, lambda q: 36.5 + 2.4 * math.sin(q * math.pi / 60 * 9), b.C2); b.a(0, 0, 30, 30, 200, 250, b.C1, 3.4); ms = (b.TR, (253, 224, 71), (96, 165, 250), (134, 239, 172))
+        for q in range(22): a, r = q * 2.4, 20 + 13 * ((q * .618) % 1); x, y = r * math.cos(a), r * math.sin(a); b.l([(x, y), (x + 3.4 * math.cos(q), y + 3.4 * math.sin(q))], ms[q % 4], 1.9)
+
+@_nd('bia', 'Cốc bia sủi bọt', 'Món ngon', 1.08, 13, 88, 76, ['#FFFBEB', '#F5A623', '#B8700F'], .1)
+def _v(b):
+    with b(46, 100, .05 * b.s_(1)):
+        b.cl([(26, -58), (42, -56), (42, -26), (26, -22)], (214, 226, 238), 7); b.r(-29, -70, 29, 0, 6, (214, 226, 238)); b.r(-25, -62, 25, -5, 4, b.C2); b.r(-25, -62, -16, -5, 4, b.pha(b.C2, b.C1, .45)); [b.r(x, -54, x + 3, -9, 1.5, b.pha(b.C2, b.C3, .35)) for x in (-6, 5, 16)]
+        for q in range(14): a = (b.u * (1 + q % 2) + q * .618) % 1; b.e(-20 + 40 * ((q * .7549) % 1), -9 - 48 * a, .9 + .9 * ((q * 3) % 4) / 3.0, None, b.C1)
+        [b.e(x, -71 + y + .8 * b.s_(2, x * .02), r, None, b.C1) for x, y, r in ((-24, 2, 8.5), (-12, -4, 10.5), (2, -6, 11.5), (15, -3, 10), (25, 2, 8))]; b.r(-30, -72, 30, -62, 5, b.C1); b.r(-28, -66, -20, -50 + 2 * b.s_(1), 4, b.C1); b.r(8, -66, 15, -54, 3.5, b.C1)
+
+# ---------------------------------------------------------------- THIÊN NHIÊN, HOA, LỄ HỘI (thêm)
+@_nd('bo_tulip', 'Bó hoa tulip', 'Hoa lá', 1.30, 15, 12, 72, ['#FFD6E4', '#F43F7A', '#8B5CF6'])
+def _v(b):
+    for q, (g, L, m) in enumerate(((-.50, 78, b.C3), (.50, 78, (250, 190, 60)), (-.25, 92, b.C2), (.25, 92, b.C3), (0, 100, b.C2), (-.12, 74, (250, 190, 60)), (.14, 76, b.C2))):
+        g += .03 * b.s_(1, q * .13)
+        with b(50, 116, g): b.l([(0, 0), (0, -L + 16)], (70, 160, 90), 2.6); b.c([(0, -L * .35), (9, -L * .60), (6, -L * .78), (1, -L * .5)], (60, 145, 80)); b.c([(-11, -L + 8), (-12, -L - 8), (-5, -L - 3), (0, -L - 12), (5, -L - 3), (12, -L - 8), (11, -L + 8), (0, -L + 18)], m); b.c([(-5, -L + 10), (-6, -L - 2), (0, -L - 11), (6, -L - 2), (5, -L + 10), (0, -L + 17)], b.pha(m, b.TR, .28))
+    b.p([(22, 74), (78, 74), (60, 124), (40, 124)], (252, 240, 224)); b.p([(22, 74), (50, 86), (46, 124), (40, 124)], (240, 222, 200)); b.p([(78, 74), (50, 86), (54, 124), (60, 124)], (232, 210, 186)); [b.c([(50, 100), (50 + e * 16, 92), (50 + e * 17, 107)], b.C2) for e in (-1, 1)]; b.e(50, 100, 3.6, None, b.pha(b.C2, (0, 0, 0), .2))
+
+@_nd('hoa_sen', 'Hoa sen trên nước', 'Hoa lá', .62, 22, 16, 86, ['#FFE9F2', '#F472B6', '#2F8F5B'])
+def _v(b):
+    for q in range(3): a = (b.u + q / 3.0) % 1; b.a(50, 50, 20 + 30 * a, 4 + 7 * a, 0, 359, (190, 226, 255, int(170 * (1 - a))), .8)
+    b.e(26, 50, 22, 6.5, b.pha(b.C3, (0, 0, 0), .2)); b.e(26, 49, 22, 6.2, b.C3); b.e(78, 52, 18, 5.6, b.C3); [b.l([(26, 49), (26 + 19 * math.cos(a), 49 + 5.4 * math.sin(a))], b.pha(b.C3, b.TR, .25), .6) for a in b.np.linspace(0, 5.6, 9)]
+    with b(52, 49 + .7 * b.s_(1), .02 * b.s_(1)):
+        for lop, (n, sp, L, w) in enumerate(((7, 1.35, 34, 8), (6, 1.0, 38, 8.4), (5, .62, 38, 8), (3, .28, 33, 7))):
+            for q in sorted(range(n), key=lambda q: -abs(q - (n - 1) / 2.0)):
+                with b(0, 0, (q / (n - 1.0) * 2 - 1) * sp * (1 + .02 * b.s_(1, .1 * lop))): b.c([(0, 2), (w, -L * .45), (w * .5, -L * .85), (0, -L), (-w * .5, -L * .85), (-w, -L * .45)], b.pha(b.C2, b.C1, .18 * lop)); b.c([(0, 0), (w * .62, -L * .42), (0, -L * .80), (-w * .62, -L * .42)], b.pha(b.C2, b.C1, .35 + .2 * lop))
+        b.e(0, -5, 5, 3, _VA)
+
+@_nd('xuong_rong', 'Xương rồng đội mũ', 'Thiên nhiên', 1.20, 13, 88, 74, ['#FDE68A', '#3FA463', '#C2562E'])
+def _v(b):
+    with b(50, 92, .06 * b.s_(2)): b.cl([(-14, -22), (-32, -24), (-32, -40)], b.C2, 11); b.cl([(14, -30), (31, -32), (31, -48 - 2 * b.s_(2))], b.C2, 11); b.r(-18, -66, 18, 4, 17, b.C2); [b.l([(x, -58), (x, -2)], b.pha(b.C2, (0, 60, 30), .3), 1.2) for x in (-9, 0, 9)]; b.mat(0, -38, 18, .42, .13); b.e(0, -62, 33, 6.4, b.pha(b.C1, (150, 80, 20), .5)); b.c([(-13, -62), (-10, -80), (0, -85), (10, -80), (13, -62)], b.C1); b.r(-13, -69, 13, -64, 1, b.C3); b.cl([(-32, -62), (0, -57.6), (32, -62)], b.C3, 1.6); [b.e(31 + 3 * math.cos(q * 1.2566), -56 - 2 * b.s_(2) + 3 * math.sin(q * 1.2566), 2.2, None, (244, 114, 160)) for q in range(5)]
+    b.c([(26, 92), (74, 92), (68, 118), (32, 118)], b.C3); b.r(22, 88, 78, 97, 2.5, b.pha(b.C3, b.TR, .18)); b.l([(30, 106), (38, 101), (46, 107), (54, 101), (62, 107), (70, 102)], b.C1, 1.6)
+
+@_nd('mua_roi', 'Mưa rơi', 'Thiên nhiên', .5625, 100, 50, 50, ['#E0F2FE', '#BAE6FD', '#93C5FD'])
+def _v(b):
+    R = b.np.random.RandomState(5); x0, p, o = R.rand(150), R.permutation(150) / 150.0, R.rand(150); h = b.h
+    for q in range(150): a = (b.u * (4 + q % 3) + p[q]) % 1; L = h * (.04 + .06 * o[q]); x, y = 108 * x0[q] - 6 * a, -h * .1 + h * 1.2 * a; b.d.line([b.T(x, y), b.T(x - L * .09, y + L)], fill=b.M((b.C1, b.C2, b.C3)[q % 3], 95 + 120 * o[q]), width=max(1, int(b.q * (.09 + .10 * o[q]))))
+
+@_nd('may_mua', 'Mây mưa buồn', 'Thiên nhiên', .95, 14, 88, 22, ['#FFFFFF', '#B8C7DB', '#60A5FA'])
+def _v(b):
+    for q in range(7): a = (b.u * 2 + q * .4) % 1; x = 22 + q * 9.4; y = 56 + 34 * a; b.c([(x, y - 5), (x + 2.6, y + 1.4), (x, y + 4), (x - 2.6, y + 1.4)], b.M(b.C3, 255 * min(1, a * 6, (1 - a) * 4)))
+    with b(1.5 * b.s_(1), 0): [b.e(x, y + 2, r, None, b.C2) for x, y, r in ((26, 42, 17), (44, 30, 22), (64, 34, 19), (78, 44, 14))]; b.r(12, 38, 90, 60, 11, b.C2); [b.e(x, y, r, None, b.pha(b.C2, b.C1, .75)) for x, y, r in ((27, 40, 14.5), (45, 29, 19.5), (63, 34, 16.5), (77, 43, 11.5))]; b.r(15, 38, 87, 55, 8.5, b.pha(b.C2, b.C1, .75)); b.mat(50, 42, 21, .42, .12)
+
+@_nd('song_bien', 'Sóng biển chân video', 'Thiên nhiên', .12, 100, 50, 94, ['#FFFFFF', '#38BDF8', '#0369A1'])
+def _v(b):
+    for k, (f, y0, A, n, v) in enumerate(((b.C3, 3.4, 1.6, 4, 1), (b.pha(b.C3, b.C2, .5), 5.2, 1.3, 5, -1), (b.C2, 7, 1.1, 6, 2))):
+        p = [(x, y0 + A * math.sin(x * .062832 * n - b.u * 6.2832 * v + k)) for x in b.np.linspace(0, 100, 130)]; b.p(p + [(100, 13), (0, 13)], f); b.l(p, b.pha(f, b.C1, .6), .35)
+
+@_nd('bi_ngo', 'Bí ngô Halloween', 'Lễ hội', .98, 14, 12, 82, ['#FFE27A', '#F97316', '#9A3B07'], .25)
+def _v(b):
+    b.cl([(50, 24), (49, 14), (58, 8)], (74, 120, 50), 6); [b.e(50 + x, 56, w, 36, f) for x, w, f in ((-26, 20, b.C3), (26, 20, b.C3), (-25, 18, b.C2), (25, 18, b.C2), (-13, 18, b.C3), (13, 18, b.C3), (-12, 16.4, b.C2), (12, 16.4, b.C2), (0, 15, b.pha(b.C2, b.C1, .22)))]; z = .7 + .3 * b.s_(3) * b.s_(5, .2); f = b.pha(b.C2, b.C1, z)
+    for k, m in ((1.12, (110, 40, 6)), (1, f)):
+        for e in (-1, 1):
+            with b(50 + e * 17, 49, 0, k): b.c([(-e * 9, 3), (e * 10, -10), (e * 9, 6), (0, 8)], m)
+        with b(50, 70, 0, k): b.p([(-28, -8), (-18, -2), (-13, -7), (-7, 0), (0, -5), (7, 0), (13, -7), (18, -2), (28, -8), (20, 8), (12, 12), (7, 7), (0, 14), (-7, 7), (-12, 12), (-20, 8)], m)
+
+@_nd('con_ma', 'Bóng ma dễ thương', 'Lễ hội', 1.15, 12, 88, 26, ['#FFFFFF', '#E6EAF6', '#A78BFA'], .5)
+def _v(b):
+    with b(50 + 3 * b.s_(1, .25), 54 + 4 * b.s_(1), .08 * b.s_(1)):
+        p = [(-30, 38)] + [(-30 + q * 10, 38 + (7 if q % 2 else -2) + 2.4 * math.sin(q * 1.6 + b.u * 12.566)) for q in range(1, 6)] + [(30, 38), (30, 0), (24, -26), (0, -40), (-24, -26), (-30, 0)]; b.c(p, b.C2); b.c([(x * .92 - 1, y * .95 - 1) for x, y in p], b.C1); [b.c([(e * 27, -2), (e * 41, -10 - 4 * b.s_(2)), (e * 42, -3 - 4 * b.s_(2)), (e * 27, 12)], b.C1) for e in (-1, 1)]; b.mat(0, -12, 26, .36, .18, True, ''); b.e(0, 3, 5, 6 + 1.5 * b.s_(2), (60, 40, 70)); b.e(0, 6, 3, 2, (240, 110, 130))
+
+@_nd('den_sao', 'Đèn ông sao Trung thu', 'Lễ hội', 1.15, 14, 88, 24, ['#FFF1A8', '#EF4444', '#FACC15'], .5)
+def _v(b):
+    with b(50, 2, .09 * b.s_(1)):
+        b.l([(0, -4), (0, 12)], (150, 100, 60), 1.6); b.a(0, 50, 39, 39, 0, 359, b.C3, 2.4); [b.sao(39 * math.cos(q * 6.2832 / 20 + b.u * 6.2832 / 20), 50 + 39 * math.sin(q * 6.2832 / 20 + b.u * 6.2832 / 20), 2.6, (b.C2, (34, 197, 94), (59, 130, 246), b.C3)[q % 4]) if False else b.e(39 * math.cos(q * .31416), 50 + 39 * math.sin(q * .31416), 2.2, None, ((244, 114, 182), (74, 222, 128), (96, 165, 250), b.C2)[(q + int(b.u * 8)) % 4]) for q in range(20)]; b.sao(0, 50, 37, b.C3); b.sao(0, 50, 34, b.C2); m = .5 + .3 * b.s_(2)
+        for q in range(5): a = q * 1.2566; b.p([(0, 50), (33 * math.sin(a), 50 - 33 * math.cos(a)), (15 * math.sin(a + .6283), 50 - 15 * math.cos(a + .6283))], b.pha(b.C2, b.C1, .45 * m))
+        b.e(0, 50, 8, None, b.pha(b.C3, b.C1, m)); [b.cl([(e * 3, 88), (e * 4 + 2 * b.s_(1, .2), 98), (e * 5 + 4 * b.s_(1, .25), 108)], b.C3 if e % 2 else b.C2, 1.8) for e in (-2, -1, 0, 1, 2)]
+
+@_nd('chu_birthday', 'Chữ Happy Birthday', 'Lễ hội', .46, 34, 50, 18, ['#FFFFFF', '#EC4899', '#8B5CF6'], .3)
+def _v(b):
+    with b(0, .6 * b.s_(1)): b.chu('HAPPY', 50, 13, 50, 17, b.C1, 1.4, b.C3); b.chu('BIRTHDAY', 50, 32, 88, 19, b.C1, 1.5, b.C2)
+    for e in (-1, 1):
+        for q, m in enumerate((b.C2, _VA, (56, 189, 248))): x, y = 50 + e * (33 + q * 6), 12 + 3 * (q % 2) + b.s_(1, q * .3); b.l([(x, y + 6), (50 + e * 39, 22)], b.TR, .35); b.e(x, y, 4.4, 5.4, m); b.e(x - 1.4, y - 2, 1, 1.5, b.pha(m, b.TR, .7))
+    [b.r(8 + 84 * ((q * .618) % 1), -1 + 47 * ((b.u + q * .7549) % 1), 9.6 + 84 * ((q * .618) % 1), .2 + 47 * ((b.u + q * .7549) % 1), .2, (b.C2, b.C3, _VA, (74, 222, 128))[q % 4]) for q in range(14)]
+
+@_nd('nhan_cuoi', 'Cặp nhẫn cưới', 'Trái tim', .78, 14, 12, 22, ['#FFF6D5', '#F5B942', '#A86A14'], .5)
+def _v(b):
+    for x, y, g in ((36, 48, -.12), (62, 50, .12)): b.a(x, y, 21, 21, 0, 359, b.C3, 6.4); b.a(x, y, 21, 21, 0, 359, b.C2, 5); b.a(x, y, 21, 21, 200, 290, b.C1, 2)
+    b.a(36, 48, 21, 21, -50, 0, b.C3, 6.4); b.a(36, 48, 21, 21, -52, 2, b.C2, 5)
+    with b(36, 22): b.p([(-9, -3), (-5, -9), (5, -9), (9, -3), (0, 8)], (186, 230, 253)); b.p([(-5, -9), (5, -9), (3, -3), (-3, -3)], b.TR); b.p([(-9, -3), (-3, -3), (0, 8)], (125, 200, 245)); b.p([(9, -3), (3, -3), (0, 8)], (224, 244, 255))
+    b.lap(28, 8, 10, 0); b.lap(80, 30, 8, .4); b.lap(50, 68, 7, .7)
+
+@_nd('cupid', 'Tim có cánh', 'Trái tim', .66, 18, 50, 20, ['#FFFFFF', '#F43F5E', '#FDA4AF'], .4)
+def _v(b):
+    v = .16 * b.s_(4)
+    with b(50, 33 + 2 * b.s_(4, .2)):
+        for e in (-1, 1):
+            with b(e * 14, -2, 0, 1, e):
+                with b(0, 0, -v): b.c([(0, 4), (8, -14), (24, -24), (33, -23), (30, -17), (34, -13), (29, -9), (31, -3), (24, -1), (22, 5), (10, 8)], (214, 226, 244)); b.c([(2, 2), (9, -12), (24, -21), (29, -19), (22, -10), (18, -2), (10, 4)], b.C1)
+        b.tim(0, 1.5, 40, b.pha(b.C2, (0, 0, 0), .3)); b.tim(0, 0, 38.5, b.C2); b.tim(-1.5, -1.5, 29, b.pha(b.C2, b.C3, .35)); b.e(-9, -9, 4, 2.8, b.TR, -.6)
+
+# cây thông / tuyết vẽ ở bộ 1 cũng thuộc nhóm Giáng sinh; hoa đào, mai, đèn lồng, pháo hoa thuộc Tết
+for _k in ('cay_thong', 'tuyet'): KIEU_TT[_k]['nhom'] = 'Giáng sinh'
+for _k in ('hoa_mai', 'den_long', 'phao_hoa'): KIEU_TT[_k]['nhom'] = 'Tết & Năm mới'
+for _k, _n in (('ca_phe', 'Món ngon'), ('banh_kem', 'Món ngon'), ('meo', 'Thú cưng'), ('mui_ten', 'Kêu gọi kênh')): KIEU_TT[_k]['nhom'] = _n
+NHOM_TT = ['Tất cả', 'Đang dùng', 'Giáng sinh', 'Tết & Năm mới', 'Kêu gọi kênh', 'Nhân vật', 'Thú cưng', 'Biểu cảm', 'Trái tim', 'Hoa lá', 'Lấp lánh', 'Âm nhạc', 'Hoài cổ', 'Thiên nhiên', 'Xe & Du lịch', 'Món ngon', 'Lễ hội', 'Chữ & biểu tượng']
+
+# =========================================================================
+# NHÃN DÁN TRANG TRÍ - BỘ 3: góc & viền, nhạc cụ, biển chữ, thêm thú, nhân vật, biểu cảm, đồ xưa
+# =========================================================================
+_GV, _NC, _BC = 'Góc & Viền', 'Nhạc cụ', 'Biển chữ'
+_HONG = ['#FFD6E4', '#F43F7A', '#BE185D']
+
+# ---------------------------------------------------------------- GÓC & VIỀN
+@_nd('rem_do', 'Rèm sân khấu đỏ', _GV, .5625, 100, 50, 50, ['#F87171', '#B91C1C', '#5F0F14'])
+def _v(b):
+    h = b.h
+    for e in (-1, 1):
+        for q in range(7):
+            f = lambda t, q=q: (17 - 15 * math.sin(min(1, t / .62) * math.pi * .5) ** 2 * .55 + (2.5 if t > .62 else 0)) * q / 6.0 + .25 * b.s_(1, t + q * .1); ts = b.np.linspace(0, 1, 22); tr_ = [(50 + e * (50 - f(t)), h * t) for t in ts]; ph_ = [(50 + e * (50 - f(t, q + 1)), h * t) for t in ts]
+            if q < 6: b.p(tr_ + ph_[::-1], b.pha(b.C3, b.C2, .35 + .65 * (q % 2)))
+        b.r(50 + e * 50 - 12, h * .60, 50 + e * 50 + 12, h * .635, 1, _VA)
+    for q in range(10): x = q * 10; b.c([(x, -2), (x + 10, -2), (x + 10, 3), (x + 5, 7.4 + .3 * b.s_(1, q * .1)), (x, 3)], b.pha(b.C2, b.C3, .4 * (q % 2))); b.cl([(x, 3.2), (x + 5, 7.6 + .3 * b.s_(1, q * .1)), (x + 10, 3.2)], _VA, .6)
+
+@_nd('vien_piano', 'Phím đàn chân video', _GV, .10, 100, 50, 95, ['#FFFFFF', '#F472B6', '#1E1E28'])
+def _v(b):
+    b.r(0, 0, 100, 10, 0, b.C3); n = 42; w = 100.0 / n; on = {int((b.u * 16 + q * 5.3) % 16 * n / 16.0 + q * 3) % n: 1 - (b.u * 16 + q * 5.3) % 1 for q in range(4)}
+    for q in range(n): b.r(q * w + .08, .7, (q + 1) * w - .08, 9.8, .4, b.pha(b.C1, b.C2, on.get(q, 0)))
+    for q in range(n):
+        if q % 7 in (0, 1, 3, 4, 5): b.r((q + 1) * w - w * .3, .6, (q + 1) * w + w * .3, 6, .3, b.C3)
+
+@_nd('vien_phim', 'Cuộn phim chạy', _GV, .09, 100, 50, 5, ['#FFF1D6', '#E7A74A', '#17171D'])
+def _v(b):
+    b.r(0, 0, 100, 9, 0, b.C3); k = b.u * 25
+    for q in range(-1, 5): x = q * 25 - k + 25; [b.r(x + i * 12.5 + .5, 2, x + i * 12.5 + 12, 7, .5, ((214, 120, 70), (90, 140, 150))[i]) for i in (0, 1)]; b.not_nhac(x + 6.2, 4.5, 3.4, b.C1, True); b.tim(x + 18.7, 4.5, 3, b.C1)
+    for q in range(-1, 42): x = q * 2.5 - (k % 2.5) + .6; b.r(x, .5, x + 1.2, 1.4, .25, b.C1); b.r(x, 7.6, x + 1.2, 8.5, .25, b.C1)
+
+@_nd('vien_bang', 'Băng tuyết mái hiên', _GV, .12, 100, 50, 6, ['#FFFFFF', '#CFE9FB', '#93C9EE'])
+def _v(b):
+    for q in range(46): x = q * 2.2 + .6; L = 2.5 + 6.5 * ((q * .618) % 1) ** 1.4; b.p([(x - .9, 2), (x + .9, 2), (x + .1, 3 + L)], b.pha(b.C3, b.C2, (q % 3) / 2.0)); b.l([(x - .3, 2.6), (x - .05, 2 + L * .7)], b.C1, .22)
+    b.c([(-3, -3), (103, -3), (103, 3)] + [(100 - q * 5, 3.4 + 1.1 * math.sin(q * 2.1)) for q in range(21)] + [(-3, 3)], b.C1)
+    for q in range(6): b.lap(8 + q * 17, 5 + 2 * (q % 2), 2.4, q / 6.0)
+
+@_nd('vien_tim', 'Viền tim chân video', _GV, .10, 100, 50, 94, _HONG, .3)
+def _v(b):
+    for q in range(25): z = 1 + .12 * b.s_(2, q / 5.0); b.tim(2 + q * 4, 5.2 + .7 * b.s_(1, q / 12.5), (4.6 if q % 2 else 3.2) * z, b.pha(b.C2, b.C1, (q % 3) * .33)); b.e(1.1 + q * 4, 4.4 + .7 * b.s_(1, q / 12.5), .35, None, b.TR)
+
+@_nd('day_co', 'Dây cờ tam giác', _GV, .14, 96, 50, 6, ['#FDE68A', '#F472B6', '#38BDF8'])
+def _v(b):
+    f = lambda x: 1 + 7 * 4 * ((x / 50.0) % 1) * (1 - (x / 50.0) % 1) * .62; b.l([(x, f(x)) for x in b.np.linspace(0, 99.9, 100)], (240, 232, 220), .35); ms = (b.C1, b.C2, b.C3, (134, 239, 172), (251, 146, 60))
+    for q in range(18):
+        x = 2.8 + q * 5.55
+        with b(x, f(x), .10 * b.s_(1, q * .13)): b.p([(-2.2, 0), (2.2, 0), (0, 5)], ms[q % 5]); b.e(0, 1.7, .6, None, b.TR)
+
+@_nd('day_sao', 'Rèm sao lấp lánh', _GV, .30, 100, 50, 15, ['#FFFFFF', '#FDE68A', '#F5B942'], 1.0)
+def _v(b):
+    for q in range(22):
+        x = 2.3 + q * 4.55; L = 5 + 21 * ((q * .618) % 1)
+        with b(x, 0, .02 * b.s_(1, q * .17)): b.l([(0, 0), (0, L)], b.M(b.C3, 190), .12); n = int(L // 7); [b.e(0, 4 + i * 7, .5 + .25 * b.s_(2, i * .3 + q * .1), None, b.C1) for i in range(n)]; b.sao(0, L, 1.9 * (1 + .22 * b.s_(1, q * .37)), b.pha(b.C2, b.C1, .5 + .5 * b.s_(1, q * .37)))
+
+@_nd('vien_co', 'Bãi cỏ hoa dại', _GV, .12, 100, 50, 94, ['#FDE68A', '#4CAF50', '#1B5E20'])
+def _v(b):
+    for q in range(150): x = (q * .6767) % 100; L = 4 + 5.5 * ((q * .618) % 1); g = .9 * b.s_(1, x * .02) + 2 * math.sin(q * 1.7); b.c([(x - .55, 12.6), (x + g * .4, 12 - L * .6), (x + g, 12 - L), (x + .55, 12.6)], b.pha(b.C3, b.C2, (q * .37) % 1))
+    for q in range(15): x = 3 + q * 6.7; y = 5.2 + 2.2 * math.sin(q * 2.3); g = .9 * b.s_(1, x * .02); m = (b.C1, (244, 114, 182), b.TR, (147, 197, 253))[q % 4]; b.l([(x, 12), (x + g, y)], b.C3, .35); [b.e(x + g + .95 * math.cos(i * 1.2566), y + .95 * math.sin(i * 1.2566), .72, None, m) for i in range(5)]; b.e(x + g, y, .6, None, (245, 158, 11))
+
+@_nd('goc_tim', 'Góc trái tim', _GV, 1, 18, 10, 17, _HONG, .3)
+def _v(b):
+    ds = [(x * 13.5 + 5 + (6 if y % 2 else 0), y * 12 + 5) for y in range(7) for x in range(7) if x + y < 6.4]
+    for q, (x, y) in enumerate(ds): r = math.hypot(x, y); x += 2.6 * math.sin(q * 2.4); y += 2.6 * math.cos(q * 1.7); k = (17 - r * .135) * (1 + .12 * b.s_(1 + q % 2, q * .23)); b.tim(x, y + 1, k, b.C3, math.sin(q) * .4); b.tim(x, y, k * .94, b.pha(b.C2, b.C1, (q % 4) / 4.0), math.sin(q) * .4)
+
+@_nd('goc_bong', 'Góc bóng bay tiệc', _GV, 1.1, 20, 11, 22, ['#FBCFE8', '#C084FC', '#F5B942'])
+def _v(b):
+    for q, (x, y, r, m) in enumerate(((12, 12, 17, b.C2), (44, 10, 14, b.C1), (74, 8, 12, b.C3), (14, 46, 15, b.C3), (38, 36, 13, b.C2), (12, 78, 12, b.C1), (62, 26, 9, b.C1), (26, 64, 8, b.C2), (92, 12, 7, b.C2), (10, 99, 8, b.C3))): y += 1.2 * b.s_(1, q * .17); b.e(x, y, r, r * 1.08, b.pha(m, (0, 0, 0), .2)); b.e(x - r * .05, y - r * .05, r * .92, r, m); b.e(x - r * .4, y - r * .45, r * .18, r * .28, b.pha(m, b.TR, .75), .6)
+
+@_nd('den_chieu', 'Đèn sân khấu quét', _GV, .5625, 100, 50, 50, ['#FDF4C8', '#F472B6', '#60A5FA'])
+def _v(b):
+    for q, (x, m) in enumerate(((8, b.C2), (36, b.C1), (64, b.C3), (92, b.C2))):
+        with b(x, -1, .38 * b.s_(1, q * .25)): [b.p([(-1.4, 0), (1.4, 0), (w, 60), (-w, 60)], b.M(m, 26)) for w in (14, 9.5, 5)]; b.r(-2.2, -2, 2.2, 3.2, .8, (40, 42, 54)); b.e(0, 3.2, 2, .8, m)
+
+@_nd('khung_vang', 'Khung viền vàng cổ', _GV, .5625, 100, 50, 50, ['#FFF1B8', '#E0AC3F', '#8A6116'])
+def _v(b):
+    h = b.h
+    for m, f, w in ((1.6, b.C2, .45), (2.8, b.C1, .16)): b.l([(m + 4, m), (100 - m - 4, m)], f, w); b.l([(m + 4, h - m), (100 - m - 4, h - m)], f, w); b.l([(m, m + 4), (m, h - m - 4)], f, w); b.l([(100 - m, m + 4), (100 - m, h - m - 4)], f, w)
+    for kx, ky in ((1, 1), (-1, 1), (1, -1), (-1, -1)):
+        F = lambda ds: [((x if kx > 0 else 100 - x), (y if ky > 0 else h - y)) for x, y in ds]; b.cl(F([(1.6, 9), (1.8, 5.4), (4.6, 4.6), (5.4, 1.8), (9, 1.6)]), b.C2, .5); b.cl(F([(3, 12), (6, 9), (5.2, 6.4), (3.6, 7.6)]), b.C2, .35); b.cl(F([(12, 3), (9, 6), (6.4, 5.2), (7.6, 3.6)]), b.C2, .35); [b.e(*F([(x, y)])[0], r, None, b.C1) for x, y, r in ((3, 3, .75), (6.6, 6.6, .5))]
+    z = b.u * 2 % 1; b.lap(4 + 92 * z, 1.6, 2.2, .0); b.lap(96 - 92 * z, h - 1.6, 2.2, .5)
+
+# ---------------------------------------------------------------- NHẠC CỤ
+def _not3(b, x, y, m, cao=30, k=13):
+    for q, X, Y, f, a in b.bay(3, x, y, cao, 4): b.not_nhac(X, Y, k, b.M(m, f), q % 2 == 0, .2 * math.sin(a * 6))
+
+@_nd('piano', 'Đại dương cầm', _NC, .92, 20, 14, 78, ['#FDE68A', '#23242E', '#0E0F15'])
+def _v(b):
+    b.c([(16, 42), (20, 14), (40, 4), (64, 10), (84, 22), (88, 40)], b.C3); b.c([(19, 41), (23, 17), (41, 7), (63, 13), (81, 24), (85, 40)], b.pha(b.C2, (180, 110, 60), .35)); b.l([(58, 42), (66, 20)], (200, 160, 80), 1.4); b.c([(8, 42), (50, 38), (92, 42), (94, 54), (50, 58), (6, 54)], b.C2); b.r(6, 46, 94, 56, 3, b.C2); b.r(10, 53, 90, 60, 1, b.TR); on = int(b.u * 12) * 5 % 20
+    [b.r(10 + q * 4, 53, 13.7 + q * 4, 60, .6, b.C1 if q == on or q == (on + 7) % 20 else (244, 244, 248)) for q in range(20)]; [b.r(12.8 + q * 4, 53, 15 + q * 4, 57, .3, b.C3) for q in range(19) if q % 7 not in (2, 6)]; b.r(6, 60, 94, 64, 1.5, b.C3); [b.p([(x - 2.6, 64), (x + 2.6, 64), (x + 1.4, 86), (x - 1.4, 86)], b.C2) for x in (14, 50, 86)]; [b.e(x, 87, 2.4, None, _VA) for x in (14, 50, 86)]; b.cl([(24, 50), (50, 48), (76, 50)], (90, 94, 112), .9); _not3(b, 86, 24, b.C1, 20, 11)
+
+@_nd('violin', 'Đàn violin', _NC, 1.5, 13, 88, 70, ['#E9A15B', '#B4602A', '#5A2A10'])
+def _v(b):
+    with b(46, 84, .28 + .03 * b.s_(1)):
+        for k, f in ((1.06, b.C3), (1, b.C2)): b.c([(0, -24 * k), (16 * k, -22 * k), (19 * k, -10 * k), (11 * k, 3), (13 * k, 12), (24 * k, 24 * k), (20 * k, 44 * k), (0, 50 * k), (-20 * k, 44 * k), (-24 * k, 24 * k), (-13 * k, 12), (-11 * k, 3), (-19 * k, -10 * k), (-16 * k, -22 * k)], f)
+        b.c([(-12, 24), (-6, 14), (4, 10), (10, 26), (4, 40), (-10, 38)], b.pha(b.C2, b.C1, .4)); b.r(-3, -62, 3, 14, 1, b.C3); b.cl([(0, -62), (5, -68), (1, -73), (-4, -69)], b.C3, 4); [b.l([(e * 3, y), (e * 8, y)], b.C3, 2.4) for e, y in ((1, -63), (-1, -59), (1, -55), (-1, -51))]; b.p([(-4, 34), (4, 34), (2.6, 49), (-2.6, 49)], b.C3); b.r(-7, 24, 7, 26.6, 1, (240, 214, 170)); [b.cl([(e * 8, 12), (e * 11, 18), (e * 8, 24), (e * 11, 30)], b.C3, 1.4) for e in (-1, 1)]; [b.l([(-1.8 + q * 1.2, -60), (-2.1 + q * 1.4, 36)], b.TR, .35) for q in range(4)]
+    with b(52 + 9 * b.s_(2), 92, -1.05): b.l([(-50, 0), (46, 0)], b.C3, 1.8); b.l([(-46, 2.6), (44, 2.6)], b.TR, 1); b.r(40, -1.6, 48, 4, 1, (30, 24, 24))
+    _not3(b, 84, 46, b.C1, 34, 14)
+
+@_nd('saxophone', 'Kèn saxophone', _NC, 1.35, 13, 12, 72, ['#FFF1B8', '#F0B43C', '#A86A14'], .2)
+def _v(b):
+    with b(48, 74, .08 * b.s_(1)):
+        b.cl([(-30, -46), (-22, -54), (-10, -52), (-8, -40), (-6, 10), (0, 36), (16, 40), (26, 26), (26, 8)], b.C3, 13); b.cl([(-30, -46), (-22, -54), (-10, -52), (-8, -40), (-6, 10), (0, 36), (16, 40), (26, 26), (26, 8)], b.C2, 10.5); b.c([(19, 12), (33, 12), (44, -10), (28, -14), (12, -10)], b.C2); b.e(28, -11, 16.6, 5.4, b.C3); b.e(28, -11, 13.4, 3.6, (90, 54, 14)); b.l([(-30, -46), (-38, -38)], (34, 34, 42), 6); b.cl([(-11, -36), (-9, 6), (-4, 30)], b.C1, 2); [(b.e(-3, y, 4, None, b.C3), b.e(-3.4, y - .5, 3, None, b.C1)) for y in (-30, -20, -10, 0, 10, 20)]; b.cl([(6, -24), (10, -4), (8, 18)], b.C3, 1.8)
+    _not3(b, 82, 52, b.C1, 38, 15)
+
+@_nd('trumpet', 'Kèn trumpet', _NC, .72, 19, 86, 22, ['#FFF1B8', '#F0B43C', '#A86A14'], .2)
+def _v(b):
+    z = 1 + .03 * max(0, b.s_(4))
+    with b(49, 42, -.16 + .03 * b.s_(2), z * .88):
+        b.l([(-40, -6), (20, -6)], b.C3, 6.6); b.l([(-40, -6), (20, -6)], b.C2, 5); b.cl([(-14, -6), (-22, 4), (-14, 13), (10, 13), (18, 4), (10, -6)], b.C3, 5.4); b.cl([(-14, -6), (-22, 4), (-14, 13), (10, 13), (18, 4), (10, -6)], b.C2, 4); b.c([(14, -9.6), (30, -12), (42, -25), (44, -6), (42, 13), (30, 0), (14, -2.4)], b.C2); b.e(43, -6, 4.4, 19.6, b.C3); b.e(43.4, -6, 3, 16.4, (90, 54, 14)); b.r(-46, -9, -39, -3, 1.5, b.C3); n = int(b.u * 9) % 3
+        for q in range(3): x = -11 + q * 8; d = 3 if q == n else 0; b.r(x - 2.6, -13, x + 2.6, 15, 2, b.C3); b.r(x - 2, -12, x + 2, 14, 1.6, b.C2); b.l([(x, -13), (x, -18 + d)], b.C3, 1.4); b.e(x, -19 + d, 3, 1.5, b.C1)
+        b.l([(-36, -7.4), (12, -7.4)], b.C1, 1.2)
+    [b.a(78, 36, 8 + q * 5, 12 + q * 6, -40, 30, b.M(b.C1, 220 * max(0, b.s_(4, -q * .1))), 1.4) for q in (0, 1, 2)]
+
+@_nd('trong', 'Dàn trống', _NC, .84, 20, 86, 80, ['#FDE68A', '#DC2626', '#7F1D1D'])
+def _v(b):
+    h1, h2 = max(0, b.s_(4)), max(0, b.s_(4, .5)); [b.l([(x, 20), (x2, 78)], (170, 178, 192), 1.3) for x, x2 in ((16, 20), (84, 80))]
+    for x, y, p in ((16, 20, h1), (84, 18, h2)):
+        with b(x, y, .16 * p): b.e(0, 0, 15, 2.8, (180, 130, 30)); b.e(0, -.7, 15, 2.4, _VA); b.e(0, -1.4, 3, 1, b.C1)
+    for x in (36, 64): b.r(x - 12, 22, x + 12, 37, 3, b.C2); b.e(x, 22, 12, 4, (214, 220, 230)); b.e(x, 21.6, 10.6, 3.2, b.TR); b.r(x - 12, 34, x + 12, 37, 1.4, (214, 220, 230))
+    for x in (17, 83): b.r(x - 12, 48, x + 12, 68, 3, b.C2); b.e(x, 48, 12, 4, (214, 220, 230)); b.e(x, 47.6, 10.6, 3.2, b.TR); b.r(x - 12, 65, x + 12, 68, 1.4, (214, 220, 230))
+    z = 1 + .03 * h1; b.e(50, 56, 25 * z, None, b.C3); b.e(50, 56, 23 * z, None, (214, 220, 230)); b.e(50, 56, 21 * z, None, b.TR); b.chu('OLDIES', 50, 52, 30, 9, b.C2); b.not_nhac(50, 64, 11, b.C2, True); [b.l([(50 + e * 18, 73), (50 + e * 25, 81)], (120, 126, 140), 2) for e in (-1, 1)]
+    for e, p in ((-1, h1), (1, h2)):
+        with b(50 + e * 34, 2, e * (.5 + .35 * p)): b.l([(0, 0), (0, 16)], (214, 160, 100), 1.7); b.e(0, 16, 1.5, 2.2, (232, 190, 130))
+
+@_nd('accordion', 'Đàn phong cầm', _NC, .82, 17, 14, 80, ['#FDE68A', '#B91C1C', '#4A0E12'])
+def _v(b):
+    w = 5 * b.s_(1); n = 9; x0, x1 = 30 - w, 70 + w
+    for q in range(n): a, e = x0 + (x1 - x0) * q / n, x0 + (x1 - x0) * (q + 1) / n; m = (a + e) / 2; b.p([(a, 14), (m, 10), (m, 72), (a, 68)], b.pha(b.C2, b.TR, .75)); b.p([(m, 10), (e, 14), (e, 68), (m, 72)], b.C2)
+    for e, x in ((-1, x0), (1, x1)): b.r(min(x, x + e * 24), 8, max(x, x + e * 24), 74, 4, b.C3); b.r(min(x + e * 2, x + e * 22), 10, max(x + e * 2, x + e * 22), 72, 3, b.C2); 
+    b.r(x0 - 21, 14, x0 - 11, 68, 1, b.TR); [b.l([(x0 - 21, 14 + q * 6.75), (x0 - 11, 14 + q * 6.75)], (150, 150, 160), .6) for q in range(9)]; [b.r(x0 - 21, 18.6 + q * 6.75, x0 - 15, 22 + q * 6.75, .6, (24, 24, 30)) for q in range(8) if q % 7 not in (2, 6)]; [b.e(x1 + 7 + i * 5, 18 + q * 7, 1.7, None, _VA if (q + i + int(b.u * 10)) % 5 == 0 else b.C1) for q in range(7) for i in range(3)]; _not3(b, 50, 8, b.C1, 6, 1) if False else None
+
+@_nd('ukulele', 'Đàn ukulele', _NC, 1.45, 11, 12, 72, ['#FFD08A', '#E58B3A', '#7C3F14'])
+def _v(b):
+    with b(50, 104, .20 + .08 * b.s_(2)):
+        for k, f in ((1.06, b.C3), (1, b.C1)): b.c([(0, -32 * k), (17 * k, -26 * k), (16 * k, -10), (25 * k, 8), (20 * k, 27 * k), (0, 33 * k), (-20 * k, 27 * k), (-25 * k, 8), (-16 * k, -10), (-17 * k, -26 * k)], f)
+        b.e(0, -5, 8, None, b.C3); b.e(0, -5, 6, None, (44, 22, 8)); b.r(-9, 14, 9, 18, 1, b.C3); b.r(-3.4, -74, 3.4, -10, 1, b.C2); [b.l([(-3, y), (3, y)], b.TR, .7) for y in range(-70, -16, 8)]; b.r(-6, -90, 6, -73, 3, b.C3); [b.e(e * 8.4, y, 2.2, None, b.TR) for e in (-1, 1) for y in (-86, -78)]; [b.l([(-2.1 + q * 1.4, -74), (-2.4 + q * 1.6 + .4 * b.s_(12, q * .2), -24), (-2.4 + q * 1.6, 16)], b.TR, .5) for q in range(4)]; [b.e(14 + 2.6 * math.cos(q * 1.2566), 18 + 2.6 * math.sin(q * 1.2566), 2, None, (244, 114, 160)) for q in range(5)]; b.e(14, 18, 1.6, None, _VA)
+    _not3(b, 88, 60, b.C1, 34, 14)
+
+@_nd('dan_hac_', 'Đàn hạc vàng', _NC, 1.25, 13, 88, 74, ['#FFF1B8', '#F0B43C', '#A86A14'], .4)
+def _v(b):
+    with b(50, 66, .03 * b.s_(1)):
+        for x in range(9): t = x / 8.0; b.l([(-20 + x * 5.4, -40 + 15 * math.sin(t * 3.1) - 4 * t + 4), (-24 + x * 5.6 + .7 * b.s_(8, x * .13), 10 + x * 0), (-27 + x * 6, 45 - x * 5.2)], b.TR, .6)
+        b.cl([(-30, 50), (-28, 0), (-26, -44)], b.C3, 7); b.cl([(-30, 50), (-28, 0), (-26, -44)], b.C2, 5); b.cl([(-26, -46), (-8, -34), (10, -24), (24, -42), (34, -36)], b.C3, 7); b.cl([(-26, -46), (-8, -34), (10, -24), (24, -42), (34, -36)], b.C2, 5); b.cl([(34, -34), (24, 10), (-6, 44), (-28, 52)], b.C3, 9); b.cl([(34, -34), (24, 10), (-6, 44), (-28, 52)], b.C2, 7); b.e(-26, -47, 5.4, None, b.C1); b.e(35, -36, 4.6, None, b.C1); b.r(-40, 50, 8, 56, 2, b.C3)
+    b.lap(22, 16, 8, .1); b.lap(86, 60, 7, .6); b.lap(60, 100, 6, .35)
+
+@_nd('maracas', 'Cặp maracas', _NC, 1.0, 12, 88, 24, ['#FDE68A', '#EF4444', '#15803D'])
+def _v(b):
+    for e, m, p in ((-1, b.C2, 0), (1, b.C3, .5)):
+        with b(50 + e * 14, 88, e * .16 + .13 * b.s_(6, p), .86): b.l([(0, 0), (0, -38)], (196, 136, 76), 6); b.e(0, -56, 18, 22, b.pha(m, (0, 0, 0), .25)); b.e(-1, -57, 16.6, 20.6, m); b.l([(-15.5, -62), (-8, -56), (0, -62), (8, -56), (15, -62)], b.C1, 2.6); b.l([(-14, -50), (14, -50)], b.TR, 1.8); b.e(-7, -69, 3, 4, b.pha(m, b.TR, .7), .5)
+
+# ---------------------------------------------------------------- BIỂN CHỮ
+def _day_(b, x0, x1, y0, y1, f, e): b.p([(x0, y0), (x1, y0), (x1 - e * 4, (y0 + y1) / 2), (x1, y1), (x0, y1)], f)
+@_nd('bien_456', 'Love Songs 60s 70s 80s', _BC, .46, 30, 50, 16, ['#FFF3D6', '#E4572E', '#1F5F6B'])
+def _v(b):
+    b.r(2, 2, 98, 44, 6, b.C3); b.r(3.4, 3.4, 96.6, 42.6, 5, b.C1)
+    for q, m in enumerate((b.C2, (245, 166, 62), (247, 208, 96), b.C3)): b.r(3.4, 25 + q * 1.6, 96.6, 26.7 + q * 1.6, 0, m)
+    b.chu('LOVE SONGS', 50, 14.4, 82, 15, b.C2); n = int(b.u * 4) % 4
+    for q, t in enumerate(("60's", "70's", "80's", "90's")): x = 17 + q * 22; on = q == n; b.r(x - 9, 33, x + 9, 41, 3, (b.C2 if on else b.C3)); b.chu(t, x, 37, 13, 6.4 if on else 5.6, b.C1)
+
+@_nd('bien_oldies', 'Oldies But Goodies', _BC, .50, 28, 50, 18, ['#FFF1B8', '#F59E0B', '#7C2D12'], .5)
+def _v(b):
+    b.r(2, 3, 98, 47, 22, b.C3); b.r(4, 5, 96, 45, 20, b.pha(b.C3, (0, 0, 0), .35)); b.chu('OLDIES', 50, 18, 66, 18, b.C2); b.chu('BUT GOODIES', 50, 35, 62, 10, b.C1); n = 34
+    for q in range(n): t = q / float(n); L = 2 * (54 + 1.5708 * 21 * 2 / 2); s = t * 4; a = t * 6.2832; x, y = 50 + 47.2 * (abs(math.cos(a)) ** .55) * (1 if math.cos(a) > 0 else -1), 25 + 21.2 * (abs(math.sin(a)) ** .75) * (1 if math.sin(a) > 0 else -1); b.e(x, y, 1.15, None, b.C1 if (q + int(b.u * 12)) % 3 else b.pha(b.C3, b.C2, .4))
+
+@_nd('bien_memories', 'Golden Memories', _BC, .40, 32, 50, 16, ['#FFF6D5', '#E9B44C', '#8A6116'], .6)
+def _v(b):
+    b.chu('GOLDEN', 50, 13, 60, 15, b.C2, .8, b.C3); b.chu('MEMORIES', 50, 28.4, 82, 13, b.C1, .8, b.C3)
+    for e in (-1, 1): b.cl([(50 + e * 33, 13), (50 + e * 39, 9), (50 + e * 44, 13), (50 + e * 40, 16), (50 + e * 37, 13)], b.C2, .9); b.l([(50 + e * 6, 38), (50 + e * 34, 38)], b.C2, .5)
+    b.sao(50, 37.6, 2.4, b.C2, b.u * 1.2566); z = b.u; b.lap(10 + 80 * z, 14, 6, 0)
+
+@_nd('bien_country', 'Country Music', _BC, .56, 26, 50, 20, ['#FFE9C7', '#A0622D', '#5B3415'])
+def _v(b):
+    with b(50, -2, .05 * b.s_(1)):
+        [b.l([(e * 30, 0), (e * 30, 13)], (200, 170, 120), 1.1) for e in (-1, 1)]; b.r(-46, 12, 46, 54, 3, b.C3); b.r(-44.6, 13.4, 44.6, 52.6, 2.4, b.C2); [b.l([(-44, y), (44, y)], b.pha(b.C2, b.C3, .5), .7) for y in (26, 39.6)]; [b.cl([(-36 + q * 16, 18 + (q * 13) % 30), (-28 + q * 16, 19 + (q * 13) % 30), (-22 + q * 16, 18 + (q * 13) % 30)], b.pha(b.C2, b.C3, .35), .5) for q in range(5)]
+        b.chu_xoay('COUNTRY', 0, 25, 70, 14, b.C1, .8, b.C3); b.chu_xoay('MUSIC', 0, 42, 40, 11, _VA, .7, b.C3); [b.sao(e * 33, 42, 5, b.C1) for e in (-1, 1)]; [b.e(x, y, 1.2, None, (60, 34, 14)) for x in (-41, 41) for y in (16.5, 49.5)]
+
+@_nd('bien_softrock', 'Soft Rock neon', _BC, .50, 24, 50, 18, ['#FFE4F3', '#EC4899', '#22D3EE'], 1.4)
+def _v(b): z = 1 if not .40 < b.u < .43 else .3; b.chu('SOFT', 33, 15, 46, 18, b.TR, 1.5, b.M(b.C2, 255 * z)); b.chu('ROCK', 62, 35, 56, 20, b.TR, 1.5, b.C3); b.not_nhac(76, 13, 17, b.C2, True, .08 * b.s_(1)); b.l([(9, 38), (28, 38)], b.C2, 1.6)
+
+@_nd('bien_full', 'Full Album • Non-stop', _BC, .30, 28, 24, 12, ['#FFFFFF', '#111827', '#F59E0B'])
+def _v(b): b.r(1, 2, 99, 28, 13, b.C3); b.r(2, 3, 98, 27, 12, b.C2); a = b.u * 6.2832; b.e(15, 15, 9.4, None, (44, 48, 60)); b.e(15, 15, 4, None, b.C3); [b.e(15 + 6.6 * math.cos(a + e), 15 + 6.6 * math.sin(a + e), 1, None, (130, 136, 150)) for e in (0, 3.1416)]; b.chu('FULL ALBUM', 60, 11, 60, 9, b.C1); b.chu('NON-STOP MUSIC', 60, 20.6, 58, 5.4, b.C3)
+
+@_nd('bien_hq', 'HQ Audio', _BC, .42, 14, 10, 9, ['#FFFFFF', '#F5B942', '#1F2937'])
+def _v(b): b.r(1, 1, 99, 41, 6, b.C2); b.r(3, 3, 97, 39, 5, b.C3); b.r(7, 7, 43, 35, 3, b.C2); b.chu('HQ', 25, 21, 28, 18, b.C3); b.chu('AUDIO', 69, 14, 44, 11, b.C1); [b.r(50 + q * 4, 33 - 8 * abs(math.sin(q * 1.4 + b.u * 12.566)) - 1.5, 52.6 + q * 4, 34, .6, b.C2) for q in range(10)]
+
+@_nd('bien_top20', 'Top 20 bản tình ca', _BC, 1, 15, 88, 22, ['#FFFFFF', '#E11D48', '#F5B942'], .2)
+def _v(b):
+    a0 = b.u * 6.2832 / 12; b.p([(50 + (47 if q % 2 else 42) * math.cos(q * math.pi / 24 + a0 / 2), 50 + (47 if q % 2 else 42) * math.sin(q * math.pi / 24 + a0 / 2)) for q in range(48)], b.C3); b.e(50, 50, 39, None, b.C2); b.a(50, 50, 35, 35, 0, 359, b.C1, 1)
+    with b(50, 50, -.10): b.chu_xoay('TOP', 0, -18, 30, 14, b.C1); b.chu_xoay('20', 0, 4, 44, 32, b.C3, 1.2, b.pha(b.C2, (0, 0, 0), .4)); b.chu_xoay('LOVE SONGS', 0, 23, 46, 7, b.C1)
+
+@_nd('bien_ngu', 'Sleep Well – Ngủ ngon', _BC, .48, 26, 50, 18, ['#FFF6D5', '#FDE68A', '#A5B4FC'], .7)
+def _v(b):
+    b.chu('SLEEP WELL', 60, 27, 70, 14, b.C1, .8, (67, 56, 142)); b.c([(12, 7), (20, 10), (23, 19), (19, 28), (10, 31), (17, 25), (18, 16)], b.C2); [b.chu('Z', 78 + q * 6, 14 - 3.6 * q + b.s_(1, q * .2), 6, 4.5 + q * 1.7, b.C3) for q in range(3)]; b.chu('relaxing night music', 60, 40, 60, 6, b.C3); [b.lap(x, y, 3.4, p) for x, y, p in ((32, 8, 0), (52, 12, .3), (94, 40, .6), (10, 42, .8))]
+
+@_nd('bien_new', 'Nhãn NEW nổ', _BC, .84, 12, 10, 14, ['#FFFFFF', '#EF4444', '#FACC15'])
+def _v(b):
+    with b(50, 42, -.12, 1 + .06 * b.s_(2)): b.p([((47 if q % 2 else 35) * math.cos(q * math.pi / 14), (40 if q % 2 else 29) * math.sin(q * math.pi / 14)) for q in range(28)], b.C3); b.p([((41 if q % 2 else 31) * math.cos(q * math.pi / 14), (35 if q % 2 else 25.6) * math.sin(q * math.pi / 14)) for q in range(28)], b.C2); b.chu_xoay('NEW!', 0, 0, 50, 24, b.C1, 1.4, b.pha(b.C2, (0, 0, 0), .45))
+
+@_nd('bien_play', 'Now Playing', _BC, .28, 26, 22, 12, ['#FFFFFF', '#22C55E', '#111827'])
+def _v(b): b.r(1, 1, 99, 27, 5, b.C3); b.e(14, 14, 9, None, b.C2); b.p([(11, 9), (11, 19), (19.4, 14)], b.C1); b.chu('NOW PLAYING', 53, 10, 54, 8, b.C1); b.r(27, 18.6, 79, 20.4, .9, (75, 85, 99)); b.r(27, 18.6, 27 + 52 * (.12 + .76 * (.5 - .5 * math.cos(6.2832 * b.u))), 20.4, .9, b.C2); [b.r(84 + q * 3.4, 21 - 13 * abs(math.sin(b.u * 12.566 * (1 + q % 2) / 1 + q * 1.1)) ** .8 - 1, 86.4 + q * 3.4, 21.6, .6, b.C2) for q in range(4)]
+
+@_nd('bien_vintage', 'Tem Vintage Music', _BC, .62, 20, 86, 18, ['#F5E9CF', '#8B3A2B', '#5C2418'])
+def _v(b):
+    with b(50, 31, -.05 + .02 * b.s_(1)): b.p([(-47, 0), (-38, -26), (38, -26), (47, 0), (38, 26), (-38, 26)], b.C2); b.l([(-43.6, 0), (-36, -23), (36, -23), (43.6, 0), (36, 23), (-36, 23), (-43.6, 0)], b.C1, 1); b.chu_xoay('VINTAGE', 0, -5, 64, 15, b.C1); b.r(-30, 5, 30, 6.4, .5, b.C1); b.chu_xoay('MUSIC  •  EST. 1965', 0, 12.4, 54, 6, b.C1); [b.sao(x, -16.6, 2.3, b.C1) for x in (-9, 0, 9)]
+    b.lap(88, 10, 6, .2)
+
+# ---------------------------------------------------------------- THÚ (thêm)
+def _ngoi(b, f, be, day, ve_dau, lac):      # thú ngồi kiểu chibi: thân + đầu riêng
+    b.e(0, -24, 25, 26, f); b.e(0, -20, 15, 19, be); [b.e(e * 14, -3, 10, 5.5, day) for e in (-1, 1)]
+    with b(0, -62, .06 * lac): ve_dau()
+@_nd('cao', 'Cáo con', 'Thú cưng', 1.14, 13, 88, 76, ['#FFF3E6', '#F0803C', '#3B2A26'])
+def _v(b):
+    with b(48, 110):
+        with b(16, -10, .12 * b.s_(2)): b.c([(0, 4), (22, 2), (34, -16), (30, -36), (20, -24), (8, -12)], b.C2); b.c([(27, -20), (33, -24), (30, -36), (22, -27)], b.C1)
+        def dau(): [b.c([(e * 10, -18), (e * 27, -40), (e * 31, -8)], b.C2) for e in (-1, 1)]; [b.c([(e * 16, -20), (e * 25, -33), (e * 27, -13)], b.C3) for e in (-1, 1)]; b.c([(-31, -4), (-20, -24), (0, -27), (20, -24), (31, -4), (18, 14), (0, 23), (-18, 14)], b.C2); [b.c([(e * 2, 5), (e * 20, 0), (e * 30, -2), (e * 18, 14), (e * 2, 21)], b.C1) for e in (-1, 1)]; b.mat(0, -4, 27, .44, .12, True, ''); b.e(0, 15, 4.4, 3.4, b.C3); b.a(0, 17, 5, 3.4, 20, 160, b.C3, 1.2)
+        _ngoi(b, b.C2, b.C1, b.C3, dau, b.s_(1))
+
+@_nd('khi', 'Khỉ con nghe nhạc', 'Thú cưng', 1.14, 14, 12, 76, ['#F7D9B5', '#8A5A35', '#22D3EE'])
+def _v(b):
+    with b(50, 110):
+        b.cl([(20, -12), (36, -10), (40, -26), (32, -34 + 2 * b.s_(2))], b.C2, 5)
+        def dau(): [b.e(e * 29, 0, 9.6, None, b.C2) for e in (-1, 1)]; b.e(0, -1, 28, 25, b.C2); [b.e(e * 9.6, -5, 12.6, 12, b.C1) for e in (-1, 1)]; b.e(0, 8, 20, 13, b.C1); b.mat(0, -4, 25, .40, .13, False, ''); [b.e(e * 2.4, 6, 1.1, None, b.C2) for e in (-1, 1)]; b.p([(9 * math.cos(t), 11 + 6 * math.sin(t)) for t in b.np.linspace(0, math.pi, 14)], (150, 50, 50)); b.a(0, -2, 32, 29, 190, 350, b.C3, 4); [b.r(e * 32 - 5, -9, e * 32 + 5, 10, 4, b.pha(b.C3, (0, 0, 0), .25)) for e in (-1, 1)]
+        _ngoi(b, b.C2, b.C1, b.C1, dau, b.s_(2) * 1.6)
+    _not3(b, 90, 34, b.C3, 24, 12)
+
+@_nd('heo', 'Heo hồng', 'Thú cưng', .96, 13, 12, 80, ['#FFE1EA', '#FB9DB8', '#E0648A'])
+def _v(b):
+    with b(50, 90 - 2 * abs(b.s_(2)), .04 * b.s_(1)):
+        [b.e(e * 16, -4, 9, 6, b.C3) for e in (-1, 1)]; b.e(0, -34, 37, 33, b.pha(b.C2, b.C3, .25)); b.e(0, -36, 36, 32, b.C2); [b.c([(e * 12, -62), (e * 32, -80), (e * 35, -52)], b.C3) for e in (-1, 1)]; b.mat(0, -42, 34, .44, .10, True, ''); z = 1 + .05 * b.s_(4); b.e(0, -32, 11.6 * z, 8.6 * z, b.C3); [b.e(e * 4, -32, 2.1, 3.2, b.pha(b.C3, (60, 0, 20), .5)) for e in (-1, 1)]; b.a(0, -23, 7, 5, 20, 160, b.pha(b.C3, (60, 0, 20), .4), 1.6); b.e(-12, -60, 6, 3, b.C1, -.5)
+
+@_nd('ech', 'Ếch xanh hát', 'Thú cưng', .92, 13, 88, 82, ['#E8FBD0', '#65B741', '#2F7D2B'])
+def _v(b):
+    z = max(0, b.s_(2))
+    with b(50, 86):
+        [b.e(e * 26, -8, 15, 10, b.C3) for e in (-1, 1)]; b.e(0, -26, 34, 27, b.C2); b.e(0, -17, 24 + 3 * z, 17 + 3 * z, b.C1)
+        for e in (-1, 1): b.e(e * 17, -52, 12.6, None, b.C2); b.e(e * 17, -53, 9, None, b.TR); (b.l([(e * 17 - 7, -52), (e * 17 + 7, -52)], b.DEN, 2) if b.nh else (b.e(e * 16, -52, 5, 6, b.DEN), b.e(e * 16 - 1.6, -54.4, 1.8, None, b.TR))); b.e(e * 26, -32, 4.4, 2.8, b.HG); [b.e(e * 18 + q * 5, -1, 3.2, 2.4, b.C3) for q in (-1, 0, 1)]
+        b.p([(17 * math.cos(t), -38 + (4 + 8 * z) * math.sin(t)) for t in b.np.linspace(0, math.pi, 18)], (150, 40, 50))
+    _not3(b, 88, 32, b.C1, 24, 12)
+
+@_nd('voi', 'Voi con', 'Thú cưng', .98, 15, 12, 80, ['#FBCFE8', '#9DB4CE', '#6E88A6'])
+def _v(b):
+    with b(54, 92, 0, .95):
+        [b.r(x - 8, -24, x + 8, 0, 5, b.C3) for x in (-16, 18)]; [b.l([(x + q * 4.4 - 4.4, -2), (x + q * 4.4 - 3, -2)], b.TR, 2) for x in (-16, 18) for q in range(3)]; b.e(4, -36, 33, 25, b.C2); b.cl([(34, -44), (42, -36), (40, -26 + 3 * b.s_(2))], b.C3, 2.6)
+        with b(-14, -52, .04 * b.s_(1)): b.e(0, 0, 25, 23, b.C2); g = .10 * b.s_(2); b.cl([(-14, 6), (-28, 10), (-34, -2 + 10 * g), (-28, -12 + 16 * g)], b.C2, 9.4); [b.cl([(-22 - q * 4, 13 - q * 2.6), (-20.4 - q * 4, 5.4 - q * 1.6)], b.C3, .9) for q in range(3)]; b.c([(6, -16), (24 + 14 * abs(g), -24), (34 + 12 * g, -4), (24, 14), (8, 10)], b.C3); b.c([(10, -11), (23 + 12 * abs(g), -17), (29 + 10 * g, -3), (21, 9), (11, 6)], b.C1); (b.l([(-13, -5), (-6, -5)], b.DEN, 1.8) if b.nh else (b.e(-9, -5, 3, 3.6, b.DEN), b.e(-10, -6.4, 1.1, None, b.TR))); b.e(-6, 4, 4, 2.6, b.HG)
+    for q, x, y, f, a in b.bay(3, 10, 30, 24, 5): b.tim(x, y, 9, b.M((244, 63, 94), f))
+
+@_nd('cu_meo', 'Cú mèo đêm', 'Thú cưng', 1.18, 12, 88, 24, ['#FFE9C2', '#9A6A43', '#5E3D24'])
+def _v(b):
+    b.cl([(2, 100), (50, 96), (98, 102)], (110, 74, 46), 7); b.c([(80, 98), (92, 84), (96, 94)], (90, 160, 90))
+    with b(50, 94, .05 * b.s_(1)):
+        [b.c([(e * 20, -62), (e * 27, -84), (e * 4, -70)], b.C3) for e in (-1, 1)]; b.e(0, -36, 30, 40, b.C2); [b.c([(e * 22, -50), (e * 34, -30), (e * 26, -6), (e * 18, -22)], b.C3) for e in (-1, 1)]; b.e(0, -20, 19, 22, b.C1); [b.a(x, y, 3.6, 3, 10, 170, b.C2, 1.4) for x, y in ((-9, -30), (0, -30), (9, -30), (-5, -22), (5, -22), (0, -14), (-9, -14), (9, -14))]
+        for e in (-1, 1): b.e(e * 12, -54, 12.6, None, b.C1); (b.l([(e * 12 - 7, -54), (e * 12 + 7, -54)], b.DEN, 2) if b.nh else (b.e(e * 12, -54, 9, None, _VA), b.e(e * 12 + 2 * b.s_(1), -54, 5.6, None, b.DEN), b.e(e * 12 + 2 * b.s_(1) - 1.8, -56.4, 1.8, None, b.TR))); [b.l([(e * 9 + q * 3 - 3, 0), (e * 9 + q * 3 - 3, 5)], _VA, 2) for q in range(3)]
+        b.p([(-3.6, -49), (3.6, -49), (0, -41)], (245, 158, 11))
+    b.lap(14, 18, 8, .1); b.lap(90, 34, 6, .6)
+
+@_nd('hong_hac', 'Hồng hạc', 'Thú cưng', 1.55, 12, 12, 68, ['#FFE0EA', '#FB7FA4', '#E0487A'])
+def _v(b):
+    b.e(52, 148, 26, 4, (120, 190, 220, 120)); b.l([(50, 92), (52, 146)], b.C3, 2.6); b.cl([(58, 92), (70, 112), (54, 118)], b.C3, 2.6); w = 2 * b.s_(1)
+    b.cl([(38, 78), (20 + w, 64), (34 + w, 44), (40 + w, 24), (26 + w, 14)], b.C2, 7); b.c([(30, 78), (44, 64), (70, 66), (92, 82), (74, 94), (46, 98), (32, 90)], b.C2); b.c([(50, 72), (72, 72), (94, 80 + 2 * b.s_(2)), (70, 88), (52, 86)], b.C3); b.c([(52, 73), (70, 74), (84, 79), (66, 82)], b.C1); b.e(25 + w, 15, 8.4, 7, b.C2); b.c([(19 + w, 11), (8 + w, 18), (9 + w, 27), (14 + w, 21), (21 + w, 19)], b.C1); b.c([(9 + w, 19), (8.6 + w, 27), (13 + w, 22)], b.DEN); b.e(24 + w, 13, 1.7, None, b.DEN)
+
+@_nd('ca_voi', 'Cá voi phun tim', 'Thú cưng', .94, 16, 86, 80, ['#E5F3FF', '#4C8FD6', '#2A62A3'])
+def _v(b):
+    for q, x, y, f, a in b.bay(5, 40, 40, 34, 9): b.tim(x, y, 8 + 4 * a, b.M((244, 99, 140), f))
+    with b(46, 65 + 1.5 * b.s_(1), .03 * b.s_(1), .90): b.cl([(28, 4), (40, -6), (43, -16)], b.C2, 9); b.c([(43, -14), (30, -30 + 3 * b.s_(2)), (45, -26), (58, -30 - 3 * b.s_(2)), (48, -14)], b.C3); b.c([(-42, 2), (-32, -22), (-6, -27), (20, -18), (38, 2), (20, 20), (-20, 23), (-38, 16)], b.C2); b.c([(-41, 8), (-20, 10), (8, 8), (28, 6), (16, 19), (-20, 22), (-36, 16)], b.C1); [b.cl([(-28 + q * 9, 11), (-26 + q * 9, 20)], b.pha(b.C1, b.C2, .4), 1) for q in range(5)]; b.c([(-4, 8), (8, 22 + 3 * b.s_(2)), (14, 10)], b.C3); (b.l([(-28, -3), (-21, -3)], b.DEN, 1.8) if b.nh else (b.e(-24, -3, 3.2, 3.8, b.DEN), b.e(-25, -4.4, 1.2, None, b.TR))); b.e(-18, 4, 4, 2.5, b.HG)
+    b.cl([(2, 90), (20, 86 + b.s_(1)), (40, 90), (60, 86 - b.s_(1)), (80, 90), (98, 87)], b.C1, 2.6)
+
+@_nd('ong', 'Ong mật bay', 'Thú cưng', .96, 11, 84, 26, ['#FFF3B0', '#FBC02D', '#3A2A1E'])
+def _v(b):
+    with b(50 + 5 * b.s_(1), 58 + 5 * b.s_(2), .10 * b.s_(1, .2)):
+        for e in (-1, 1):
+            with b(4 + e * 3, -18, e * .3 + .32 * b.s_(10)): b.e(0, -15, 9, 16, (214, 236, 252)); b.e(0, -14, 6, 12, (238, 248, 255))
+        b.p([(27, -3), (36, 1), (27, 5)], b.C3); b.e(4, 1, 26, 20, b.C3); b.e(4, 1, 24.6, 18.6, b.C2); [b.c([(x - 3.4, -17), (x + 3.4, -17), (x + 5, 1), (x + 3.4, 19), (x - 3.4, 19), (x - 1, 1)], b.C3) for x in (6, 18)]; b.e(-20, -1, 15, 14.4, b.C2); b.mat(-21, -2, 14, .42, .14); [b.cl([(-20 + e * 5, -14), (-22 + e * 8, -22), (-24 + e * 12, -25)], b.C3, 1.5) for e in (-1, 1)]; [b.e(-24 + e * 12, -26, 2.2, None, b.C3) for e in (-1, 1)]
+
+@_nd('nhim', 'Nhím con hái nấm', 'Thú cưng', .96, 13, 12, 86, ['#FFE7CC', '#8B6242', '#5A3C26'])
+def _v(b):
+    with b(52, 89 - 1.2 * abs(b.s_(2))):
+        b.p([(36 * math.cos(a) * (1.12 if q % 2 else .92) + 6, -22 + 30 * math.sin(a) * (1.12 if q % 2 else .92)) for q, a in enumerate(b.np.linspace(2.9, 6.6, 34))] + [(30, 0), (-20, 0)], b.C3); b.p([(30 * math.cos(a) * (1.1 if q % 2 else .9) + 8, -20 + 24 * math.sin(a) * (1.1 if q % 2 else .9)) for q, a in enumerate(b.np.linspace(3.1, 6.4, 28))], b.C2); b.c([(-18, -32), (-36, -18), (-45, -9), (-36, -2), (0, 0), (26, 0), (10, -14), (-4, -28)], b.C1); b.e(-45, -10, 3.4, None, b.DEN); (b.l([(-31, -18), (-25, -18)], b.DEN, 1.6) if b.nh else (b.e(-28, -18, 2.7, 3.3, b.DEN), b.e(-28.8, -19.4, 1, None, b.TR))); b.e(-23, -11, 3.6, 2.4, b.HG); b.e(-9, -29, 5, None, b.C1); [b.e(x, 0, 5, 3, b.C2) for x in (-22, 12)]
+        b.r(5, -62, 12, -50, 2, b.TR); b.c([(-6, -60), (8, -77), (22, -60), (8, -57)], (220, 50, 50)); [b.e(x, y, 1.9, None, b.TR) for x, y in ((2, -64), (9, -70), (15, -63))]
+
+# ---------------------------------------------------------------- NHÂN VẬT (thêm)
+@_nd('co_gai_nhac', 'Cô gái nghe nhạc', 'Nhân vật', 1.22, 15, 12, 73, ['#C4B5FD', '#7C5CD6', '#F9A8D4'])
+def _v(b):
+    toc = (92, 54, 40)
+    with b(50, 120, .03 * b.s_(2)):
+        b.c([(-30, 0), (-27, -26), (-12, -36), (12, -36), (27, -26), (30, 0)], b.C2); b.c([(-9, -36), (9, -36), (0, -26)], b.DA); b.r(-13, -15, 13, -2, 2, b.C1); b.tim(0, -9, 9, b.C3)
+        with b(0, -60, .05 * b.s_(2)):
+            def sau(): b.c([(-31, 0), (-28, -24), (0, -34), (28, -24), (31, 0), (34, 24), (22, 34), (16, 10), (-16, 10), (-22, 34), (-34, 24)], toc)
+            _dau_nguoi(b, 24, toc, 'cuoi', sau); b.c([(-25, 0), (-25, -18), (0, -29), (25, -18), (25, 0), (20, -11), (10, -15), (2, -9), (-6, -15), (-18, -10)], toc); b.a(0, 0, 29, 31, 195, 345, b.C3, 4.6); [(b.r(e * 28 - 5.4, -8, e * 28 + 5.4, 13, 5, b.pha(b.C3, (0, 0, 0), .22)), b.r(e * 27 - 3.6, -6, e * 27 + 3.6, 11, 3.4, b.C3)) for e in (-1, 1)]
+    _not3(b, 88, 44, b.C1, 32, 14)
+
+@_nd('cuoi', 'Cô dâu chú rể', 'Nhân vật', 1.14, 18, 50, 74, ['#FFFFFF', '#1F2937', '#F472B6'])
+def _v(b):
+    with b(50, 110, .025 * b.s_(1)):
+        with b(-18, 0): b.c([(-15, -46), (15, -46), (14, 0), (-14, 0)], b.C2); b.p([(-6, -46), (6, -46), (0, -26)], b.C1); b.c([(-5, -44), (0, -42), (-5, -39)], (200, 40, 60)); b.c([(5, -44), (0, -42), (5, -39)], (200, 40, 60)); b.tim(10, -34, 5, b.C3)
+        with b(19, 0): b.c([(-10, -46), (10, -46), (12, -32), (27, 0), (-22, 0), (-12, -32)], b.C1); b.c([(8, -40), (24, 0), (12, 0)], (226, 232, 244)); [b.a(-18 + q * 8.6, 0, 4.3, 3, 180, 360, (205, 214, 230), 1) for q in range(6)]
+        b.cl([(-6, -38), (2, -24), (8, -24)], b.C2, 8); b.cl([(28, -42), (24, -26), (10, -24)], b.DA, 6); [b.e(8 + 5 * math.cos(q * 1.0472), -25 + 5 * math.sin(q * 1.0472), 4, None, (b.C3, b.TR)[q % 2]) for q in range(6)]; b.e(8, -25, 3.4, None, (251, 113, 133))
+        with b(-18, -62, .05 * b.s_(1)): _dau_nguoi(b, 18, None); b.c([(-19, 0), (-18, -14), (-4, -22), (14, -18), (19, 0), (13, -9), (-6, -10)], (52, 34, 26))
+        with b(19, -60, -.05 * b.s_(1)):
+            def sau(): b.c([(-20, 0), (0, -24), (20, 0), (27, 34), (14, 40), (-20, 24)], (240, 244, 252)); b.c([(-20, 2), (-16, -16), (0, -23), (16, -16), (20, 2), (20, 16), (-20, 14)], (120, 70, 40))
+            _dau_nguoi(b, 17, None, 'cuoi', sau); b.c([(-18, 0), (-16, -13), (0, -20), (16, -13), (18, 0), (8, -10), (-4, -8)], (120, 70, 40)); [b.e(x, y, 2.6, None, b.TR) for x, y in ((-11, -16), (-4, -19.5), (4, -19.5), (11, -16))]
+    for q, x, y, f, a in b.bay(5, 50, 28, 26, 22): b.tim(x, y, 8, b.M(b.C3, f))
+
+@_nd('phi_hanh', 'Phi hành gia bay', 'Nhân vật', 1.12, 14, 86, 28, ['#FFFFFF', '#CBD5E1', '#F97316'])
+def _v(b):
+    with b(50 + 2 * b.s_(1, .25), 56 + 4 * b.s_(1), .14 * b.s_(1, .1)):
+        b.r(-20, -6, 20, 24, 6, (148, 163, 184)); [b.cl([(e * 14, 4), (e * 30, -4 - 4 * b.s_(2, .25 * e)), (e * 36, -16 - 4 * b.s_(2, .25 * e))], b.C2, 11) for e in (-1, 1)]; [b.e(e * 37, -19 - 4 * b.s_(2, .25 * e), 6, None, b.C3) for e in (-1, 1)]; [b.cl([(e * 8, 24), (e * 11, 36), (e * 12, 41)], b.C2, 13) for e in (-1, 1)]; [b.r(e * 13 - 8, 39, e * 13 + 8, 48, 3.4, b.C3) for e in (-1, 1)]; b.r(-18, -8, 18, 32, 9, b.C1); b.r(-10, 6, 10, 18, 2, b.C2); [b.e(-5 + q * 5, 12, 1.8, None, ((239, 68, 68), (250, 204, 21), (34, 197, 94))[(q + int(b.u * 6)) % 3]) for q in range(3)]; b.e(0, -26, 25, 23, b.C2); b.e(0, -27, 23.6, 21.6, b.C1); b.e(0, -26, 18, 15.6, (30, 41, 82)); b.mat(0, -26, 17, .40, .13, True, 'cuoi', b.TR); b.cl([(-13, -32), (-9, -37), (-3, -39)], (148, 178, 240), 2.2)
+    [b.lap(x, y, k, p) for x, y, k, p in ((10, 16, 8, 0), (92, 26, 6, .3), (14, 92, 6, .6), (90, 96, 8, .8))]
+
+@_nd('nang_tien', 'Nàng tiên cá', 'Nhân vật', 1.15, 15, 12, 76, ['#FDE68A', '#F9788F', '#7DD3FC'], .1)
+def _v(b):
+    toc = (58, 62, 128); w = b.s_(1)
+    with b(46, 60, .04 * w):
+        b.c([(-12, 8), (12, 8), (20, 24), (34, 36), (30, 46), (10, 42), (-10, 28)], b.C2); [b.a(-2 + (q % 4) * 7 + (q // 4) * 3, 18 + (q // 4) * 8, 3.4, 3, 10, 170, b.pha(b.C2, b.TR, .35), 1) for q in range(11)]
+        with b(32, 41, .20 * b.s_(2)): b.c([(0, -5), (18, -14), (26, -4), (14, 2), (22, 14), (8, 14), (-3, 5)], b.pha(b.C2, b.C1, .35))
+        b.c([(-11, -14), (11, -14), (12, 10), (-12, 10)], b.DA); [b.e(e * 5.4, -6, 5.4, 4.8, b.C3) for e in (-1, 1)]; b.cl([(-11, -11), (-22, -2), (-14, 8)], b.DA, 5); b.cl([(11, -11), (24, -18), (28, -30 - 2 * b.s_(2))], b.DA, 5)
+        with b(0, -32):
+            def sau(): b.c([(-24, 0), (-22, -18), (0, -27), (22, -18), (25, 0), (28 + 2 * w, 24), (20, 40), (12, 16), (-12, 16), (-20 + 2 * w, 42), (-30, 24)], toc)
+            _dau_nguoi(b, 19, toc, 'cuoi', sau); b.c([(-20, 2), (-20, -14), (0, -23), (20, -14), (20, 2), (12, -9), (0, -12), (-12, -8)], toc); b.sao(13, -17, 5.4, b.C1, .3)
+    [b.e(x, y, 1.4 + 2 * a, None, (200, 236, 255, int(f * .8))) for q, x, y, f, a in b.bay(6, 80, 96, 80, 10)]
+
+@_nd('ong_ba', 'Ông bà tình già', 'Nhân vật', .98, 18, 50, 78, ['#FDE68A', '#6D8BB5', '#C97BA0'])
+def _v(b):
+    with b(50, 94):
+        b.r(-44, -30, 44, -18, 4, (150, 96, 56)); [b.r(x - 2.4, -20, x + 2.4, 2, 1, (120, 74, 42)) for x in (-38, 38)]; b.r(-46, -13, 46, -6, 2, (170, 112, 66))
+        for e, m in ((-1, b.C2), (1, b.C3)):
+            with b(e * 17, -8, e * -.06 + .02 * b.s_(1)):
+                b.c([(-16, 0), (-15, -28), (0, -36), (15, -28), (16, 0)], m)
+                with b(0, -50, .05 * b.s_(1, .2)):
+                    if e > 0: b.e(0, -18, 8, None, (226, 230, 238)); b.e(0, -3, 21, 20, (226, 230, 238))
+                    b.DA and _dau_nguoi(b, 18, None); [b.a(q * 7.2, 1, 5.6, 5.6, 0, 359, (110, 90, 70), .9) for q in (-1, 1)]; b.l([(-1.6, 1), (1.6, 1)], (110, 90, 70), .9)
+                    if e < 0: [b.c([(q * 12, -12), (q * 20, -6), (q * 20, 6), (q * 15, 0)], (226, 230, 238)) for q in (-1, 1)]; b.c([(-9, 8), (0, 6), (9, 8), (4, 11), (-4, 11)], (226, 230, 238))
+                    else: b.c([(-19, -4), (-14, -17), (0, -21), (14, -17), (19, -4), (8, -12), (-8, -12)], (226, 230, 238))
+        b.cl([(-8, -24), (0, -16), (8, -24)], b.DA, 5); b.e(0, -16, 4.4, None, b.DA)
+    for q, x, y, f, a in b.bay(4, 50, 24, 22, 14): b.tim(x, y, 9, b.M((244, 63, 94), f))
+
+# ---------------------------------------------------------------- BIỂU CẢM (thêm)
+@_nd('mat_ngu', 'Mặt ngủ Zzz', 'Biểu cảm', 1, 11, 90, 22, _MV)
+def _v(b):
+    with b(46, 56, .05 * b.s_(1), .90 + .02 * b.s_(1)):
+        with b(-50, -50): _vang(b)
+        [b.a(e * 16, -6, 8, 5, 15, 165, (92, 50, 10), 3) for e in (-1, 1)]; b.e(0, 17, 6 + 2 * b.s_(1), 7 + 2 * b.s_(1), (120, 60, 20)); [b.e(e * 27, 8, 6, 4, (255, 150, 110)) for e in (-1, 1)]
+    for q in range(3): a = (b.u + q / 3.0) % 1; b.chu('Z', 72 + 20 * a, 32 - 26 * a, 16, 8 + 11 * a, b.M((120, 150, 250), 255 * min(1, a * 5, (1 - a) * 3)))
+
+@_nd('mat_hon', 'Mặt hôn gió', 'Biểu cảm', 1, 11, 90, 22, _MV)
+def _v(b):
+    with b(50, 50, .08 * b.s_(1)):
+        with b(-50, -50): _vang(b)
+        b.a(-15, -6, 7, 5, 195, 345, (92, 50, 10), 3.2); b.e(15, -8, 5, 7, (92, 50, 10)); b.cl([(2, 8), (9, 11), (3, 15), (9, 19), (2, 23)], (150, 40, 40), 3); [b.e(e * 28, 8, 6.4, 4.6, (255, 130, 120)) for e in (-1, 1)]
+    for q in range(2): a = (b.u + q * .5) % 1; b.tim(60 + 30 * a, 66 - 34 * a, 12 + 9 * a, b.M((236, 40, 70), 255 * min(1, a * 5, (1 - a) * 3)))
+
+@_nd('mat_sao', 'Mặt mắt ngôi sao', 'Biểu cảm', 1, 11, 90, 22, _MV, .2)
+def _v(b):
+    with b(50, 50, .07 * b.s_(2)):
+        with b(-50, -50): _vang(b)
+        z = 1 + .14 * max(0, b.s_(4)); [b.sao(e * 16, -8, 13.5 * z, (255, 120, 30), .12 * b.s_(2), .5) for e in (-1, 1)]; [b.sao(e * 16, -8, 8 * z, (255, 190, 70), .12 * b.s_(2), .5) for e in (-1, 1)]; b.p([(21 * math.cos(t), 8 + 19 * math.sin(t)) for t in b.np.linspace(0, math.pi, 24)], (130, 34, 30)); b.r(-17, 8, 17, 12.4, 1.5, b.TR); b.e(0, 22, 9, 4.6, (250, 110, 110))
+
+@_nd('mat_buon', 'Mặt khóc nhớ nhung', 'Biểu cảm', 1, 11, 90, 22, _MV)
+def _v(b):
+    with b(50, 50, .04 * b.s_(1)):
+        with b(-50, -50): _vang(b)
+        [(b.e(e * 15, -5, 6.4, 8, (92, 50, 10)), b.e(e * 15 - 2, -8, 2.2, None, b.TR), b.cl([(e * 8, -20), (e * 16, -21), (e * 23, -16)], (92, 50, 10), 2.6)) for e in (-1, 1)]; b.a(0, 25, 12, 9, 200, 340, (110, 52, 14), 3)
+        for e in (-1, 1): a = (b.u * 2 + (e > 0) * .5) % 1; b.c([(e * 18, 1 + 30 * a), (e * 18 + 3.6, 9 + 30 * a), (e * 18, 13 + 30 * a), (e * 18 - 3.6, 9 + 30 * a)], (90, 170, 250))
+
+@_nd('vo_tay', 'Vỗ tay khen hay', 'Biểu cảm', 1, 12, 12, 24, ['#FFE0B8', '#F7B267', '#F5B942'])
+def _v(b):
+    g = .16 + .16 * abs(b.s_(3))
+    for e in (-1, 1):
+        with b(50 + e * 8, 88, e * g): b.r(-14, -14, 14, 4, 3, (59, 130, 246)); b.c([(-12, -12), (12, -12), (13, -34), (10, -48), (-10, -48), (-13, -34)], b.C1 if e < 0 else b.C2); [b.r(-11.6 + q * 5.9, -70 + abs(q - 1.4) * 4, -6.2 + q * 5.9, -40, 2.6, b.C1 if e < 0 else b.C2) for q in range(4)]; b.l([(-e * 10, -28), (-e * 18, -42)], b.C1 if e < 0 else b.C2, 6); [b.l([(-5.9 + q * 5.9, -60), (-5.9 + q * 5.9, -44)], b.pha(b.C2, (150, 80, 30), .4), .8) for q in range(3)]
+    k = max(0, 1 - abs(b.s_(3)) * 2.2); [b.l([(50 + 12 * math.cos(a), 16 + 8 * math.sin(a)), (50 + (12 + 12 * k) * math.cos(a), 16 + (8 + 10 * k) * math.sin(a))], b.M(b.C3, 255 * min(1, k * 2)), 2.6) for a in (-2.8, -2.2, -1.57, -.94, -.34)] if k > .05 else None
+
+@_nd('ok_tay', 'Dấu tay YÊU (I love you)', 'Biểu cảm', 1.3, 10, 88, 74, ['#FFE0B8', '#F7B267', '#F43F5E'])
+def _v(b):
+    with b(50, 126, .12 * b.s_(2)): b.r(-20, -16, 20, 2, 4, b.C3); b.r(-17, -22, 17, -13, 3, b.TR); b.l([(-16, -56), (-16, -92)], b.C1, 10.4); b.l([(17, -54), (17, -84)], b.C1, 9.4); b.c([(-18, -18), (18, -18), (23, -40), (22, -58), (-22, -58), (-23, -40)], b.C1); b.l([(-20, -34), (-38, -52)], b.C1, 10); [b.r(-9.6 + q * 10.4, -66, .2 + q * 10.4, -42, 4.6, b.pha(b.C1, b.C2, .4)) for q in range(2)]; b.cl([(-14, -32), (0, -27), (14, -33)], b.C2, 1.8)
+    for q, x, y, f, a in b.bay(3, 46, 34, 26, 16): b.tim(x, y, 12, b.M(b.C3, f))
+
+# ---------------------------------------------------------------- HOÀI CỔ & THIÊN NHIÊN (thêm)
+@_nd('jukebox', 'Máy Jukebox', 'Hoài cổ', 1.40, 15, 12, 72, ['#FDE68A', '#DC2626', '#7C2D12'], .4)
+def _v(b):
+    ms = ((255, 90, 110), (255, 200, 70), (80, 210, 160), (90, 160, 255), (200, 110, 250)); n = int(b.u * 10)
+    for q, f in enumerate((b.C3, *(ms[(q + n) % 5] for q in range(3)), b.C3)): k = q * 5.2; b.p([(8 + k, 136)] + [(50 + (42 - k) * math.cos(a), 48 + (42 - k) * math.sin(a)) for a in b.np.linspace(math.pi, 6.2832, 30)] + [(92 - k, 136)], f)
+    b.r(31, 34, 69, 64, 4, (24, 24, 34)); b.e(50, 50, 13, None, (60, 60, 74)); a = b.u * 12.566; b.e(50, 50, 5, None, b.C2); b.e(50 + 8.6 * math.cos(a), 50 + 8.6 * math.sin(a), 1, None, b.TR); b.l([(64, 38), (56, 48)], (214, 220, 230), 1.6); b.r(31, 68, 69, 82, 2, b.C1); [b.l([(34 + i * 12, 71.4 + q * 3.6), (42 + i * 12, 71.4 + q * 3.6)], b.C2, 1) for i in range(3) for q in range(3)]; b.r(31, 86, 69, 126, 3, b.C3); [b.r(33 + q * 5, 124 - 30 * (.35 + .6 * abs(math.sin(q * 1.3 + b.u * 12.566))), 36.4 + q * 5, 124, 1, ms[(q + n) % 5]) for q in range(7)]; b.r(5, 130, 95, 138, 3, b.pha(b.C3, (0, 0, 0), .3)); _not3(b, 50, 14, b.C1, 8, 8) if False else None
+
+@_nd('may_chu', 'Máy đánh chữ thư tình', 'Hoài cổ', .92, 17, 86, 80, ['#FFF7E6', '#3E6B75', '#1E3A42'])
+def _v(b):
+    n = int(b.u * 14) % 14; b.r(26, 2, 74, 42, 1, b.C1); b.chu('I love you', 50, 12, 36, 7, (160, 40, 60)); b.tim(50, 24, 9 * (1 + .1 * b.s_(2)), (225, 60, 90)); b.l([(32, 33), (32 + 36 * (n / 13.0), 33)], (120, 110, 100), 1.1); x = 4 * b.s_(1); b.r(12 + x, 34, 88 + x, 43, 4, (40, 40, 48)); [b.e(50 + e * 40 + x, 38.5, 3.4, None, (214, 190, 120)) for e in (-1, 1)]; b.c([(18, 42), (82, 42), (94, 82), (6, 82)], b.C3); b.c([(20, 42), (80, 42), (91, 78), (9, 78)], b.C2); b.r(26, 46, 74, 53, 2, (24, 30, 36)); b.chu('ROYAL', 50, 49.6, 22, 4, (214, 190, 120))
+    for r_ in range(3):
+        for q in range(9 - r_): k = r_ * 9 + q; X, Y = 19.6 + q * 7.6 + r_ * 3.8, 59 + r_ * 6.6; on = k == (n * 7) % 24; b.e(X, Y + (1 if on else 0), 2.8, None, (214, 190, 120)); b.e(X, Y + (1 if on else 0), 2.1, None, b.C1 if not on else (250, 120, 130))
+    b.r(30, 78, 70, 81, 1.2, b.C1)
+
+@_nd('vali', 'Va li du lịch xưa', 'Hoài cổ', .90, 14, 12, 82, ['#FDE7B0', '#A9683A', '#6B3F22'])
+def _v(b):
+    with b(50, 84, .03 * b.s_(1)): b.cl([(-13, -62), (-11, -74), (11, -74), (13, -62)], b.C3, 4.6); b.r(-42, -62, 42, 0, 6, b.C3); b.r(-40, -60, 40, -2, 5, b.C2); [b.r(e * 24 - 4, -62, e * 24 + 4, 0, 0, b.C3) for e in (-1, 1)]; [b.r(e * 24 - 5, -38, e * 24 + 5, -30, 1.4, _VA) for e in (-1, 1)]; [b.c([(x, y), (x + e1 * 11, y), (x, y + e2 * 11)], b.C3) for x, y, e1, e2 in ((-40, -60, 1, 1), (40, -60, -1, 1), (-40, -2, 1, -1), (40, -2, -1, -1))]; b.e(0, -43, 10, None, (70, 140, 180)); b.chu_xoay('PARIS', 0, -43, 15, 5, b.TR); b.r(-12, -27, 12, -12, 1.4, b.C1); b.chu_xoay('LOVE', 0, -19.5, 18, 7, (200, 50, 70)); b.sao(-31, -18, 4.4, b.C1, .2); b.tim(32, -16, 8, (230, 70, 90), .2)
+
+@_nd('kinh_retro', 'Kính retro & hoa', 'Hoài cổ', .52, 17, 50, 22, ['#FDE68A', '#F2784B', '#EC4899'])
+def _v(b):
+    with b(50, 26, .06 * b.s_(1)):
+        for e in (-1, 1): b.e(e * 23, 0, 20.4, None, b.pha(b.C2, (0, 0, 0), .2)); b.e(e * 23, 0, 19, None, b.C2); b.e(e * 23, 0, 15, None, (96, 54, 110)); b.e(e * 23, 2, 13.6, 12, (168, 76, 130)); x = -12 + 24 * ((b.u * 2) % 1); b.l([(e * 23 + x * .5 - 4, 9), (e * 23 + x * .5 + 3, -9)], b.M(b.TR, 200 * math.sin(math.pi * ((b.u * 2) % 1))), 2.6); [b.e(e * 38 + 4.4 * math.cos(q * 1.2566), -13 + 4.4 * math.sin(q * 1.2566), 3.4, None, b.C3) for q in range(5)]; b.e(e * 38, -13, 2.6, None, b.C1)
+        b.cl([(-5, -2), (0, -5), (5, -2)], b.C2, 4)
+
+@_nd('lua_trai', 'Lửa trại đêm', 'Thiên nhiên', 1.0, 15, 86, 80, ['#FFF1A8', '#FB923C', '#DC2626'], .8)
+def _v(b):
+    for k, f, p in ((1, b.C3, 0), (.72, b.C2, .3), (.42, b.C1, .55)): w = 3.6 * b.s_(2, p); b.c([(50 - 20 * k, 78), (50 - 25 * k, 62), (50 - 15 * k + w * .5, 78 - 36 * k), (50 - 7 * k, 78 - 28 * k), (50 + w, 78 - 64 * k - 3 * b.s_(3, p)), (50 + 11 * k, 78 - 34 * k), (50 + 18 * k - w * .4, 78 - 40 * k), (50 + 25 * k, 62), (50 + 20 * k, 78)], f)
+    for g in (.22, -.22):
+        with b(50, 82, g): b.r(-30, -5, 30, 5, 5, (120, 74, 42)); b.e(30 if g > 0 else -30, 0, 3.6, 5, (214, 160, 100)); b.e(30 if g > 0 else -30, 0, 1.8, 2.6, (160, 104, 60))
+    [b.e(22 + q * 11, 93 - 1.5 * (q % 2), 6, 4, (110, 116, 130)) for q in range(6)]; [b.e(x, y, 1.1, None, b.M(b.C1, f)) for q, x, y, f, a in b.bay(7, 50, 40, 38, 16)]
+
+@_nd('hong_don', 'Bông hồng tặng em', 'Hoa lá', 1.6, 10, 12, 70, ['#FFB3C1', '#E11D48', '#8C1030'])
+def _v(b):
+    w = 3 * b.s_(1); b.cl([(50, 156), (52, 110), (50 + w, 62)], (46, 125, 66), 4.4); b.l([(52, 120), (57, 117)], (46, 125, 66), 1.6); b.c([(52, 118), (70, 100), (90, 98), (80, 114), (62, 122)], (60, 150, 80)); b.cl([(54, 117), (70, 108), (84, 101)], (34, 100, 54), 1.1); b.c([(51, 136), (34, 120), (14, 120), (24, 134), (40, 140)], (46, 130, 68))
+    with b(50 + w, 44, .012 * w): [b.c([(0, 22), (x, 12), (x * 1.5, 24 + abs(x) * .1)], (46, 125, 66)) for x in (-16, 16)]; b.c([(0, 24), (-26, 12), (-30, -12), (-14, -26), (14, -26), (30, -12), (26, 12)], b.C3); b.c([(-4, 22), (-27, 8), (-28, -12), (-12, -10), (2, 6)], b.C2); b.c([(4, 22), (27, 8), (28, -12), (12, -10), (-2, 6)], b.pha(b.C2, b.C1, .18)); b.c([(-16, -14), (0, -28), (16, -14), (10, 6), (-10, 6)], b.C2); b.cl([(-9, -14), (0, -21), (9, -14), (4, -6), (-5, -8), (-2, -14)], b.C3, 2.6); b.cl([(-22, -8), (-12, 4), (0, 10), (12, 4), (22, -8)], b.pha(b.C2, b.C1, .5), 1.8)
+    for q, x, y, f, a in b.bay(2, 86, 60, 40, 5): b.tim(x, y, 9, b.M(b.C2, f))
+
+@_nd('anh_dao', 'Cây anh đào nở', 'Hoa lá', 1.0, 19, 14, 74, ['#FFE4EF', '#F9A8C9', '#7A4B32'])
+def _v(b):
+    b.c([(44, 94), (47, 66), (42, 52), (50, 58), (58, 46), (55, 66), (58, 94)], b.C3)
+    for q, (x, y, r) in enumerate(((28, 40, 19), (72, 40, 19), (50, 26, 23), (38, 20, 15), (64, 20, 15), (20, 50, 12), (80, 51, 12), (50, 44, 17))): x += .8 * b.s_(1, q * .12); b.e(x, y + 1.6, r, r * .9, b.pha(b.C2, b.C3, .18)); b.e(x, y, r * .96, r * .86, b.pha(b.C2, b.C1, (q % 3) * .25))
+    for q in range(26): a, r = q * 2.4, 34 * (q / 26.0) ** .5; x, y = 50 + r * 1.1 * math.cos(a), 34 + r * .74 * math.sin(a); [b.e(x + 1.7 * math.cos(i * 1.2566 + q), y + 1.7 * math.sin(i * 1.2566 + q), 1.3, None, b.C1) for i in range(5)]; b.e(x, y, .8, None, (236, 72, 120))
+    for q in range(9): a = (b.u + q / 9.0) % 1; b.e(14 + 72 * ((q * .618) % 1) + 4 * math.sin(a * 6 + q), 52 + 42 * a, 1.5, .9, b.M(b.C2, 255 * min(1, a * 6, (1 - a) * 4)), a * 8 + q)
+    b.c([(22, 94), (50, 91), (78, 94), (72, 98), (28, 98)], (130, 190, 110))
+
+@_nd('nam', 'Nấm đỏ chấm bi', 'Thiên nhiên', .98, 13, 12, 82, ['#FFFFFF', '#E23B3B', '#FFE9C9'])
+def _v(b):
+    for x, y, k, p in ((34, 92, 1, 0), (74, 93, .62, .3)):
+        with b(x, y, .05 * b.s_(1, p), k): b.c([(-12, 0), (-10, -34), (10, -34), (12, 0)], b.C3); b.mat(0, -17, 13, .46, .14); b.c([(-33, -34), (-22, -60), (0, -70), (22, -60), (33, -34), (0, -28)], b.pha(b.C2, (0, 0, 0), .22)); b.c([(-32, -36), (-21, -60), (0, -69), (21, -60), (32, -36), (0, -32)], b.C2); [b.e(X, Y, r, r * .8, b.C1) for X, Y, r in ((-16, -48, 5), (2, -57, 6), (18, -46, 4.6), (-1, -41, 3.6), (-25, -38, 3))]
+    for q in range(16): x = 4 + q * 6.2; b.c([(x - 2, 96), (x + 1.4 * b.s_(1, q * .1), 84 + 4 * (q % 3)), (x + 2, 96)], b.pha((60, 140, 70), (120, 190, 90), (q % 3) / 2.0))
+
+@_nd('co_4_la', 'Cỏ bốn lá may mắn', 'Thiên nhiên', 1.1, 11, 88, 24, ['#BBF7D0', '#22A652', '#14692F'], .2)
+def _v(b):
+    with b(50, 50, .08 * b.s_(1)):
+        b.cl([(0, 0), (4, 26), (14, 46)], b.C3, 5)
+        for q in range(4):
+            with b(0, 0, q * 1.5708 + .785): b.tim(0, -20, 34, b.C3, 3.1416 * 0); b.tim(0, -20, 31, b.C2); b.l([(0, -3), (0, -24)], b.pha(b.C2, b.C1, .6), 1.4)
+    b.lap(20, 18, 9, .1); b.lap(86, 40, 7, .6)
+
+# ---------------------------------------------------------------- GIÁNG SINH, TẾT, LỄ HỘI (thêm)
+@_nd('yeu_tinh', 'Yêu tinh giúp việc', 'Giáng sinh', 1.35, 13, 88, 72, ['#FDE68A', '#16803C', '#DC2626'])
+def _v(b):
+    with b(48, 130 - 3 * abs(b.s_(2)), .04 * b.s_(2)):
+        for e in (-1, 1): [b.r(e * 9 - 5, -34 + q * 6, e * 9 + 5, -28 + q * 6, 0, b.TR if q % 2 else b.C3) for q in range(4)]; b.c([(e * 9 - 5, -11), (e * 9 + 5, -11), (e * 9 + 6, -2), (e * 22, -5), (e * 20, 1), (e * 9 - 5 * e, 2)], b.C2); b.e(e * 22, -6, 2.4, None, _VA)
+        b.c([(-12, -62), (12, -62), (21, -30), (-21, -30)], b.C2); b.p([(-21, -33), (-14, -24), (-7, -33), (0, -24), (7, -33), (14, -24), (21, -33)], b.C2); b.r(-17, -44, 17, -39, 1, (50, 36, 30)); b.r(-4, -45, 4, -38, 1, _VA); b.cl([(-13, -58), (-25, -50), (-18, -42)], b.C2, 8); b.cl([(13, -58), (27, -62), (30, -74 + 2 * b.s_(2))], b.C2, 8); b.e(30, -79 + 2 * b.s_(2), 4.6, None, b.DA); b.p([(-13, -63), (-8, -55), (-3, -63), (3, -55), (8, -63), (13, -57), (13, -65), (-13, -65)], b.C3)
+        with b(0, -80, .05 * b.s_(1)): [b.c([(e * 17, -4), (e * 33, -13), (e * 19, 7)], b.DA) for e in (-1, 1)]; _dau_nguoi(b, 20, None, 'ha'); b.c([(-19, -8), (-12, -28), (6, -44), (20, -40), (14, -30), (19, -8)], b.C2); b.e(21 + b.s_(2), -40, 4, None, _VA); b.r(-21, -13, 21, -6, 3, b.C3)
+
+@_nd('chong_qua', 'Chồng hộp quà', 'Giáng sinh', 1.08, 15, 88, 82, ['#FDE68A', '#DC2626', '#15803D'], .1)
+def _v(b):
+    for q, (x0, y0, x1, y1, m, n) in enumerate(((12, 64, 88, 102, b.C2, b.C1), (20, 34, 66, 66, b.C3, b.TR), (58, 42, 90, 66, (59, 130, 246), b.C1), (32, 14, 56, 36, b.C1, b.C2))):
+        y = -1.4 * abs(b.s_(2, q * .15)) * (q > 0); b.r(x0, y0 + y, x1, y1 + y, 2, m); b.r(x0 - 2, y0 + y, x1 + 2, y0 + y + (y1 - y0) * .22, 1.6, b.pha(m, (0, 0, 0), .14)); w = (x1 - x0) * .07; c = (x0 + x1) / 2; b.r(c - w, y0 + y, c + w, y1 + y, 0, n); [b.c([(c, y0 + y), (c + e * w * 4, y0 + y - w * 3), (c + e * w * 4.6, y0 + y + .4)], n) for e in (-1, 1)]; b.e(c, y0 + y, w * 1.1, None, b.pha(n, (0, 0, 0), .15))
+    b.lap(14, 24, 9, .1); b.lap(84, 24, 8, .5); b.lap(40, 88, 7, .75)
+
+@_nd('noel_nhay', 'Noel nhảy theo nhạc', 'Giáng sinh', 1.34, 17, 12, 71, _NOEL)
+def _v(b):
+    d = b.s_(2); k = abs(b.s_(2))
+    with b(50 + 3 * d, 130 - 3 * k, .07 * d):
+        for e in (-1, 1): z = max(0, e * d); b.cl([(e * 9, -26), (e * (13 + 7 * z), -14 - 4 * z), (e * (13 + 12 * z), -5 - 8 * z)], b.C3, 12); b.e(e * (16 + 13 * z), -3 - 8 * z, 10, 5, (40, 34, 40))
+        b.c([(-22, -62), (-28, -38), (-22, -20), (0, -16), (22, -20), (28, -38), (22, -62), (0, -68)], b.C2); b.r(-4, -64, 4, -18, 2, b.TR); b.r(-28, -41, 28, -34, 1.6, (40, 34, 40)); b.r(-6, -43, 6, -32, 1.6, _VA)
+        for e in (-1, 1): y = -78 - 12 * e * d; b.cl([(e * 20, -58), (e * 35, -62 - 3 * e * d), (e * 38, y)], b.C2, 11); b.r(e * 38 - 7, y - 5, e * 38 + 7, y + 1, 2.6, b.TR); b.e(e * 38, y - 10, 6, None, (34, 120, 70))
+        with b(0, -84, -.08 * d): _dau_noel(b, 19, b.s_(2, .15)); [(b.l([(e * 8 - 6, -1.4), (e * 8 + 6, -1.4)], (20, 20, 28), 7)) for e in (-1, 1)]; b.l([(-18, -2.6), (18, -2.6)], (20, 20, 28), 2); [b.l([(e * 8 - 3, .6), (e * 8, -3.6)], (150, 160, 190), 1.4) for e in (-1, 1)]
+
+@_nd('mua_lan', 'Múa lân', 'Tết & Năm mới', 1.04, 19, 86, 78, ['#FDE68A', '#E02B2B', '#F59E0B'], .1)
+def _v(b):
+    d = b.s_(2); m = 4 + 4 * max(0, b.s_(4))
+    with b(50, 52 - 3 * abs(d), .08 * d):
+        for q in range(19): a = 2.4 + q * .25; b.l([(34 * math.cos(a), 33 * math.sin(a)), ((42 + 2 * b.s_(2, q * .1)) * math.cos(a), (41 + 2 * b.s_(2, q * .1)) * math.sin(a))], (b.TR, b.C1)[q % 2], 5)
+        b.e(0, 0, 35, 33, b.C2); b.c([(-14, -26), (0, -44), (14, -26)], b.C3); b.e(0, -30, 6, None, (34, 197, 94)); [(b.cl([(e * 28, -8), (e * 20, -24), (e * 6, -15)], b.TR, 6), b.e(e * 15, -6, 10, None, b.TR), b.e(e * 15, -6 + (4 if b.nh else 0), 5.6, 1.2 if b.nh else 5.6, b.DEN), b.e(e * 15 - 2, -8.4, 2, None, b.TR), b.e(e * 26, 10, 5, None, b.C3)) for e in (-1, 1)]; b.e(0, 6, 8, 6, _VA); b.c([(-25, 15), (0, 11), (25, 15), (20, 23 + m), (0, 29 + m), (-20, 23 + m)], (110, 16, 20)); b.c([(-24, 15), (0, 11), (24, 15), (0, 19)], b.TR); b.c([(-16, 23 + m), (0, 20 + m), (16, 23 + m), (0, 30 + m)], (244, 114, 130)); [b.l([(-18 + q * 6, 28 + m), (-18 + q * 6 + 1.4 * b.s_(2, q * .1), 38 + m)], b.TR, 4) for q in range(7)]
+
+@_nd('dua_hau', 'Dưa hấu ngày Tết', 'Tết & Năm mới', .92, 13, 12, 82, ['#FFE08A', '#2E8B45', '#14532D'])
+def _v(b):
+    with b(50, 50, .04 * b.s_(1)):
+        b.e(0, 2, 43, 37, b.C3); b.e(-1, 1, 41, 35.4, b.C2); [b.cl([(x * .5, -33), (x + 3, -14), (x - 3, 8), (x * .6, 35)], b.C3, 4) for x in (-32, -17, 17, 32)]; b.p([(0, -24), (20, -2), (0, 20), (-20, -2)], (200, 30, 36)); b.p([(0, -20.5), (17, -2), (0, 16.5), (-17, -2)], (224, 48, 48)); b.chu_xoay('XUÂN', 0, -2, 25, 11, b.C1); b.cl([(0, -34), (4, -42), (13, -43)], (90, 120, 50), 3)
+    b.lap(20, 18, 8, .2); b.lap(84, 70, 7, .65)
+
+@_nd('phao_tim', 'Pháo hoa trái tim', 'Lễ hội', .9, 26, 78, 26, ['#FFD6E4', '#F43F7A', '#FDE68A'], 1.0)
+def _v(b):
+    for q, (x, y, R, m) in enumerate(((34, 40, 27, b.C2), (68, 36, 22, b.C3), (52, 62, 18, b.C1))):
+        a = (b.u + q / 3.0) % 1
+        if a < .15: z = a / .15; b.l([(x, 88 - (88 - y) * z), (x, min(89, 94 - (88 - y) * z))], b.M(m, 230), 1); continue
+        z = (a - .15) / .85; k = R * (1 - (1 - z) ** 3); f = 255 * min(1, (1 - z) * 2.2)
+        for lop in (1, .62):
+            for i in range(26): t = i * 6.2832 / 26; px, py = 16 * math.sin(t) ** 3 / 17.0, -(13 * math.cos(t) - 5 * math.cos(2 * t) - 2 * math.cos(3 * t) - math.cos(4 * t)) / 17.0; b.l([(x + px * k * lop * .86, y + py * k * lop * .86 + 5 * z * z), (x + px * k * lop, y + py * k * lop + 7 * z * z)], b.M(m, f), .8); b.e(x + px * k * lop, y + py * k * lop + 7 * z * z, .8, None, b.M(b.TR, f))
+
+@_nd('dia_disco', 'Quả cầu disco', 'Lễ hội', 1.12, 15, 50, 16, ['#FFFFFF', '#B9C6E0', '#A78BFA'], .7)
+def _v(b):
+    ms = ((255, 110, 180), (110, 200, 255), (255, 220, 110), b.TR); b.l([(50, 0), (50, 22)], (170, 178, 192), 1.4); b.r(45, 18, 55, 25, 2, (130, 138, 154)); R = 38; b.e(50, 62, R, None, (70, 78, 110))
+    s_o = b.u * 16; fr, dich = s_o % 1, int(s_o)
+    for i in range(-4, 5):
+        la = i * .335; y = R * math.sin(la); r = R * math.cos(la); dy = R * .335 * math.cos(la) * .43
+        for q in range(16):
+            lo = (q + fr) / 16.0 * 3.1416 - 1.5708; x = r * math.sin(lo); w = r * .19635 * math.cos(lo) * .42
+            if w > .35: g = ((q - dich) % 16 * 7 + i * 5) % 11; b.p([(50 + x - w, 62 + y - dy), (50 + x + w, 62 + y - dy), (50 + x + w, 62 + y + dy), (50 + x - w, 62 + y + dy)], ms[g] if g < 4 else b.pha((96, 106, 146), b.C1, .25 + .5 * math.cos(lo) * math.cos(la + .5)))
+    b.lap(34, 42, 12, .1); b.lap(70, 56, 10, .45); b.lap(46, 84, 9, .8)
+
+for _k, _n in (('guitar', _NC), ('micro_co', _NC), ('goc_van', _GV), ('ke_van', _GV), ('day_den', _GV), ('vien_hoa', _GV), ('tim_day', _GV), ('chu_relax', _BC), ('chu_vibes', _BC), ('chu_love_songs', _BC), ('top_hits', _BC), ('chu_live', _BC), ('on_air', _BC), ('rec', _BC)): KIEU_TT[_k]['nhom'] = _n
+NHOM_TT = ['Tất cả', 'Đang dùng', 'Giáng sinh', 'Tết & Năm mới', 'Kêu gọi kênh', _BC, _GV, 'Nhân vật', 'Thú cưng', 'Biểu cảm', 'Trái tim', 'Hoa lá', 'Lấp lánh', 'Âm nhạc', _NC, 'Hoài cổ', 'Thiên nhiên', 'Xe & Du lịch', 'Món ngon', 'Lễ hội']
+
 def _gop_nhac_gia(tong, fps):
     return nhac_gia(max(2, int(math.ceil(tong * fps)) + 2), fps)
 
@@ -6540,6 +8856,13 @@ def tao_thumb_dong(loai, ma):
             ds, nho = [], {}
             for i in range(int(D * fps)):
                 k = ve_sub({'kieu': ma}, w, h_, i / float(fps), D, None, nho); nen = Image.new('RGB', (W * Q, H * Q), (51, 58, 72))
+                nen.paste(k, ((W * Q - w) // 2, (H * Q - h_) // 2), k); ds.append(nen.resize((W, H), Image.LANCZOS))
+        elif loai == 'tt':
+            tl, Q = KIEU_TT[ma]['tl'], 2; w = W * Q * .94
+            if w * tl > H * Q * .94: w = H * Q * .94 / tl
+            w, h_ = int(w) // 2 * 2, int(w * tl) // 2 * 2; ds, nho = [], {}
+            for i in range(int(TT_LAP * fps)):
+                k = ve_tt({'kieu': ma}, w, h_, i / (TT_LAP * fps), nho); nen = Image.new('RGB', (W * Q, H * Q), (51, 58, 72))
                 nen.paste(k, ((W * Q - w) // 2, (H * Q - h_) // 2), k); ds.append(nen.resize((W, H), Image.LANCZOS))
         elif loai.startswith('vb_'):
             v = {**vb_mac_dinh(), 'chu': 'Văn bản', 'mau_chu': 'vangvien', 'co': 30, 'x': 50, 'y': 50, 'vao': 'khong', 'ra': 'khong'}
@@ -6682,7 +9005,7 @@ def tao_preview_loi(cfg, text, video_path=''):
     return False, "ffmpeg không dựng được bản xem thử: " + loi
 
 
-def tao_preview_tong(cfg, text, video_path='', khung='', logo='', logo_pos='tr', logo_size=12, bo_cuc=None, tag='pv', cfg_song=None, hieu_ung_video=None, nhac='', van_ban=None, cfg_sub=None):
+def tao_preview_tong(cfg, text, video_path='', khung='', logo='', logo_pos='tr', logo_size=12, bo_cuc=None, tag='pv', cfg_song=None, hieu_ung_video=None, nhac='', van_ban=None, cfg_sub=None, cfg_tt=None, ra=None, trong=False, sub_logo=None):
     """Dựng bản XEM TRƯỚC TỔNG HỢP đúng như khi render: video nền + khung PNG + logo (+ lời nếu bật).
     Không bật lời -> ảnh tĩnh (rất nhanh). Có lời -> clip ngắn tự lặp.
     Trả về (True, đường_dẫn, 'img'|'video') hoặc (False, thông_báo_lỗi, '')."""
@@ -6706,7 +9029,7 @@ def tao_preview_tong(cfg, text, video_path='', khung='', logo='', logo_pos='tr',
     co_song = bool(cfg_song and cfg_song.get('kieu') in KIEU_SONG)
     ds_hu = [m for m in (hieu_ung_video or []) if m in HIEU_UNG_VIDEO]
     ds_vb = vb_co_chu(van_ban)
-    dong_video = co_loi or co_song or bool(ds_hu) or bool(ds_vb) or bool(ds_khung_xem) or bool(sub_co(cfg_sub))      # có thứ chuyển động -> dựng clip ngắn thay vì ảnh tĩnh
+    dong_video = (ra and not ra.endswith('.jpg')) or co_loi or co_song or bool(ds_hu) or bool(ds_vb) or bool(ds_khung_xem) or bool(sub_co(cfg_sub)) or bool(tt_co(cfg_tt))      # có thứ chuyển động -> dựng clip ngắn thay vì ảnh tĩnh
     if (co_loi or ds_vb) and not ffmpeg_co_loc_ass():
         return False, "Bản ffmpeg đang dùng không có bộ lọc 'ass' (libass) nên không dựng được lời / văn bản.", ''
 
@@ -6717,7 +9040,7 @@ def tao_preview_tong(cfg, text, video_path='', khung='', logo='', logo_pos='tr',
             except Exception: pass
     stamp = int(_t.time() * 1000)
     ass_name = f"{tag}_{stamp}.ass"
-    out_name = f"{tag}_{stamp}.mp4" if dong_video else f"{tag}_{stamp}.jpg"
+    out_name = ra or (f"{tag}_{stamp}.mp4" if dong_video else f"{tag}_{stamp}.jpg")
 
     tong = max(6.0, 2.2 * len(ds_khung_xem), min(20.0, float(cfg_sub.get('hien') or 5)) + 1.0 if sub_co(cfg_sub) else 0)
     if co_loi:
@@ -6739,6 +9062,7 @@ def tao_preview_tong(cfg, text, video_path='', khung='', logo='', logo_pos='tr',
     else:
         inputs = ["-f", "lavfi", "-i", f"color=c=0x1e293b:s={pw}x{ph}:r=30"]
     fc = f"[0:v]scale={pw}:{ph},setsar=1,format=yuv420p[b0]"
+    if trong: inputs = ["-f", "lavfi", "-i", f"color=c=black@0.0:s={pw}x{ph}:r=30,format=yuva420p"]; fc = "[0:v]null[b0]"      # lớp trong suốt
     label, idx = "b0", 1
     fps_pv = 30
     if ds_hu:
@@ -6783,8 +9107,12 @@ def tao_preview_tong(cfg, text, video_path='', khung='', logo='', logo_pos='tr',
             inputs += nguon.dau_vao()
             fc += ";" + nguon.bo_loc(idx, label, "sng"); label, idx = "sng", idx + 1
     if sub_co(cfg_sub):
-        goi_s = chuan_bi_sub(cfg_sub, pw, ph, fps_pv, 0.0, tong, os.path.abspath(PREVIEW_DIR), f"{tag}_{stamp}_s", logo, mot_lan=True)
+        goi_s = chuan_bi_sub(cfg_sub, pw, ph, fps_pv, 0.0, tong, os.path.abspath(PREVIEW_DIR), f"{tag}_{stamp}_s", sub_logo or logo, mot_lan=True)
         if goi_s: d_s, ex, label = loc_sub(goi_s, label, idx); fc += ";" + d_s; inputs += ex; idx += 1
+
+    if tt_co(cfg_tt):
+        goi_t = chuan_bi_tt(cfg_tt, pw, ph, fps_pv, 0.0, tong + 5, os.path.abspath(PREVIEW_DIR), f"{tag}_{stamp}_t", xem=True)
+        if goi_t: d_t, ex, label, so_ = loc_tt(goi_t, label, idx); fc += ";" + d_t; inputs += ex; idx += so_
 
     if ds_vb:       # bản xem trước ngắn: luôn cho thấy đủ lúc vào - đang hiện - lúc ra
         ds_xem = [{**v, 'khi': 'suot'} if v.get('khi', 'suot') == 'suot' else {**v, 'khi': 'dau', 'hien': min(float(v.get('hien') or 6), tong - .6)} for v in ds_vb]
@@ -6795,9 +9123,11 @@ def tao_preview_tong(cfg, text, video_path='', khung='', logo='', logo_pos='tr',
     loi = ''
     for dd in thu:
         chuoi = ([_loc_van_ban(vb_lop, dd is not None)] if vb_lop else []) + ([_vf_ass(ass_name, dd or '')] if co_loi else [])
+        if trong: chuoi = [c.replace('ass=filename=', 'ass=alpha=1:filename=') for c in chuoi]
         fc2 = fc + f";[{label}]{','.join(chuoi) or 'null'}[outv]"
         cmd = [FFMPEG_EXE, "-y"] + ([] if nguon else ["-nostdin"]) + inputs + ["-filter_complex", fc2, "-map", "[outv]"]
-        if dong_video:
+        if trong: cmd += ["-t", f"{tong:.2f}", "-r", "30", *LOP_MA_HOA, out_name]
+        elif dong_video:
             cmd += ["-t", f"{tong:.2f}", "-an", "-pix_fmt", "yuv420p", "-r", "30", "-c:v", "libx264",
                     "-preset", "ultrafast", "-crf", "23", "-movflags", "+faststart", out_name]
         else:
@@ -6815,6 +9145,119 @@ def tao_preview_tong(cfg, text, video_path='', khung='', logo='', logo_pos='tr',
         loi = err.decode(errors='ignore')[-300:]
     return False, "ffmpeg không dựng được bản xem trước: " + loi, ''
 
+
+# =========================================================================
+# XEM TRƯỚC THEO LỚP: nền, khung, logo, sóng, subscribe, nhãn dán, chữ, lời là các lớp riêng chồng lên nhau ngay trong giao diện.
+# Kéo tới đâu lớp đó chạy theo tới đó, không phải dựng lại video; lớp nào đổi nội dung thì chỉ dựng lại đúng lớp đó.
+# =========================================================================
+_LOP_KHOA, _LOP_KHOA_G = {}, threading.Lock()
+
+def _lop_dung(khoa, duoi, dung):
+    """Dựng 1 lớp nếu chưa có sẵn. dung(đường_dẫn_tạm) tạo file. Trả về tên file trong thư mục Preview."""
+    import hashlib as _h
+    ten = f"lop_{_h.md5(repr(khoa).encode('utf-8', 'ignore')).hexdigest()[:20]}{duoi}"; p = os.path.abspath(os.path.join(PREVIEW_DIR, ten))
+    with _LOP_KHOA_G: k = _LOP_KHOA.setdefault(ten, threading.Lock())
+    with k:
+        if not (os.path.exists(p) and os.path.getsize(p) > 60):
+            tam = p[:-len(duoi)] + '_tam' + duoi
+            try: dung(tam); os.replace(tam, p)
+            finally:
+                if os.path.exists(tam): os.remove(tam)
+        else: os.utime(p)
+    return ten
+
+def _lop_don():
+    """Chỉ giữ 150 lớp dùng gần nhất."""
+    try:
+        ds = sorted((os.path.join(PREVIEW_DIR, f) for f in os.listdir(PREVIEW_DIR) if f.startswith('lop_') and '_tam' not in f), key=os.path.getmtime)
+        for f in ds[:-150]: os.remove(f)
+    except Exception: pass
+
+def _webm(ra, vao, w, h, fps):
+    return [FFMPEG_EXE, "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{w}x{h}", "-framerate", str(fps), "-i", vao, *LOP_MA_HOA, ra]
+LOP_MA_HOA = ["-an", "-pix_fmt", "yuva420p", "-c:v", "libvpx", "-auto-alt-ref", "0", "-deadline", "realtime", "-cpu-used", "8", "-threads", "1", "-b:v", "4M", "-crf", "12", "-qmin", "4", "-qmax", "36"]
+
+def tao_preview_lop(cfg, text, video_path='', khung='', logo='', logo_pos='tr', logo_size=12, bo_cuc=None, tag='pv', cfg_song=None, hieu_ung_video=None, nhac='', van_ban=None, cfg_sub=None, cfg_tt=None, bao=None):
+    """Trả về (True, file nền, 'img'|'video', [các lớp từ dưới lên]). Lỗi ở đâu thì báo lỗi để giao diện dùng cách xem trước cũ."""
+    from PIL import Image, ImageOps
+    os.makedirs(PREVIEW_DIR, exist_ok=True); _lop_don()
+    mt = lambda f: (f, os.path.getmtime(f)) if f and os.path.exists(f) else ''
+    pw, ph, co_video = 800, 450, bool(video_path) and os.path.exists(video_path)
+    if co_video:
+        w0, h0 = lay_kich_thuoc_video(video_path)
+        if w0 and h0: sc = min(1.0, 800.0 / max(w0, h0)); pw, ph = max(2, int(w0 * sc) // 2 * 2), max(2, int(h0 * sc) // 2 * 2)
+        else: co_video = False
+    vid, viec = video_path if co_video else '', []
+    def tong(khoa, duoi, **kw):      # dựng 1 lớp phủ kín khung hình bằng chính bộ dựng của bản xem trước cũ
+        import hashlib as _h
+        def dung(ra):
+            t_ = 'lx' + _h.md5((ra + str(time.time())).encode()).hexdigest()[:12]
+            try:
+                ok, loi, _ = tao_preview_tong(**{**dict(cfg=None, text='', video_path=vid, tag=t_, ra=os.path.basename(ra), trong=duoi == '.webm'), **kw})
+                if not ok: raise RuntimeError(loi)
+            finally:
+                for f in os.listdir(PREVIEW_DIR):
+                    if f.startswith(t_ + '_'):
+                        try: os.remove(os.path.join(PREVIEW_DIR, f))
+                        except Exception: pass
+        return _lop_dung((khoa, pw, ph, 2), duoi, dung)
+    hu = [m for m in (hieu_ung_video or []) if m in HIEU_UNG_VIDEO]; nhip = any(HIEU_UNG_VIDEO[m][1] == 'nhip' for m in hu); dong = co_video or bool(hu)
+    viec.append(({}, lambda: tong(('nen', mt(vid), hu, mt(nhac) if nhip else ''), '.mp4' if dong else '.jpg', hieu_ung_video=hu, nhac=nhac if nhip else '')))
+    day = dict(loai='v', kieu='day', x0=50, y0=50, s0=100)      # lớp phủ kín khung: dời bằng độ lệch so với chỗ đã dựng
+    ds_kh = [f for f in khung['ds'] if os.path.exists(f)][:8] if isinstance(khung, dict) else []
+    if len(ds_kh) == 1 or (isinstance(khung, str) and khung and os.path.exists(khung)):
+        f_k = ds_kh[0] if ds_kh else khung
+        def ve_k(ra):
+            with Image.open(f_k) as g: g.convert('RGBA').resize((pw, ph), Image.LANCZOS).save(ra)
+        viec.append(({**day, 'k': 'khung', 'loai': 'i'}, lambda: _lop_dung(('khung', mt(f_k), pw, ph), '.png', ve_k)))
+    elif ds_kh: viec.append(({**day, 'k': 'khung'}, lambda: tong(('khung_n', [mt(f) for f in ds_kh], khung.get('doi'), khung.get('tg_doi')), '.webm', khung=khung)))
+    if logo and os.path.exists(logo):
+        with Image.open(logo) as g: tl = g.height / float(g.width)
+        def ve_l(ra):
+            with Image.open(logo) as g: g = g.convert('RGBA'); w = min(g.width, 480); g.resize((w, max(1, int(w * tl))), Image.LANCZOS).save(ra)
+        viec.append(({'k': 'logo', 'loai': 'i', 'kieu': 'rieng', 'tl': tl, 'nam': True}, lambda: _lop_dung(('logo', mt(logo)), '.png', ve_l)))
+    if cfg_song and cfg_song.get('kieu') in KIEU_SONG:
+        cs = {**{k: v for k, v in cfg_song.items() if k not in ('song_x', 'song_y')}, 'song_x': 50.0, 'song_y': 50.0}; sw, sh = song_kich_thuoc(cs, pw, ph)[:2]
+        viec.append(({**day, 'k': 'song', 's0': float(cfg_song.get('song_size') or KIEU_SONG[cs['kieu']]['rong']), 'hop': [sw * 100.0 / pw, sh * 100.0 / ph], 'nhip': True}, lambda: tong(('song', sorted(cs.items(), key=str), mt(nhac)), '.webm', cfg_song=cs, nhac=nhac)))
+    if sub_co(cfg_sub):
+        sb = {**sub_co(cfg_sub), 'x': 50.0, 'y': 50.0}; bw, bh = sub_kich_thuoc(sb, pw, ph)
+        viec.append(({**day, 'k': 'sub', 's0': float(sb.get('co') or KIEU_SUB[sb['kieu']][2]), 'hop': [bw * 100.0 / pw, bh * 100.0 / ph]}, lambda: tong(('sub', sorted(sb.items(), key=str), mt(logo), mt(sb.get('anh'))), '.webm', cfg_sub=sb, logo='', sub_logo=logo)))
+    for i, v in enumerate(tt_co(cfg_tt)):
+        tw, th = tt_kich_thuoc(v, pw, ph); kin = v['kieu'] in KIEU_TT and KIEU_TT[v['kieu']]['rong'] >= 96 and KIEU_TT[v['kieu']]['tl'] > .5
+        W = next((b for b in (128, 192, 288, 432, 640) if b >= max(tw, th)), 640); z = W / float(max(tw, th)); W, H = max(16, int(tw * z) // 2 * 2), max(16, int(th * z) // 2 * 2)      # cỡ theo nấc: kéo to nhỏ ít phải vẽ lại
+        v1 = {**v, 'lat': False}; khoa = ('tt', 3, v['kieu'], mt(v.get('anh')), v.get('mau'), v.get('dong') if v['kieu'] == 'anh' else '', W, H)
+        def ve_t(ra, v1=v1, W=W, H=H):
+            pr = subprocess.Popen(_webm(ra, "pipe:0", W, H, 20), stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+            try:
+                for kh in _tt_khung_hinh(v1, W, H, 20): pr.stdin.write(kh.tobytes())
+            finally: pr.stdin.close(); pr.wait()
+            if pr.returncode != 0: raise RuntimeError('không dựng được nhãn dán xem trước')
+        viec.append(({'k': f'tt{i}', 'u': v.get('uid', i), 'loai': 'v', 'kieu': 'rieng', 'tl': th / float(tw), 'nam': not kin}, lambda khoa=khoa, ve_t=ve_t: _lop_dung(khoa, '.webm', ve_t)))
+    for v in vb_co_chu(van_ban):
+        v1 = {k: q for k, q in v.items() if k != '_k'}
+        viec.append(({**day, 'k': f"vb{v.get('_k', 0)}", 'x0': float(v['x']), 'y0': float(v['y']), 's0': float(v['co'])}, lambda v1=v1: tong(('vb', sorted(v1.items(), key=str), mt(nhac)), '.webm', van_ban=[v1], nhac=nhac)))
+    if cfg:
+        x0, y0 = (cfg['lyric_x'], cfg['lyric_y']) if cfg.get('lyric_x') is not None and cfg.get('lyric_y') is not None else VT_LOI_MAC_DINH.get(cfg.get('vi_tri'), (50, 90))
+        viec.append(({**day, 'k': 'loi', 'x0': float(x0), 'y0': float(y0), 's0': float(cfg.get('co_chu') or 6)}, lambda: tong(('loi', sorted(cfg.items(), key=str), text), '.webm', cfg=cfg, text=text)))
+    ten, khoa_t = [None] * len(viec), threading.Lock()
+    def gop(): return [{**d, 'url': '/rsp_preview/' + t} if t else {**d, 'cho': True} for (d, _), t in zip(viec[1:], ten[1:])]
+    def lam(ds):
+        for i in ds:
+            ten[i] = viec[i][1]()
+            if bao and ten[0]:
+                with khoa_t: bao(os.path.join(PREVIEW_DIR, ten[0]), 'video' if dong else 'img', gop())      # xong lớp nào hiện lớp đó
+    nang = lambda d: d.get('k') in ('song', 'sub') or 'u' in d      # các lớp vẽ bằng Python: làm lần lượt, vẽ cùng lúc chỉ tranh nhau và chậm hơn nhiều
+    lam([0]); A_, B_ = [i for i in range(1, len(viec)) if not nang(viec[i][0])], [i for i in range(1, len(viec)) if nang(viec[i][0])]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+        for f in [ex.submit(lam, q) for q in (A_, B_) if q]: f.result()
+    return True, os.path.join(PREVIEW_DIR, ten[0]), 'video' if dong else 'img', gop()
+
+def tao_preview(*tham_so, bao=None):
+    """Xem trước theo lớp; máy nào không dựng được lớp trong suốt thì dùng bản gộp như cũ."""
+    try: return tao_preview_lop(*tham_so, bao=bao)
+    except Exception as e:
+        print(f"ℹ️ Không xem trước theo lớp được ({str(e)[:160]}) -> dùng cách gộp.")
+        return (*tao_preview_tong(*tham_so), [])
 
 def tao_thumb_mot(ten, p, ds_font):
     # Ảnh minh hoạ 1 kiểu chữ (chữ "Hôm nay" đang hát dở), lưu cache theo nội dung kiểu nên chỉ dựng 1 lần.
@@ -6929,7 +9372,7 @@ def fmt_mmss(total):
     m, sec = divmod(rest, 60)
     return f"{h}:{m:02d}:{sec:02d}" if h else f"{m:02d}:{sec:02d}"
 
-def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, ds_nhac_suno, file_intro, file_outro, target_seconds, output_dir, hieu_ung, tg_hieu_ung, v_speed, che_do_nhac, chat_luong, update_status_func=None, index=0, file_khung="", che_do_video="gop", cfg_loi=None, ds_nhac_chuan=None, file_logo="", logo_pos="tr", logo_size=12, bo_cuc=None, cfg_song=None, hieu_ung_video=None, van_ban=None, khung_lich=None, cfg_sub=None):
+def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, ds_nhac_suno, file_intro, file_outro, target_seconds, output_dir, hieu_ung, tg_hieu_ung, v_speed, che_do_nhac, chat_luong, update_status_func=None, index=0, file_khung="", che_do_video="gop", cfg_loi=None, ds_nhac_chuan=None, file_logo="", logo_pos="tr", logo_size=12, bo_cuc=None, cfg_song=None, hieu_ung_video=None, van_ban=None, khung_lich=None, cfg_sub=None, cfg_tt=None):
     project_temp = None
     try:
         flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
@@ -6963,7 +9406,7 @@ def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, d
         ds_vb = vb_co_chu(van_ban)
         if ds_vb and not ffmpeg_co_loc_ass():
             print(f"⚠️ [DỰ ÁN {safe_name}] Bản ffmpeg đang dùng không có bộ lọc 'ass' -> bỏ qua văn bản."); ds_vb = []
-        co_lop_nhac = co_song or bool(ds_nhip) or bool(ds_vb) or bool(khung_trong_lich(khung_lich)) or bool(sub_co(cfg_sub))      # sóng nhạc / hiệu ứng theo nhịp: phải dựng lại toàn bộ video ở bước cuối
+        co_lop_nhac = co_song or bool(ds_nhip) or bool(ds_vb) or bool(khung_trong_lich(khung_lich)) or bool(sub_co(cfg_sub)) or bool(tt_co(cfg_tt))      # sóng nhạc / hiệu ứng theo nhịp: phải dựng lại toàn bộ video ở bước cuối
         def _map(p):
             # Có lời / sóng nhạc: chừa 2-12% cho bước tạo lời và 50-99% cho bước dựng lại video cuối (rất tốn thời gian)
             return (12 + (p - 5) * 38.0 / 87.0) if (co_loi or co_lop_nhac) else p
@@ -7304,7 +9747,12 @@ def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, d
             except Exception as e:
                 song_nguon, nhip_lop, ly_do_khong_song = None, [], str(e)[:80]
                 print(f"⚠️ [DỰ ÁN {safe_name}] Không vẽ được sóng nhạc, xuất video không có sóng:\n{traceback.format_exc()[-600:]}")
-        sub_goi = None
+        sub_goi, tt_goi = None, None
+        if tt_co(cfg_tt):
+            try:
+                print(f"🌸 [DỰ ÁN {safe_name}] Đang dựng {len(tt_co(cfg_tt))} nhãn dán trang trí: " + ', '.join(tt_ten(v) for v in tt_co(cfg_tt)))
+                tt_goi = chuan_bi_tt(cfg_tt, w, h, chung_fps, khoang_vb[0], khoang_vb[1], project_temp, 'tt') or None
+            except Exception: print(f"⚠️ [DỰ ÁN {safe_name}] Không dựng được nhãn dán trang trí:\n{traceback.format_exc()[-400:]}")
         if sub_co(cfg_sub):
             try:
                 sub_goi = chuan_bi_sub(cfg_sub, w, h, chung_fps, khoang_vb[0], khoang_vb[1], project_temp, 'sub', file_logo)
@@ -7314,23 +9762,23 @@ def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, d
         if ds_vb and not vb_lop:      # phân tích nhạc lỗi: vẫn giữ chữ, chỉ bỏ phần đập theo nhịp thật
             try: vb_lop = tao_van_ban(ds_vb, w, h, tong_thoi_gian_nhac, project_temp, khoang=khoang_vb)
             except Exception: print(f"⚠️ [DỰ ÁN {safe_name}] Không dựng được văn bản:\n{traceback.format_exc()[-400:]}")
-        lop_nhac = bool(song_nguon or nhip_lop or vb_lop or khung_lop or sub_goi)
+        lop_nhac = bool(song_nguon or nhip_lop or vb_lop or khung_lop or sub_goi or tt_goi)
 
         def _dung_cuoi(dich, ass):
             """Dựng lại video cuối với sóng nhạc / hiệu ứng nhịp / lời. Sóng lỗi thì thử lại chỉ với lời. Trả về True nếu ra file."""
             nonlocal ly_do_khong_song
-            nhan_buoc = " + ".join([t for t, c in (("khung", khung_lop), ("sóng nhạc", song_nguon or nhip_lop), ("subscribe", sub_goi), ("văn bản", vb_lop), ("lời", ass)) if c])
+            nhan_buoc = " + ".join([t for t, c in (("khung", khung_lop), ("sóng nhạc", song_nguon or nhip_lop), ("subscribe", sub_goi), ("trang trí", tt_goi), ("văn bản", vb_lop), ("lời", ass)) if c])
             def _on(ten, pct): stage_final(index, f"Ghép {nhan_buoc} - {ten}", "pink-400", pct)
             font_loi = (cfg_loi or {}).get('font') if ass else ''
             if lop_nhac:
                 if ghep_loi_vao_video(F_LOOP, F_NHAC_TAM, ass, project_temp, dich, chat_luong, flags, du_kien_tong_dur, _on, safe_name, font_loi,
-                                      song=song_nguon, nhip=nhip_lop, so_khung=so_khung, kich_thuoc=(w, h), fps_song=fps_song, van_ban=vb_lop, khung=khung_lop, chan_loi=chan_loi, sub=sub_goi, fps_ra=chung_fps):
+                                      song=song_nguon, nhip=nhip_lop, so_khung=so_khung, kich_thuoc=(w, h), fps_song=fps_song, van_ban=vb_lop, khung=khung_lop, chan_loi=chan_loi, sub=sub_goi, fps_ra=chung_fps, trang_tri=tt_goi):
                     if song_nguon and song_nguon.loi: ly_do_khong_song = song_nguon.loi
                     return True
                 ly_do_khong_song = "ghép lỗi, xem log.txt"
                 if vb_lop and (song_nguon or nhip_lop):      # thử lại không có sóng, vẫn giữ chữ
-                    if ghep_loi_vao_video(F_LOOP, F_NHAC_TAM, ass, project_temp, dich, chat_luong, flags, du_kien_tong_dur, _on, safe_name, font_loi, van_ban=vb_lop, khung=khung_lop, kich_thuoc=(w, h), chan_loi=chan_loi, sub=sub_goi, fps_ra=chung_fps): return True
-            return bool(ass or khung_lop or sub_goi) and ghep_loi_vao_video(F_LOOP, F_NHAC_TAM, ass, project_temp, dich, chat_luong, flags, du_kien_tong_dur, _on, safe_name, font_loi, khung=khung_lop, kich_thuoc=(w, h), chan_loi=chan_loi, sub=sub_goi, fps_ra=chung_fps)
+                    if ghep_loi_vao_video(F_LOOP, F_NHAC_TAM, ass, project_temp, dich, chat_luong, flags, du_kien_tong_dur, _on, safe_name, font_loi, van_ban=vb_lop, khung=khung_lop, kich_thuoc=(w, h), chan_loi=chan_loi, sub=sub_goi, fps_ra=chung_fps, trang_tri=tt_goi): return True
+            return bool(ass or khung_lop or sub_goi or tt_goi) and ghep_loi_vao_video(F_LOOP, F_NHAC_TAM, ass, project_temp, dich, chat_luong, flags, du_kien_tong_dur, _on, safe_name, font_loi, khung=khung_lop, kich_thuoc=(w, h), chan_loi=chan_loi, sub=sub_goi, fps_ra=chung_fps, trang_tri=tt_goi)
 
         da_ghep_loi = False
         xuat_hai_ban = bool(loi_ok and cfg_loi and cfg_loi.get('xuat_ca_hai'))
@@ -7487,7 +9935,7 @@ import time, json, hashlib, asyncio, webbrowser, copy
 import urllib.request
 from urllib.parse import urljoin
 
-APP_VERSION = "9.3.2"
+APP_VERSION = "9.3.3"
 # Link tới file version.json trên mạng (xem hướng dẫn: GitHub raw / hosting bất kỳ, phải là HTTPS)
 UPDATE_URL = "https://raw.githubusercontent.com/duongcamphong/renstudio/main/version.json"
 LAUNCHER_VERSION = int(os.environ.get('RSP_LAUNCHER_VERSION', '999'))   # 999 = chạy từ mã nguồn
@@ -7584,7 +10032,8 @@ def _nhac_xem_thu(d):
 def bc_mac_dinh():
     return {'loi': None, 'logo': None, 'khung': [50.0, 50.0, 100.0], 'loi_size': None, 'logo_size': None, 'song': None, 'song_size': None}
 
-def tinh_handles(bc, vi_tri_loi, co_chu, show_loi, logo_file, logo_pos, logo_size, co_khung, kieu_song=None, van_ban=None, sub=None):
+_UID_TT = [0]
+def tinh_handles(bc, vi_tri_loi, co_chu, show_loi, logo_file, logo_pos, logo_size, co_khung, kieu_song=None, van_ban=None, sub=None, tt=None):
     """Dữ liệu các chấm kéo thả trên bản xem trước (x, y, size tính theo % khung hình)."""
     loi = bc.get('loi') or VT_LOI_MAC_DINH.get(vi_tri_loi, (50, 90))
     lg = bc.get('logo') or VT_LOGO_GOC.get(logo_pos, (92, 10))
@@ -7598,11 +10047,16 @@ def tinh_handles(bc, vi_tri_loi, co_chu, show_loi, logo_file, logo_pos, logo_siz
     sg = bc.get('song') or (50, s_['y'] if s_ else 72)
     chu = {f'vb{i}': {'x': v['x'], 'y': v['y'], 'size': v['co'], 'show': bool((v.get('chu') or '').strip())} for i, v in enumerate(van_ban or [])}
     for i in range(len(chu), 4): chu[f'vb{i}'] = {'x': 50, 'y': 50, 'size': 8, 'show': False}
+    for v in tt or []:
+        if 'uid' not in v: _UID_TT[0] += 1; v['uid'] = _UID_TT[0]
+    for i in range(TT_TOI_DA):
+        v = (tt or [])[i] if i < len(tt or []) else None
+        chu[f'tt{i}'] = {'x': v['x'], 'y': v['y'], 'size': v['co'], 'show': True, 'u': v['uid'], 'mo': v.get('mo', 100), 'lat': bool(v.get('lat'))} if v else {'x': 50, 'y': 50, 'size': 18, 'show': False}
     sb = sub_co(sub)
     chu['sub'] = {'x': sb['x'], 'y': sb['y'], 'size': sb['co'] or KIEU_SUB[sb['kieu']][2], 'show': True} if sb else {'x': 50, 'y': 30, 'size': 30, 'show': False}
     return {**chu, 'song': {'x': sg[0], 'y': sg[1], 'size': float(bc.get('song_size') or (s_['rong'] if s_ else 50)), 'show': bool(s_)},
             'loi': {'x': loi[0], 'y': loi[1], 'size': cc, 'show': bool(show_loi)},
-            'logo': {'x': lg[0], 'y': lg[1], 'size': ls, 'show': co_logo},
+            'logo': {'x': lg[0], 'y': lg[1], 'size': ls, 'show': co_logo, 'goc': '' if bc.get('logo') else (logo_pos or 'tr')},
             'khung': {'x': kh[0], 'y': kh[1], 's': kh[2], 'show': bool(co_khung)}}
 
 def bo_cuc_tu_bc(bc):
@@ -7644,8 +10098,8 @@ def main_page():
         <script>
         (function(){
           var P = {}, DRAG = null;
-          var COL = {sub:['Sub','#ef4444'], vb0:['Chữ 1','#c084fc'], vb1:['Chữ 2','#e879f9'], vb2:['Chữ 3','#a3e635'], vb3:['Chữ 4','#fb923c'], song:['Sóng','#34d399'], loi:['Lời','#f472b6'], logo:['Logo','#22d3ee'], khung:['Khung','#fbbf24']};
-          var LIM = {sub:[4,100,1], vb0:[2,40,1], vb1:[2,40,1], vb2:[2,40,1], vb3:[2,40,1], song:[5,100,1], loi:[2,16,0.5], logo:[3,50,1], khung:[30,200,5]};
+          var COL = {tt0:['TT 1','#facc15'], tt1:['TT 2','#facc15'], tt2:['TT 3','#facc15'], tt3:['TT 4','#facc15'], tt4:['TT 5','#facc15'], tt5:['TT 6','#facc15'], tt6:['TT 7','#facc15'], tt7:['TT 8','#facc15'], tt8:['TT 9','#facc15'], tt9:['TT 10','#facc15'], tt10:['TT 11','#facc15'], tt11:['TT 12','#facc15'], sub:['Sub','#ef4444'], vb0:['Chữ 1','#c084fc'], vb1:['Chữ 2','#e879f9'], vb2:['Chữ 3','#a3e635'], vb3:['Chữ 4','#fb923c'], song:['Sóng','#34d399'], loi:['Lời','#f472b6'], logo:['Logo','#22d3ee'], khung:['Khung','#fbbf24']};
+          var LIM = {tt0:[2,100,1], tt1:[2,100,1], tt2:[2,100,1], tt3:[2,100,1], tt4:[2,100,1], tt5:[2,100,1], tt6:[2,100,1], tt7:[2,100,1], tt8:[2,100,1], tt9:[2,100,1], tt10:[2,100,1], tt11:[2,100,1], sub:[4,100,1], vb0:[2,40,1], vb1:[2,40,1], vb2:[2,40,1], vb3:[2,40,1], song:[5,100,1], loi:[2,16,0.5], logo:[3,50,1], khung:[30,200,5]};
           function clamp(v,a,b){ return Math.max(a, Math.min(b, v)); }
           function wrapEl(id){ return document.getElementById(id==='main' ? 'rsp-pv-wrap' : 'rsp-pv-wrap-'+id); }
           function rect(id){
@@ -7661,11 +10115,11 @@ def main_page():
             }
             if(cR - cL < 10 || cB - cT < 10) return null;
             var nw = 0, nh = 0, els = w.querySelectorAll('img,video');
-            for (var i=0;i<els.length;i++){ var c = els[i]; if(getComputedStyle(c).display === 'none') continue;
+            for (var i=0;i<els.length;i++){ var c = els[i]; if(c.closest('.rsp-stage') || getComputedStyle(c).display === 'none') continue;
               nw = c.naturalWidth || c.videoWidth || 0; nh = c.naturalHeight || c.videoHeight || 0; if(nw && nh) break; }
             if(!nw || !nh){ nw = 16; nh = 9; }
             var s = Math.min(br.width/nw, br.height/nh), cw = nw*s, ch = nh*s;
-            return {l: br.left + (br.width-cw)/2, t: br.top + (br.height-ch)/2, w: cw, h: ch, cL:cL, cT:cT, cR:cR, cB:cB};
+            return {wl: br.left + w.clientLeft, wt: br.top + w.clientTop, l: br.left + (br.width-cw)/2, t: br.top + (br.height-ch)/2, w: cw, h: ch, cL:cL, cT:cT, cR:cR, cB:cB};
           }
           function send(d){ var b = document.getElementById('rsp-bridge'); if(b) b.dispatchEvent(new CustomEvent('rsp_drag', {detail: d})); }
           function sizeKey(k){ return k === 'khung' ? 's' : 'size'; }
@@ -7679,14 +10133,24 @@ def main_page():
             } else {
               e.textContent = COL[k][0];
               e.style.cssText = 'position:fixed;z-index:9999;transform:translate(-50%,-50%);padding:2px 8px;border-radius:999px;font:700 11px Inter,sans-serif;color:#0f172a;cursor:grab;user-select:none;touch-action:none;box-shadow:0 2px 8px rgba(0,0,0,.6);border:2px solid #fff;background:'+COL[k][1];
-              e.title = 'Kéo để dời';
+              e.title = 'Kéo để dời'; e.style.opacity = '.6'; e.addEventListener('pointerenter', function(){ e.style.opacity = '1'; }); e.addEventListener('pointerleave', function(){ e.style.opacity = '.6'; });
             }
-            e.addEventListener('pointerdown', function(ev){ DRAG = {id:id, k:k, kind:kind}; e.setPointerCapture(ev.pointerId); ev.preventDefault(); });
+            bind(e, id, function(){ return k; }, kind); document.body.appendChild(e); return e;
+          }
+          function bind(e, id, getK, kind){      // gắn thao tác kéo cho chấm hoặc cho chính hình trên khung xem trước
+            var isR = (kind === 'r'), k = null;
+            e.addEventListener('pointerdown', function(ev){
+              k = getK(); var pn = P[id], r = rect(id); if(!k || !pn || !pn.cfg || !pn.cfg[k] || !r || ev.button > 0) return; var c = pn.cfg[k];
+              if(c.goc){ var g = gocLogo(id, c, r); c.x = g[0]; c.y = g[1]; }
+              DRAG = {id:id, k:k, kind:kind, ox: c.x - (ev.clientX - r.l)/r.w*100, oy: c.y - (ev.clientY - r.t)/r.h*100, px: ev.clientX, py: ev.clientY, di:false};
+              try { e.setPointerCapture(ev.pointerId); } catch(_){} ev.preventDefault(); ev.stopPropagation();
+            });
             e.addEventListener('pointermove', function(ev){
               if(!DRAG || DRAG.id !== id || DRAG.k !== k || DRAG.kind !== kind) return;
               var pn = P[id], r = rect(id); if(!pn || !pn.cfg || !r) return; var c = pn.cfg[k];
+              if(!DRAG.di && Math.abs(ev.clientX - DRAG.px) + Math.abs(ev.clientY - DRAG.py) < 3) return; DRAG.di = true; c.goc = '';
               if(!isR){
-                c.x = clamp((ev.clientX - r.l)/r.w*100, 0, 100); c.y = clamp((ev.clientY - r.t)/r.h*100, 0, 100);
+                c.x = clamp((ev.clientX - r.l)/r.w*100 + DRAG.ox, 0, 100); c.y = clamp((ev.clientY - r.t)/r.h*100 + DRAG.oy, 0, 100);
               } else {
                 var cx = r.l + c.x/100*r.w, cy = r.t + c.y/100*r.h, lim = LIM[k];
                 if(k === 'khung') c.s = clamp(Math.round(Math.max(Math.abs(ev.clientX-cx)/r.w, Math.abs(ev.clientY-cy)/r.h)*200), lim[0], lim[1]);
@@ -7696,21 +10160,80 @@ def main_page():
               layout(id);
             });
             function end(ev){
-              if(!DRAG || DRAG.id !== id || DRAG.k !== k || DRAG.kind !== kind) return; DRAG = null;
+              if(!DRAG || DRAG.id !== id || DRAG.k !== k || DRAG.kind !== kind) return; var di = DRAG.di; DRAG = null; if(!di) return;
               var pn = P[id]; if(!pn || !pn.cfg) return; var c = pn.cfg[k], d = {id:id, k:k};
               if(!isR){ d.x = c.x; d.y = c.y; } else { d[sizeKey(k)] = c[sizeKey(k)]; }
-              send(d);
+              pn.giu = Date.now() + 700; send(d);
             }
             e.addEventListener('pointerup', end); e.addEventListener('pointercancel', end);
-            document.body.appendChild(e); return e;
           }
+          function gocLogo(id, c, r){      // logo chưa kéo: tính đúng chỗ theo góc đã chọn
+            var pn = P[id], L = pn.L && pn.L.logo, tl = L ? L.d.tl : .5, hw = c.size/2, hh = c.size*tl*r.w/r.h/2, mx = 2, my = 2*r.w/r.h;
+            return [c.goc.charAt(1) === 'l' ? mx + hw : 100 - mx - hw, c.goc.charAt(0) === 't' ? my + hh : 100 - my - hh];
+          }
+          function khoaLop(pn, d){      // nhãn dán nhận theo số hiệu riêng nên xoá bớt cái khác vẫn đúng chỗ
+            if(d.u === undefined) return d.k;
+            for (var i=0;i<12;i++){ var c = pn.cfg && pn.cfg['tt'+i]; if(c && c.show && c.u === d.u) return 'tt'+i; }
+            return null;
+          }
+          function stageEl(id){ return document.getElementById('rsp-stage-'+id); }
+          function xepLop(id, r){
+            var pn = P[id], st = stageEl(id); if(!st) return;
+            if(!pn.cfg || !r){ st.style.visibility = 'hidden'; return; }
+            st.style.visibility = 'visible'; st.style.left = (r.l - r.wl) + 'px'; st.style.top = (r.t - r.wt) + 'px'; st.style.width = r.w + 'px'; st.style.height = r.h + 'px';
+            for (var m in (pn.L || {})){
+              var L = pn.L[m], d = L.d, k = khoaLop(pn, d), c = k ? pn.cfg[k] : null, ds = [L.el, L.cho]; 
+              for (var q=0;q<2;q++){
+                var e = ds[q], g = q ? L.dm : d; if(!e) continue; if(!c || !c.show){ e.style.display = 'none'; continue; }
+                e.style.display = 'block'; var x = c.x, y = c.y, s = (k === 'khung') ? c.s : c.size;
+                if(g.kieu === 'rieng'){
+                  var hh = s*g.tl*r.w/r.h;
+                  if(k === 'logo'){ if(c.goc){ var p = gocLogo(id, c, r); x = p[0]; y = p[1]; } else { x = Math.max(s/2, Math.min(100 - s/2, x)); y = Math.max(hh/2, Math.min(100 - hh/2, y)); } }
+                  e.style.width = s + '%'; e.style.height = (g.nam ? s*g.tl*r.w : s/100*r.h*100)/r.h + (g.nam ? '%' : '%'); e.style.left = x + '%'; e.style.top = y + '%';
+                  e.style.transform = 'translate(-50%,-50%)' + (c.lat ? ' scaleX(-1)' : ''); e.style.opacity = (c.mo === undefined ? 100 : c.mo)/100;
+                } else {
+                  e.style.left = '0'; e.style.top = '0'; e.style.width = '100%'; e.style.height = '100%'; e.style.transformOrigin = g.x0 + '% ' + g.y0 + '%';
+                  e.style.transform = 'translate(' + (x - g.x0) + '%,' + (y - g.y0) + '%) scale(' + (s/(g.s0 || 1)) + ')';
+                }
+              }
+              if(L.hop){
+                if(!c || !c.show || !d.hop){ L.hop.style.display = 'none'; continue; }
+                var z = c.size/(d.s0 || 1); L.hop.style.display = 'block'; L.hop.style.left = c.x + '%'; L.hop.style.top = c.y + '%'; L.hop.style.width = d.hop[0]*z + '%'; L.hop.style.height = d.hop[1]*z + '%';
+              }
+            }
+          }
+          window.rspLop = function(id, ds){
+            var pn = P[id] || (P[id] = {cfg:null, H:{}}), st = stageEl(id); if(!st) return; pn.L = pn.L || {};
+            if(pn.st !== st){ pn.st = st; pn.L = {}; st.innerHTML = ''; }
+            var co = {};
+            ds.forEach(function(d, z){
+              var m = d.u !== undefined ? 'u' + d.u : d.k; if(d.cho){ co[m] = 1; return; }      // lớp đang dựng: giữ lớp cũ
+              var L = pn.L[m] || (pn.L[m] = {d:d, el:null}); co[m] = 1;
+              if(L.url === d.url){ (L.cho ? (L.dm = d) : (L.d = d)); [L.el, L.cho, L.hop].forEach(function(e){ if(e) e.style.zIndex = z*2+1; }); return; }
+              if(L.cho) L.cho.remove();
+              L.url = d.url; L.dm = d; if(!L.el) L.d = d;
+              var e = document.createElement(d.loai === 'v' ? 'video' : 'img'); L.cho = e;
+              e.style.cssText = 'position:absolute;max-width:none;object-fit:fill;pointer-events:' + (d.nam ? 'auto;cursor:grab;touch-action:none' : 'none') + ';user-select:none;visibility:hidden;z-index:' + (z*2+1);
+              e.draggable = false; e.className = 'rsp-lop'; e.setAttribute('data-k', m);
+              var xong = function(){      // lớp mới tải xong mới thay lớp cũ nên hình không bị nháy
+                if(L.cho !== e) return; if(L.el) L.el.remove(); L.el = e; L.cho = null; L.d = L.dm; e.style.visibility = 'inherit'; layout(id);
+                if(d.nhip){ var w = wrapEl(id), b = w && w.querySelector('video:not(.rsp-lop)'); try { if(b && b.duration && e.duration) e.currentTime = b.currentTime % e.duration; } catch(_){} }
+              };
+              if(d.loai === 'v'){ e.muted = true; e.loop = true; e.autoplay = true; e.playsInline = true; e.addEventListener('loadeddata', xong, {once:true}); } else e.addEventListener('load', xong, {once:true});
+              if(d.nam) bind(e, id, function(){ return khoaLop(P[id] || {}, d); }, 'm');
+              if(d.hop && !L.hop){ var h = document.createElement('div'); h.style.cssText = 'position:absolute;transform:translate(-50%,-50%);cursor:grab;touch-action:none;pointer-events:auto;z-index:' + (z*2+1); bind(h, id, function(){ return d.k; }, 'm'); st.appendChild(h); L.hop = h; }
+              e.src = d.url; st.appendChild(e); if(e.play){ var pr = e.play(); if(pr && pr.catch) pr.catch(function(){}); }
+            });
+            for (var m in pn.L) if(!co[m]){ [pn.L[m].el, pn.L[m].cho, pn.L[m].hop].forEach(function(e){ if(e) e.remove(); }); delete pn.L[m]; }
+            layout(id);
+          };
           function layout(id){
-            var pn = P[id]; if(!pn) return; var r = pn.cfg ? rect(id) : null;
+            var pn = P[id]; if(!pn) return; var r = pn.cfg ? rect(id) : null; xepLop(id, r);
             for (var k in COL){
               var hs = pn.H[k], c = pn.cfg ? pn.cfg[k] : null;
               if(!hs){ if(!c) continue; hs = pn.H[k] = {m: mk(id,k,'m')}; }
               if(!c || !c.show || !r){ hs.m.style.display = 'none'; continue; }
-              var cx = r.l + c.x/100*r.w, cy = r.t + c.y/100*r.h;
+              var xy = (c.goc && pn.L && pn.L.logo) ? gocLogo(id, c, r) : [c.x, c.y], cx = r.l + xy[0]/100*r.w, cy = r.t + xy[1]/100*r.h;
               var inside = cx >= r.cL && cx <= r.cR && cy >= r.cT && cy <= r.cB;
               hs.m.style.display = inside ? 'block' : 'none';
               hs.m.style.left = cx + 'px'; hs.m.style.top = cy + 'px';
@@ -7719,7 +10242,7 @@ def main_page():
           function layoutAll(){ for (var id in P) layout(id); }
           window.rspSet = function(c, id){
             id = id || 'main'; var pn = P[id] || (P[id] = {cfg:null, H:{}});
-            if(DRAG && DRAG.id === id) return;
+            if(c && ((DRAG && DRAG.id === id) || Date.now() < (pn.giu || 0))) return;      // đang kéo hoặc vừa thả: không để số liệu cũ ghi đè
             pn.cfg = c; layout(id);
           };
           window.rspClearQ = function(){
@@ -7727,7 +10250,7 @@ def main_page():
               for (var k in P[id].H){ P[id].H[k].m.remove(); }
               delete P[id]; }
           };
-          window.addEventListener('resize', layoutAll); window.addEventListener('scroll', layoutAll, true);
+          setInterval(layoutAll, 400); window.addEventListener('resize', layoutAll); window.addEventListener('scroll', layoutAll, true);
         })();
         </script>
 ''')
@@ -8529,7 +11052,7 @@ def main_page():
                         row_dich = ui.row().classes('w-full items-center gap-3 flex-nowrap')
                         row_dich.bind_visibility_from(sel_nguon_loi, 'value', backward=lambda v: v == 'auto')
                         with row_dich:
-                            sw_ep_gpu_loi = ui.switch('Ép chạy bằng GPU (không tự rơi về CPU)', value=False).props('color="primary" dense').classes('text-[12px] text-slate-100')
+                            sw_ep_gpu_loi = ui.switch('Ưu tiên chạy bằng card NVIDIA (card lỗi thì tự nghe bằng CPU)', value=False).props('color="primary" dense').classes('text-[12px] text-slate-100')
                             ui.label('Bật: máy không dùng được GPU/CUDA thì báo lỗi, không âm thầm chạy CPU chậm. Lyric giữ nguyên ngôn ngữ gốc, lưu thành "tên-bài.srt" cạnh bài nhạc (sửa chữ sai rồi lưu, lần sau app dùng luôn; xoá file để nhận diện lại).').classes('text-[11px] text-slate-500 leading-snug')
 
                         ui.label('KIỂU CHỮ & HIỆU ỨNG').classes('text-[11px] font-bold text-slate-300 tracking-widest uppercase mt-2')
@@ -8669,10 +11192,10 @@ def main_page():
                 # ---------- NHÃN DÁN SÓNG NHẠC / HIỆU ỨNG / CHUYỂN TIẾP ----------
                 with ui.card().classes('w-full p-5 pro-card'):
                     tieu_de_buoc(3, 'Văn bản • Nhãn dán • Hiệu ứng • Chuyển tiếp', 'Bấm vào ô để chọn, xem ngay ở khung xem trước')
-                    fx = {'tab': 'song', 'loai': 'Tất cả', 'song': None, 'hu': [], 'url': {}, 'img': {}, 'dang_nap': set(), 'vb': [vb_mac_dinh(0)], 'vb_i': 0, 'vb_loai': 'Tất cả mẫu', 'vb_khoa': False, 'sub': sub_mac_dinh(), 'nd_loai': 'Sóng nhạc'}
+                    fx = {'tab': 'song', 'loai': 'Tất cả', 'song': None, 'hu': [], 'url': {}, 'img': {}, 'dang_nap': set(), 'vb': [vb_mac_dinh(0)], 'vb_i': 0, 'vb_loai': 'Tất cả mẫu', 'vb_khoa': False, 'sub': sub_mac_dinh(), 'tt': [], 'tt_i': 0, 'tt_loai': 'Tất cả', 'tt_khoa': False, 'nd_loai': 'Sóng nhạc'}
                     VB_MUC = {'Hiệu ứng vào': 'vb_vao', 'Hiệu ứng lặp': 'vb_lap', 'Hiệu ứng ra': 'vb_ra'}
                     VB_KHOA = {'vb_mau': 'mau_chu', 'vb_vao': 'vao', 'vb_lap': 'lap', 'vb_ra': 'ra'}
-                    TAB_FX = {'van_ban': ('Văn bản', 'title'), 'song': ('Nhãn dán', 'graphic_eq'), 'hieu_ung': ('Hiệu ứng', 'auto_awesome'), 'chuyen': ('Chuyển tiếp', 'compare_arrows')}
+                    TAB_FX = {'van_ban': ('Văn bản', 'title'), 'song': ('Nhãn dán', 'graphic_eq'), 'tt': ('Trang trí', 'local_florist'), 'hieu_ung': ('Hiệu ứng', 'auto_awesome'), 'chuyen': ('Chuyển tiếp', 'compare_arrows')}
                     tab_fx_el = {}
 
                     def _kho(tab):
@@ -8685,6 +11208,7 @@ def main_page():
                     def _ds_fx(tab):
                         """[(mã, tên hiển thị, từ khoá để tìm)]"""
                         if tab == 'vb_mau': return [(k, v['ten'], v['ten'] + ' ' + v['nhom']) for k, v in MAU_VAN_BAN.items()]
+                        if tab == 'tt': return [(k, v['ten'], v['ten'] + ' trang trí nhãn dán ' + v['nhom']) for k, v in KIEU_TT.items()]
                         if tab in VB_KHOA: return [(k, v, v) for k, v in {'vb_vao': VB_VAO, 'vb_lap': VB_LAP, 'vb_ra': VB_RA}[tab].items()]
                         if tab == 'sub': return [(k, v[0], v[0] + ' subscribe đăng ký kênh nhãn dán nút') for k, v in KIEU_SUB.items()]
                         if tab == 'song': return [(k, v['ten'], v['ten'] + ' sóng nhạc nhãn dán ' + ' '.join(t for t, m in THE_LOAI_SONG.items() if k in m)) for k, v in KIEU_SONG.items()]
@@ -8694,6 +11218,7 @@ def main_page():
                     def _dang_chon(tab, ma):
                         if tab in VB_KHOA: return _lop_vb()[VB_KHOA[tab]] == ma
                         if tab == 'sub': return fx['sub']['kieu'] == ma
+                        if tab == 'tt': return any(v['kieu'] == ma for v in fx['tt'])
                         if tab == 'song': return fx['song'] == ma
                         if tab == 'hieu_ung': return (ma in fx['hu']) if ma else not fx['hu']
                         return sel_hieu_ung.value == ma
@@ -8776,11 +11301,78 @@ def main_page():
                         cot_nd = ui.element('div').classes('w-[112px] shrink-0 max-h-[420px] overflow-y-auto custom-scrollbar flex flex-col flex-nowrap gap-0 pr-1 border-r border-[#334155]')
                         with cot_nd:
                             nd_el = {}
-                            for _l in ['Subscribe', 'Sóng nhạc'] + list(THE_LOAI_SONG):
+                            for _l in ['Sóng nhạc', 'Subscribe', 'Trang trí']:
                                 nd_el[_l] = ui.label(_l)
-                                nd_el[_l].on('click', lambda l=_l: doi_loai_nd(l))
+                                nd_el[_l].on('click', (lambda: doi_tab_fx('tt')) if _l == 'Trang trí' else (lambda l=_l: doi_loai_nd(l)))      # Trang trí: nhảy sang tab nhãn dán Noel, Tết, thú cưng...
+                        cot_tt = ui.element('div').classes('w-[112px] shrink-0 max-h-[420px] overflow-y-auto custom-scrollbar flex flex-col flex-nowrap gap-0 pr-1 border-r border-[#334155]')
+                        with cot_tt:
+                            tt_el = {}
+                            for _l in NHOM_TT:
+                                tt_el[_l] = ui.label(_l)
+                                tt_el[_l].on('click', lambda l=_l: doi_loai_tt(l))
                         grid_fx = ui.element('div')
                     lbl_fx = ui.label('').classes('text-[12px] font-semibold text-blue-300 mt-2 leading-snug')
+                    # ---------- Thiết lập nhãn dán trang trí đang chọn ----------
+                    pan_tt = ui.column().classes('w-full gap-2 mt-1')
+                    with pan_tt:
+                        hang_tt = ui.row().classes('w-full gap-2 items-center')
+                        btn_tt_anh = ui.button('Thêm ảnh của bạn (PNG, GIF, WebP)', icon='add_photo_alternate').props('outline no-caps dense color="primary"').classes('border-[#334155] px-3')
+                        o_tt = ui.column().classes('w-full gap-2')
+                        with o_tt:
+                            with ui.row().classes('w-full gap-2'):
+                                num_tt_co = ui.number('Cỡ %', value=18, min=2, max=100, step=1, format='%.0f', on_change=lambda e: _ghi_tt('co', float(e.value)) if e.value else None).props('dark outlined dense').classes('grow basis-[70px] min-w-0')
+                                num_tt_mo = ui.number('Độ rõ %', value=100, min=5, max=100, step=5, format='%.0f', on_change=lambda e: _ghi_tt('mo', float(e.value)) if e.value else None).props('dark outlined dense').classes('grow basis-[80px] min-w-0')
+                                sel_tt_mau = ui.select(VB_MAU_CHU, value='', label='Màu', on_change=lambda e: _ghi_tt('mau', e.value or '')).props('dark outlined dense').classes('grow basis-[100px] min-w-0')
+                                sel_tt_dong = ui.select(TT_DONG, value='bay', label='Chuyển động', on_change=lambda e: _ghi_tt('dong', e.value or 'bay')).props('dark outlined dense').classes('grow basis-[110px] min-w-0')
+                            with ui.row().classes('w-full gap-2'):
+                                sel_tt_khi = ui.select(TT_KHI, value='suot', label='Hiện lúc nào', on_change=lambda e: _ghi_tt('khi', e.value or 'suot')).props('dark outlined dense').classes('grow basis-[150px] min-w-0')
+                                num_tt_tu = ui.number('Từ giây', value=0, min=0, max=86400, step=5, format='%.0f', on_change=lambda e: _ghi_tt('tu', float(e.value or 0))).props('dark outlined dense').classes('grow basis-[80px] min-w-0')
+                                num_tt_den = ui.number('Đến giây (0 = hết)', value=0, min=0, max=86400, step=5, format='%.0f', on_change=lambda e: _ghi_tt('den', float(e.value or 0))).props('dark outlined dense').classes('grow basis-[110px] min-w-0')
+                            with ui.row().classes('w-full gap-2 items-center'):
+                                sw_tt_lat = ui.switch('Lật gương', value=False, on_change=lambda e: _ghi_tt('lat', bool(e.value))).props('color="primary" dense').classes('text-[12px] text-slate-100')
+                                ui.button('Thêm bản đối xứng', icon='flip', on_click=lambda: nhan_tt()).props('flat no-caps dense size="sm" color="primary"')
+                                ui.button('Xoá cái này', icon='delete_outline', on_click=lambda: xoa_tt()).props('flat no-caps dense size="sm" color="red-400"')
+                                ui.button('Xoá hết', icon='delete_sweep', on_click=lambda: xoa_tt(True)).props('flat no-caps dense size="sm" color="red-400"')
+                    def _ghi_tt(k, v):
+                        if fx['tt_khoa'] or not fx['tt']: return
+                        fx['tt'][fx['tt_i']][k] = v
+                        if k == 'khi': num_tt_tu.set_visibility(v == 'doan'); num_tt_den.set_visibility(v == 'doan')
+                    def ve_tt_lop():
+                        """Vẽ lại hàng nhãn dán đang dùng và nạp thông số của cái đang chọn."""
+                        fx['tt_i'] = max(0, min(fx['tt_i'], len(fx['tt']) - 1)); hang_tt.clear()
+                        with hang_tt:
+                            if not fx['tt']: ui.label('Bấm vào hình ở trên để thêm vào video, dùng cùng lúc được tối đa 12 cái.').classes('text-[12px] text-slate-400')
+                            for i, v in enumerate(fx['tt']):
+                                ui.label(f"{i + 1}. {tt_ten(v)[:22]}").classes('px-3 py-1 rounded-full cursor-pointer text-[12px] font-bold border ' + ('border-blue-400 bg-blue-500/20 text-blue-200' if i == fx['tt_i'] else 'border-[#334155] text-slate-400')).on('click', lambda i=i: chon_lop_tt(i))
+                        o_tt.set_visibility(bool(fx['tt']))
+                        if not fx['tt']: return
+                        v = fx['tt'][fx['tt_i']]; fx['tt_khoa'] = True
+                        try:
+                            num_tt_co.value, num_tt_mo.value, sel_tt_mau.value, sel_tt_dong.value = v['co'], v['mo'], v['mau'], v['dong']
+                            sel_tt_khi.value, num_tt_tu.value, num_tt_den.value, sw_tt_lat.value = v['khi'], v['tu'], v['den'], v['lat']
+                        finally: fx['tt_khoa'] = False
+                        num_tt_tu.set_visibility(v['khi'] == 'doan'); num_tt_den.set_visibility(v['khi'] == 'doan'); sel_tt_dong.set_visibility(v['kieu'] == 'anh'); sel_tt_mau.set_visibility(v['kieu'] != 'anh')
+                    def chon_lop_tt(i): fx['tt_i'] = i; ve_tt_lop()
+                    def _them_tt(v):
+                        if len(fx['tt']) >= TT_TOI_DA: ui.notify(f'Tối đa {TT_TOI_DA} nhãn dán trang trí cùng lúc. Hãy xoá bớt trước.', type='warning', position='top'); return False
+                        v.pop('uid', None); fx['tt'].append(v); fx['tt_i'] = len(fx['tt']) - 1; return True
+                    def nhan_tt():
+                        if not fx['tt']: return
+                        v = dict(fx['tt'][fx['tt_i']]); v['x'] = round(100 - v['x'], 1); v['lat'] = not v['lat']
+                        if _them_tt(v): ve_tt_lop(); ve_fx()
+                    def xoa_tt(het=False):
+                        if het: fx['tt'].clear()
+                        elif fx['tt']: fx['tt'].pop(fx['tt_i'])
+                        ve_tt_lop(); ve_fx()
+                    async def _chon_tt_anh():
+                        btn_tt_anh.disable()
+                        try:
+                            p = await run.io_bound(get_file_safe_isolated, "Chọn ảnh trang trí", "*.png *.gif *.webp *.jpg *.jpeg", False)
+                            if p and _them_tt(tt_mac_dinh('anh', p)): ve_tt_lop(); ve_fx()
+                        finally:
+                            btn_tt_anh.enable()
+                            if LAST_DIALOG_ERROR: ui.notify(f'Không mở được hộp thoại chọn file: {LAST_DIALOG_ERROR}', type='negative', position='top', timeout=8000)
+                    btn_tt_anh.on_click(_chon_tt_anh)
                     # ---------- Thiết lập nút subscribe ----------
                     def _ghi_sub(k, v):
                         fx['sub'][k] = v
@@ -8827,15 +11419,23 @@ def main_page():
                     def _cap_nhat_nhan_fx():
                         tab = fx['tab']
                         kho = _kho(tab)
-                        row_fx_song.set_visibility(kho == 'song'); pan_sub.set_visibility(kho == 'sub')
-                        so_nd = {'Sóng nhạc': bool(fx['song']), 'Subscribe': bool(fx['sub']['kieu'])}
+                        row_fx_song.set_visibility(kho == 'song'); pan_sub.set_visibility(kho == 'sub'); pan_tt.set_visibility(kho == 'tt')
+                        for l, el in tt_el.items():
+                            so = len(fx['tt']) if l == 'Đang dùng' else sum(1 for v in fx['tt'] if KIEU_TT.get(v['kieu'], {}).get('nhom') == l)
+                            el.text = f'{l} ({so})' if so else l
+                            el.classes(replace='w-full px-2 py-[7px] rounded-md cursor-pointer text-[12px] leading-tight ' + ('font-bold text-cyan-300 bg-cyan-500/10' if l == fx['tt_loai'] else 'font-medium text-slate-300 hover:bg-[#1e293b]'))
+                        so_nd = {'Sóng nhạc': bool(fx['song']), 'Subscribe': bool(fx['sub']['kieu']), 'Trang trí': bool(fx['tt'])}
                         for l, el in nd_el.items():
-                            el.text = {'Sóng nhạc': 'Tất cả sóng nhạc'}.get(l, l) + (' ✓' if so_nd.get(l, fx['song'] in THE_LOAI_SONG.get(l, ())) else '')
-                            el.classes(replace='w-full px-2 py-[7px] rounded-md cursor-pointer text-[12px] leading-tight ' + ('font-bold text-cyan-300 bg-cyan-500/10' if l == fx['nd_loai'] else ('font-bold text-red-300' if l == 'Subscribe' else 'font-medium text-slate-300') + ' hover:bg-[#1e293b]'))
+                            el.text = {'Sóng nhạc': 'Tất cả sóng nhạc', 'Trang trí': 'Trang trí: Noel, Tết, thú cưng…'}.get(l, l) + (' ✓' if so_nd.get(l) else '')
+                            el.classes(replace='w-full px-2 py-[7px] rounded-md cursor-pointer text-[12px] leading-tight ' + ('font-bold text-cyan-300 bg-cyan-500/10' if l == fx['nd_loai'] else ('font-bold text-red-300' if l == 'Subscribe' else 'font-bold text-amber-300' if l == 'Trang trí' else 'font-medium text-slate-300') + ' hover:bg-[#1e293b]'))
                         if tab == 'van_ban':
                             v = _lop_vb()
                             lbl_fx.text = (f"Chữ {fx['vb_i'] + 1}: {MAU_VAN_BAN[v['mau_chu']]['ten']} • Vào: {VB_VAO[v['vao']]} • Lặp: {VB_LAP[v['lap']]} • Ra: {VB_RA[v['ra']]}" if v['chu'].strip() else 'Lớp này chưa có chữ nên sẽ không hiện')
                             lbl_fx_ghi_chu.text = 'Thêm được tối đa 4 lớp chữ, mỗi lớp có mẫu, hiệu ứng và vị trí riêng. Kéo chấm "Chữ 1", "Chữ 2"... trên khung xem trước để dời chỗ. Có Intro/Outro thì chữ chỉ hiện sau khi hết Intro và ẩn trước Outro. Khi có chữ, bước cuối phải dựng lại cả video nên lâu hơn.'
+                        elif kho == 'tt':
+                            lbl_fx.text = f"Đang dùng {len(fx['tt'])}/{TT_TOI_DA} nhãn dán trang trí" if fx['tt'] else 'Chưa dùng nhãn dán trang trí nào'
+                            lbl_fx_ghi_chu.text = ('Bấm hình để thêm, bấm lại để bỏ. Kéo chấm "TT 1", "TT 2"... trên khung xem trước để dời chỗ. "Thêm bản đối xứng" đặt thêm một cái lật gương ở bên kia màn hình. '
+                                                   'Nhãn dán nằm trên sóng nhạc, dưới chữ và lời. Khi bật, bước cuối phải dựng lại cả video nên lâu hơn, dùng càng nhiều càng lâu.')
                         elif kho == 'sub':
                             lbl_fx.text = f"Đang dùng: {KIEU_SUB[fx['sub']['kieu']][0]}" if fx['sub']['kieu'] else 'Chưa dùng nút subscribe nào'
                             lbl_fx_ghi_chu.text = ('Dùng cùng lúc với sóng nhạc được. Lần đầu hiện sau 3 giây, có Intro thì tính từ lúc hết Intro. Hai kiểu thẻ kênh có ảnh tròn, chọn ở ô "Ảnh trong thẻ kênh". '
@@ -8860,7 +11460,7 @@ def main_page():
                                        ('border-blue-400 bg-blue-500/10 text-blue-300' if t == tab else 'border-[#334155] bg-[#0f172a] text-slate-400 hover:border-slate-500'))
                         tim = _khong_dau(inp_fx_tim.value)
                         co_cot = True          # cột phân loại kiểu CapCut
-                        cot_nd.set_visibility(tab == 'song'); cot_loai.set_visibility(tab == 'hieu_ung'); cot_vb.set_visibility(tab == 'van_ban'); pan_vb.set_visibility(tab == 'van_ban')
+                        cot_nd.set_visibility(tab == 'song'); cot_loai.set_visibility(tab == 'hieu_ung'); cot_vb.set_visibility(tab == 'van_ban'); cot_tt.set_visibility(tab == 'tt'); pan_vb.set_visibility(tab == 'van_ban')
                         for l, el in vb_el.items():
                             el.classes(replace='w-full px-2 py-[7px] rounded-md cursor-pointer text-[12px] leading-tight ' + ('font-bold text-cyan-300 bg-cyan-500/10' if l == fx['vb_loai'] else ('font-bold text-amber-300 hover:bg-[#1e293b]' if l in VB_MUC else 'font-medium text-slate-300 hover:bg-[#1e293b]')))
                         grid_fx.classes(replace='grow min-w-0 grid gap-2 overflow-y-auto pr-1 custom-scrollbar ' + ('grid-cols-2 sm:grid-cols-3 max-h-[420px]' if co_cot else 'grid-cols-3 sm:grid-cols-4 max-h-[380px]'))
@@ -8874,8 +11474,8 @@ def main_page():
                         if kho == 'vb_mau' and not tim and fx['vb_loai'] != 'Tất cả mẫu': ds = [(m, t_) for m, t_ in ds if MAU_VAN_BAN[m]['nhom'] == fx['vb_loai']]
                         if tab == 'hieu_ung' and not tim and fx['loai'] != 'Tất cả':      # đang gõ tìm kiếm thì tìm trong mọi nhóm
                             ten_hu = dict(ds); ds = [(m, ten_hu[m]) for m in PHAN_LOAI_HIEU_UNG[fx['loai']]]
-                        if kho == 'song' and not tim and fx['nd_loai'] in THE_LOAI_SONG:
-                            ten_s = dict(ds); ds = [(m, ten_s[m]) for m in THE_LOAI_SONG[fx['nd_loai']]]
+                        if kho == 'song': ds.sort(key=lambda m: m[0] not in THE_LOAI_SONG['Cao cấp'])      # một danh sách duy nhất, loại đẹp nhất lên đầu
+                        if tab == 'tt' and not tim and fx['tt_loai'] != 'Tất cả': ds = [(m, t_) for m, t_ in ds if (_dang_chon('tt', m) if fx['tt_loai'] == 'Đang dùng' else KIEU_TT[m]['nhom'] == fx['tt_loai'])]
                         if tab in ('song', 'hieu_ung') and not tim: ds.insert(0, (None, 'Không dùng'))
                         if tab == 'song' and tim:      # gõ tìm thì tìm trong cả sóng nhạc lẫn subscribe
                             ds = [(ma, ten) for k_ in ('song', 'sub') for ma, ten, khoa in _ds_fx(k_) if tim in _khong_dau(khoa)]
@@ -8907,6 +11507,10 @@ def main_page():
                             if not _lop_vb()['chu'].strip():      # chưa gõ chữ thì đặt chữ mẫu để thấy ngay
                                 _lop_vb()['chu'] = 'Nhập chữ của bạn'
                                 ve_vb()
+                        elif tab == 'tt':
+                            if any(v['kieu'] == ma for v in fx['tt']): fx['tt'] = [v for v in fx['tt'] if v['kieu'] != ma]
+                            elif not _them_tt(tt_mac_dinh(ma)): return
+                            ve_tt_lop()
                         elif tab == 'sub':
                             fx['nd_loai'] = 'Subscribe'
                             fx['sub']['kieu'] = None if fx['sub']['kieu'] == ma else ma
@@ -8938,7 +11542,8 @@ def main_page():
                                 return list(ex.map(lambda m: tao_thumb_dong(tab, m), ds))
                         while cho:
                             if tab == 'hieu_ung': cho.sort(key=lambda m: m not in PHAN_LOAI_HIEU_UNG.get(fx['loai'], ()))      # nhóm đang mở thì dựng ảnh trước
-                            if tab == 'song': cho.sort(key=lambda m: m not in THE_LOAI_SONG.get(fx['nd_loai'], ()))
+                            if tab == 'tt': cho.sort(key=lambda m: KIEU_TT[m]['nhom'] != fx['tt_loai'])
+                            if tab == 'song': cho.sort(key=lambda m: m not in THE_LOAI_SONG['Cao cấp'])
                             dot, cho = cho[:6], cho[6:]
                             try: kq = await run.io_bound(_dot, dot)
                             except Exception as e:
@@ -8954,6 +11559,12 @@ def main_page():
                         if inp_fx_tim.value: inp_fx_tim.value = ''
                         ve_fx()
                         await nap_anh_fx(_kho('song'))
+
+                    async def doi_loai_tt(l):
+                        fx['tt_loai'] = l
+                        if inp_fx_tim.value: inp_fx_tim.value = ''
+                        ve_fx()
+                        await nap_anh_fx('tt')
 
                     async def doi_loai_vb(l):
                         fx['vb_loai'] = l
@@ -8977,6 +11588,7 @@ def main_page():
                         return ap_bc_vao_song({'kieu': fx['song'], 'mau': sel_song_mau.value or 'goc', 'do_nhay': float(sel_song_nhay.value or 1.0)}, bc_state)
 
                     ve_vb()
+                    ve_tt_lop()
                     ve_fx()
                     ui.timer(2.0, lambda: nap_anh_fx('song'), once=True)
                     ui.timer(25.0, lambda: nap_anh_fx('sub'), once=True)
@@ -9283,7 +11895,7 @@ def main_page():
                                 "che_do_nhac": che_do_nhac_dung,
                                 "chat_luong": sel_chat_luong.value,
                                 "cfg_loi": dict(cfg_loi) if cfg_loi else None,
-                                "cfg_song": lay_cfg_song(), "hieu_ung_video": chot_hieu_ung(fx['hu']), "van_ban": vb_co_chu(fx['vb']), "sub": sub_co(fx['sub']),
+                                "cfg_song": lay_cfg_song(), "hieu_ung_video": chot_hieu_ung(fx['hu']), "van_ban": vb_co_chu(fx['vb']), "sub": sub_co(fx['sub']), "tt": tt_co(fx['tt']),
                                 "trang_thai": "Chờ xử lý", "color": "slate-400", "progress": 0
                             }
                             ap_bc_vao_du_an(du_an)
@@ -9314,9 +11926,10 @@ def main_page():
                             lbl_pv_tt = ui.label('Tự cập nhật khi bạn thay đổi').classes('text-[11px] text-slate-500 text-right')
                     sel_pv_video = ui.select({'__first__': 'Video đầu tiên'}, value='__first__', label='Xem thử với video').props('dark outlined dense').classes('w-full')
                     sel_pv_khung = ui.select({'__none__': 'Không dùng khung'}, value='__none__', label='Xem thử với khung').props('dark outlined dense').classes('w-full')
-                    with ui.element('div').classes('w-full rounded-lg border border-[#334155] bg-[#0f172a] overflow-hidden flex items-center justify-center').style('height:var(--pv-h)').props('id=rsp-pv-wrap'):
+                    with ui.element('div').classes('w-full rounded-lg border border-[#334155] bg-[#0f172a] overflow-hidden flex items-center justify-center').style('height:var(--pv-h);position:relative').props('id=rsp-pv-wrap'):
                         pv_img = ui.element('img').style('height:var(--pv-h);width:100%;object-fit:contain')
                         pv_video = ui.video('', controls=False, autoplay=True, muted=True, loop=True).style('height:var(--pv-h);width:100%;object-fit:contain')
+                        ui.element('div').classes('rsp-stage').style('position:absolute;overflow:hidden;pointer-events:none;visibility:hidden').props('id=rsp-stage-main')
                     pv_img.set_visibility(False); pv_video.set_visibility(False)
                     with ui.row().classes('w-full gap-2 flex-nowrap'):
                         def _doi_chu(e):
@@ -9342,7 +11955,7 @@ def main_page():
                         n_song = ui.number('Cỡ sóng %', value=50, min=5, max=100, step=2, format='%.0f', on_change=_doi_song).props('dark outlined dense').classes('grow basis-0 min-w-0')
                         sel_co_chu_loi.on_value_change(lambda e: setattr(n_chu, 'value', float(e.value)))
                         num_logo_size.on_value_change(lambda e: setattr(n_logo, 'value', int(e.value or 12)))
-                    ui.label('KÉO THẢ chấm "Sub", "Chữ", "Sóng", "Lời", "Logo", "Khung" trên video xem trước để đổi vị trí; gõ số vào các ô Cỡ để chỉnh kích thước chính xác. Intro/Outro không bị đè khung và logo.').classes('text-[11px] text-slate-500 leading-snug')
+                    ui.label('Nắm thẳng vào nhãn dán, logo, sóng, nút Sub để kéo, hoặc KÉO THẢ chấm "TT", "Sub", "Chữ", "Sóng", "Lời", "Logo", "Khung" trên video xem trước để đổi vị trí; gõ số vào các ô Cỡ để chỉnh kích thước chính xác. Intro/Outro không bị đè khung và logo.').classes('text-[11px] text-slate-500 leading-snug')
 
                     pv_state = {'done': None, 'pending': None, 'busy': False, 'ds_khung': None}
 
@@ -9366,6 +11979,11 @@ def main_page():
                                 return
                             tgt = d.setdefault('bc_state', bc_mac_dinh())
                         try:
+                            if str(k).startswith('tt'):
+                                v_ = (fx['tt'] if d is None else d.get('tt') or [])[int(str(k)[2:])]
+                                v_['x'], v_['y'] = round(float(a['x']), 1), round(float(a['y']), 1)
+                                if d is None and fx['tt_i'] != int(str(k)[2:]): chon_lop_tt(int(str(k)[2:]))
+                                return
                             if k == 'sub':
                                 v_ = fx['sub'] if d is None else d.get('sub')
                                 if v_: v_['x'], v_['y'] = round(float(a['x']), 1), round(float(a['y']), 1)
@@ -9398,14 +12016,28 @@ def main_page():
                         n_chu.value = float(sel_co_chu_loi.value); n_khung.value = 100
                         if fx['song']: n_song.value = KIEU_SONG[fx['song']]['rong']
                         fx['sub']['x'], fx['sub']['y'] = sub_mac_dinh()['x'], sub_mac_dinh()['y']
+                        for v_ in fx['tt']: v_['x'], v_['y'] = (100 - tt_mac_dinh(v_['kieu'])['x'] if v_['lat'] else tt_mac_dinh(v_['kieu'])['x']), tt_mac_dinh(v_['kieu'])['y']
                         for i_, v_ in enumerate(fx['vb']): v_['x'], v_['y'] = vb_mac_dinh(i_)['x'], vb_mac_dinh(i_)['y']
                         ui.notify('Đã đặt lại vị trí lời / logo / khung về mặc định.', type='info', position='top')
                     btn_pv_reset.on_click(dat_lai_bo_cuc)
 
+                    def _gui_handles(ps, pid, hs):      # chỉ gửi khi có thay đổi (hoặc nhắc lại mỗi 3 giây)
+                        hs = json.dumps(hs)
+                        if hs == ps.get('hs') and time.time() - ps.get('hs_t', 0) < 3: return
+                        ps['hs'], ps['hs_t'] = hs, time.time(); ui.run_javascript('window.rspSet && rspSet(' + hs + ', ' + json.dumps(pid) + ')')
+
+                    def _hien_pv(ps, pid, img, vid, kq, loai, lop):
+                        ps.pop('tam', None); ui.run_javascript('window.rspLop && rspLop(' + json.dumps(pid) + ', ' + json.dumps(lop) + ')')
+                        url = f'/rsp_preview/{os.path.basename(kq)}'
+                        if url == ps.get('url'): return      # nền không đổi thì để yên, không nháy
+                        ps['url'] = url
+                        if loai == 'video': img.set_visibility(False); vid.set_source(url); vid.set_visibility(True)
+                        else: vid.set_visibility(False); img._props.__setitem__('src', url) or img.update(); img.set_visibility(True)
+
                     def _pv_handles():
                         return tinh_handles(bc_state, sel_vi_tri_loi.value, float(sel_co_chu_loi.value), bool(sw_loi.value),
                                             app_state.get('file_logo', ''), app_state.get('logo_pos', 'tr'), app_state.get('logo_size', 12),
-                                            sel_pv_khung.value not in (None, '__none__'), fx['song'], fx['vb'], fx['sub'])
+                                            sel_pv_khung.value not in (None, '__none__'), fx['song'], fx['vb'], fx['sub'], fx['tt'])
 
                     def _pv_cap_nhat_ds_khung():
                         ds = list(app_state.get('ds_khung', []))
@@ -9440,17 +12072,20 @@ def main_page():
                         cfg_s, hu = lay_cfg_song(), list(fx['hu'])
                         vb = vb_co_chu(fx['vb'])
                         nhac = _nhac_xem_thu(app_state) if (cfg_s or hu or vb) else ''
-                        sb = sub_co(fx['sub'])
-                        sig = (repr(sb), repr(vb), repr(cfg_s), repr(hu), nhac, repr(sorted(cfg.items(), key=lambda kv: str(kv[0]))) if cfg else '', text, vpath, repr(khung),
+                        sb, tt = sub_co(fx['sub']), tt_co(fx['tt'])
+                        sig = (repr(tt), repr(sb), repr(vb), repr(cfg_s), repr(hu), nhac, repr(sorted(cfg.items(), key=lambda kv: str(kv[0]))) if cfg else '', text, vpath, repr(khung),
                                app_state.get('file_logo', ''), app_state.get('logo_pos', 'tr'), app_state.get('logo_size', 12), repr(sorted(bc.items())))
-                        return sig, (cfg, text, vpath, khung, app_state.get('file_logo', ''), app_state.get('logo_pos', 'tr'), app_state.get('logo_size', 12), bc, 'pv', cfg_s, hu, nhac, vb, sb)
+                        return sig, (cfg, text, vpath, khung, app_state.get('file_logo', ''), app_state.get('logo_pos', 'tr'), app_state.get('logo_size', 12), bc, 'pv', cfg_s, hu, nhac, vb, sb, tt)
 
                     async def _pv_tick():
-                        if pv_state['busy']: return
+                        if pv_state['busy']:
+                            try: _gui_handles(pv_state, 'main', _pv_handles()); tam = pv_state.pop('tam', None); tam and _hien_pv(pv_state, 'main', pv_img, pv_video, *tam)      # đang dựng lớp khác vẫn kéo, chỉnh cỡ được
+                            except Exception: pass
+                            return
                         try:
                             _pv_cap_nhat_ds_khung()
                             _pv_cap_nhat_ds_video()
-                            ui.run_javascript('window.rspSet && rspSet(' + json.dumps(_pv_handles()) + ', "main")')
+                            _gui_handles(pv_state, 'main', _pv_handles())
                             sig, tham_so = _pv_lay_tham_so()
                         except Exception:
                             return
@@ -9461,7 +12096,7 @@ def main_page():
                         pv_state['busy'] = True
                         lbl_pv_tt.text = 'Đang cập nhật xem trước...'
                         try:
-                            ok, kq, loai = await run.io_bound(tao_preview_tong, *tham_so)
+                            ok, kq, loai, lop = await run.io_bound(lambda: tao_preview(*tham_so, bao=lambda *a: pv_state.__setitem__('tam', a)))
                         except Exception as e:
                             ok, kq, loai = False, str(e)[:200], ''
                         finally:
@@ -9470,14 +12105,10 @@ def main_page():
                         if not ok:
                             lbl_pv_tt.text = '❌ ' + str(kq)[:120]
                             return
-                        url = f'/rsp_preview/{os.path.basename(kq)}?v={int(time.time() * 1000)}'
-                        if loai == 'video':
-                            pv_img.set_visibility(False); pv_video.set_source(url); pv_video.set_visibility(True)
-                        else:
-                            pv_video.set_visibility(False); pv_img._props.__setitem__('src', url) or pv_img.update(); pv_img.set_visibility(True)
+                        _hien_pv(pv_state, 'main', pv_img, pv_video, kq, loai, lop)
                         lbl_pv_tt.text = 'Đã cập nhật • tự cập nhật khi bạn thay đổi'
 
-                    ui.timer(0.8, _pv_tick)
+                    ui.timer(0.25, _pv_tick)
 
             with ui.card().classes('w-full pro-card p-0 flex flex-col overflow-hidden rsp-queue'):
                 with ui.row().classes('w-full px-4 sm:px-6 py-3 gap-2 border-b border-[#334155] items-center justify-between bg-[#1e293b] shrink-0'):
@@ -9506,7 +12137,7 @@ def main_page():
                 ui_elements = {}
 
                 def _phu_de(d):
-                    return (f"Thời lượng: {d['target_seconds']//60} phút {d['target_seconds']%60:02d}s • Cân bằng phần cứng{' • Có lyric' if d.get('cfg_loi') else ''}{(' • Khung: ' + (mo_ta_lich_khung(d['khung_lich']) if d.get('khung_lich') else os.path.basename(d['file_khung']))) if (d.get('khung_lich') or d.get('file_khung')) else ''}{' • Có logo' if d.get('file_logo') else ''}{(' • Sub: ' + KIEU_SUB[d['sub']['kieu']][0]) if d.get('sub') else ''}{(' • Chữ: ' + vb_ten_ngan(d['van_ban'])) if d.get('van_ban') else ''}{(' • Sóng: ' + KIEU_SONG[d['cfg_song']['kieu']]['ten']) if d.get('cfg_song') else ''}{(' • Hiệu ứng: ' + ', '.join(HIEU_UNG_VIDEO[m][0] for m in d['hieu_ung_video'])) if d.get('hieu_ung_video') else ''}{(' • Intro: ' + os.path.basename(d['file_intro'])) if d.get('file_intro') else ''}")
+                    return (f"Thời lượng: {d['target_seconds']//60} phút {d['target_seconds']%60:02d}s • Cân bằng phần cứng{' • Có lyric' if d.get('cfg_loi') else ''}{(' • Khung: ' + (mo_ta_lich_khung(d['khung_lich']) if d.get('khung_lich') else os.path.basename(d['file_khung']))) if (d.get('khung_lich') or d.get('file_khung')) else ''}{' • Có logo' if d.get('file_logo') else ''}{(' • Trang trí: ' + ', '.join(tt_ten(v) for v in d['tt'][:3]) + ('...' if len(d['tt']) > 3 else '')) if d.get('tt') else ''}{(' • Sub: ' + KIEU_SUB[d['sub']['kieu']][0]) if d.get('sub') else ''}{(' • Chữ: ' + vb_ten_ngan(d['van_ban'])) if d.get('van_ban') else ''}{(' • Sóng: ' + KIEU_SONG[d['cfg_song']['kieu']]['ten']) if d.get('cfg_song') else ''}{(' • Hiệu ứng: ' + ', '.join(HIEU_UNG_VIDEO[m][0] for m in d['hieu_ung_video'])) if d.get('hieu_ung_video') else ''}{(' • Intro: ' + os.path.basename(d['file_intro'])) if d.get('file_intro') else ''}")
 
                 def dung_pane_hang_doi(i, d):
                     """Ô xem trước riêng của 1 video trong hàng đợi: kéo thả lời / logo / khung, kéo chấm vuông để đổi cỡ."""
@@ -9516,9 +12147,10 @@ def main_page():
                     with ui.expansion('Xem trước & chỉnh vị trí video này', icon='visibility').classes('w-full rounded-lg border border-[#334155] text-slate-200').props('dense dark') as exp:
                         with ui.column().classes('w-full gap-2 p-2'):
                             lbl_q = ui.label('Đang dựng xem trước...').classes('text-[11px] text-slate-500')
-                            with ui.element('div').classes('w-full rounded-lg border border-[#334155] bg-[#0f172a] overflow-hidden flex items-center justify-center').style('height:220px').props(f'id=rsp-pv-wrap-{pid}'):
+                            with ui.element('div').classes('w-full rounded-lg border border-[#334155] bg-[#0f172a] overflow-hidden flex items-center justify-center').style('height:220px;position:relative').props(f'id=rsp-pv-wrap-{pid}'):
                                 q_img = ui.element('img').style('height:220px;width:100%;object-fit:contain')
                                 q_vid = ui.video('', controls=False, autoplay=True, muted=True, loop=True).style('height:220px;width:100%;object-fit:contain')
+                                ui.element('div').classes('rsp-stage').style('position:absolute;overflow:hidden;pointer-events:none;visibility:hidden').props(f'id=rsp-stage-{pid}')
                             q_img.set_visibility(False); q_vid.set_visibility(False)
                             cfg0 = d.get('cfg_loi') or {}
                             with ui.row().classes('w-full gap-2 flex-nowrap'):
@@ -9560,12 +12192,16 @@ def main_page():
                     def _handles_q():
                         cfg = d.get('cfg_loi') or {}
                         return tinh_handles(d['bc_state'], cfg.get('vi_tri', 'duoi'), cfg.get('co_chu', 6.0), bool(cfg),
-                                            d.get('file_logo', ''), d.get('logo_pos', 'tr'), d.get('logo_size', 12), bool(d.get('file_khung') or d.get('khung_lich')), (d.get('cfg_song') or {}).get('kieu'), d.get('van_ban'), d.get('sub'))
+                                            d.get('file_logo', ''), d.get('logo_pos', 'tr'), d.get('logo_size', 12), bool(d.get('file_khung') or d.get('khung_lich')), (d.get('cfg_song') or {}).get('kieu'), d.get('van_ban'), d.get('sub'), d.get('tt'))
 
+                    tao_preview_q = lambda *a: tao_preview(*a, bao=lambda *b: ps.__setitem__('tam', b))
                     async def tick_q():
-                        if ps['busy']: return
+                        if ps['busy']:
+                            try: _gui_handles(ps, pid, _handles_q()); tam = ps.pop('tam', None); tam and _hien_pv(ps, pid, q_img, q_vid, *tam)
+                            except Exception: pass
+                            return
                         try:
-                            ui.run_javascript('window.rspSet && rspSet(' + json.dumps(_handles_q()) + ', ' + json.dumps(pid) + ')')
+                            _gui_handles(ps, pid, _handles_q())
                             cfg = d.get('cfg_loi')
                             vids = d.get('ds_video') or []
                             vpath = vids[0] if vids else ''
@@ -9575,8 +12211,8 @@ def main_page():
                             cfg_s, hu = d.get('cfg_song'), list(d.get('hieu_ung_video') or [])
                             vb = vb_co_chu(d.get('van_ban'))
                             nhac = _nhac_xem_thu(d) if (cfg_s or hu or vb) else ''
-                            sb = sub_co(d.get('sub'))
-                            sig = (repr(sb), repr(vb), repr(cfg_s), repr(hu), repr(sorted(cfg.items(), key=lambda kv: str(kv[0]))) if cfg else '', text, vpath, repr(khung), d.get('file_logo', ''),
+                            sb, tt = sub_co(d.get('sub')), tt_co(d.get('tt'))
+                            sig = (repr(tt), repr(sb), repr(vb), repr(cfg_s), repr(hu), repr(sorted(cfg.items(), key=lambda kv: str(kv[0]))) if cfg else '', text, vpath, repr(khung), d.get('file_logo', ''),
                                    d.get('logo_pos', 'tr'), d.get('logo_size', 12), repr(sorted(bc.items())))
                         except Exception:
                             return
@@ -9587,7 +12223,7 @@ def main_page():
                         ps['busy'] = True
                         lbl_q.text = 'Đang cập nhật xem trước...'
                         try:
-                            ok, kq, loai = await run.io_bound(tao_preview_tong, cfg, text, vpath, khung, d.get('file_logo', ''), d.get('logo_pos', 'tr'), d.get('logo_size', 12), bc, pid, cfg_s, hu, nhac, vb, sb)
+                            ok, kq, loai, lop = await run.io_bound(tao_preview_q, cfg, text, vpath, khung, d.get('file_logo', ''), d.get('logo_pos', 'tr'), d.get('logo_size', 12), bc, pid, cfg_s, hu, nhac, vb, sb, tt)
                         except Exception as e:
                             ok, kq, loai = False, str(e)[:200], ''
                         finally:
@@ -9596,18 +12232,14 @@ def main_page():
                         if not ok:
                             lbl_q.text = '❌ ' + str(kq)[:120]
                             return
-                        url = f'/rsp_preview/{os.path.basename(kq)}?v={int(time.time() * 1000)}'
-                        if loai == 'video':
-                            q_img.set_visibility(False); q_vid.set_source(url); q_vid.set_visibility(True)
-                        else:
-                            q_vid.set_visibility(False); q_img._props.__setitem__('src', url) or q_img.update(); q_img.set_visibility(True)
+                        _hien_pv(ps, pid, q_img, q_vid, kq, loai, lop)
                         lbl_q.text = 'Đã cập nhật • tự cập nhật khi bạn kéo thả'
 
-                    timer_q = ui.timer(0.8, tick_q, active=False)
+                    timer_q = ui.timer(0.25, tick_q, active=False)
                     def _toggle_q(e):
                         timer_q.active = bool(e.value)
                         if not e.value:
-                            ui.run_javascript('window.rspSet && rspSet(null, ' + json.dumps(pid) + ')')
+                            ps['hs'] = None; ui.run_javascript('window.rspSet && rspSet(null, ' + json.dumps(pid) + ')')
                     exp.on_value_change(_toggle_q)
 
                 def dung_chon_intro_hang_doi(d, sub_lbl):
@@ -9741,7 +12373,7 @@ def main_page():
                                     file_khung=du_an.get("file_khung", ""), che_do_video=du_an.get("che_do_video", "gop"),
                                     cfg_loi=du_an.get("cfg_loi"), ds_nhac_chuan=du_an.get("ds_nhac_chuan", []),
                                     file_logo=du_an.get("file_logo", ""), logo_pos=du_an.get("logo_pos", "tr"), logo_size=du_an.get("logo_size", 12), bo_cuc=du_an.get("bo_cuc"),
-                                    cfg_song=du_an.get("cfg_song"), hieu_ung_video=du_an.get("hieu_ung_video"), van_ban=du_an.get("van_ban"), khung_lich=du_an.get("khung_lich"), cfg_sub=du_an.get("sub")
+                                    cfg_song=du_an.get("cfg_song"), hieu_ung_video=du_an.get("hieu_ung_video"), van_ban=du_an.get("van_ban"), khung_lich=du_an.get("khung_lich"), cfg_sub=du_an.get("sub"), cfg_tt=du_an.get("tt")
                                 )
                                 futures.append(future)
                             
