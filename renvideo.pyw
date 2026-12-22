@@ -220,6 +220,18 @@ try:
 except:
     FFMPEG_EXE = "ffmpeg"
 
+if os.name == 'nt':
+    class _PopenUuTienThap(subprocess.Popen):
+        """ffmpeg và tiến trình dựng khúc: ưu tiên Dưới bình thường -> giao diện, chuột, trình duyệt luôn mượt."""
+        def __init__(self, args, *a, **kw):
+            try:
+                a0 = args[0] if isinstance(args, (list, tuple)) and args else ''
+                if a0 and (os.path.basename(str(a0)).lower().startswith('ffmpeg') or '--khuc' in args) and not ((kw.get('creationflags') or 0) & 0x0001C1E0):
+                    kw['creationflags'] = (kw.get('creationflags') or 0) | 0x00004000      # BELOW_NORMAL_PRIORITY_CLASS
+            except Exception: pass
+            super().__init__(args, *a, **kw)
+    subprocess.Popen = _PopenUuTienThap
+
 from nicegui import ui, run, app, background_tasks
 
 WORKSPACE_DIR = "Render_Workspace"
@@ -353,14 +365,20 @@ def _dung_nen(ts, ten, dung, dich, nhan):
     with khoa:      # 2 video cùng nền chạy song song: cái sau đợi cái trước dựng xong rồi dùng luôn
         if k in _NEN_DA_DUNG and os.path.exists(p):
             if os.path.exists(dich): os.remove(dich)
-            chep(p, dich); os.utime(p); print(f"♻️ [DỰ ÁN {nhan}] Dùng lại video nền đã dựng ở video trước."); return _NEN_DA_DUNG[k]
+            chep(p, dich); os.utime(p)
+            if os.path.exists(p[:-4] + '_dau.mp4'):
+                if os.path.exists(dich[:-4] + '_dau.mp4'): os.remove(dich[:-4] + '_dau.mp4')
+                chep(p[:-4] + '_dau.mp4', dich[:-4] + '_dau.mp4')
+            print(f"♻️ [DỰ ÁN {nhan}] Dùng lại video nền đã dựng ở video trước."); return _NEN_DA_DUNG[k]
         dai = dung()
         try:
-            for f in sorted((os.path.join(kho, f) for f in os.listdir(kho)), key=os.path.getmtime)[:-3]: os.remove(f)      # chỉ giữ vài nền gần nhất cho đỡ tốn ổ đĩa
+            for f in sorted((os.path.join(kho, f) for f in os.listdir(kho)), key=os.path.getmtime)[:-6]: os.remove(f)      # chỉ giữ vài nền gần nhất cho đỡ tốn ổ đĩa
         except OSError: pass
         try:
-            if os.path.exists(p): os.remove(p)
+            for x in (p, p[:-4] + '_dau.mp4'):
+                if os.path.exists(x): os.remove(x)
             chep(dich, p); _NEN_DA_DUNG[k] = dai
+            if os.path.exists(dich[:-4] + '_dau.mp4'): chep(dich[:-4] + '_dau.mp4', p[:-4] + '_dau.mp4')
         except OSError: pass
         return dai
 _NEN_DA_DUNG, _NGUONG_VONG = {}, .7
@@ -424,7 +442,7 @@ def _ghep_theo_vong(f_loop, f_nhac, f_nen, thu_muc, out, cl, tong, fps, tt, vb, 
     if rc != 0 or not os.path.exists(out): return False
     print(f"✅ [{nhan}] Đã ghép nhãn dán / chữ bằng {TEN_BO_NEN[ma]}."); return True
 
-def run_ffmpeg_gpu_first(inputs, filter_complex, map_label, output_path, fps, chat_luong, update_status_func=None, index=0, total_duration=0, ten_hien_thi=""):
+def run_ffmpeg_gpu_first(inputs, filter_complex, map_label, output_path, fps, chat_luong, update_status_func=None, index=0, total_duration=0, ten_hien_thi="", ra_them=None):
     """Chạy ffmpeg xuất video, ưu tiên GPU (h264_nvenc), tự rớt về CPU (libx264) nếu GPU lỗi.
     total_duration: thời lượng ước tính (giây) của đoạn đang xuất, dùng để tính % tiến độ."""
     flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
@@ -444,7 +462,8 @@ def run_ffmpeg_gpu_first(inputs, filter_complex, map_label, output_path, fps, ch
         def _on_pct(pct, t=ten, m=ma):
             if update_status_func: update_status_func(index, f"Đang dựng bằng {t}", "orange-400" if m == 'x264' else "blue-400", pct)
         _on_pct(0)
-        rc, err = _run_ffmpeg_with_progress(base_cmd + filt + map_args + common_tail + _tham_so_nen(ma, chat_luong) + [output_path], flags, total_duration, _on_pct)
+        phu = [x for l_, p_ in (ra_them or []) for x in (["-map", l_] + common_tail + _tham_so_nen(ma, chat_luong) + [p_])]
+        rc, err = _run_ffmpeg_with_progress(base_cmd + filt + map_args + common_tail + _tham_so_nen(ma, chat_luong) + [output_path] + phu, flags, total_duration, _on_pct)
         if rc == 0 and os.path.exists(output_path):
             _on_pct(100); print(f"✅ [DỰ ÁN {ten_hien_thi}] Dựng xong '{ten_file}' bằng {ten}"); return
         loi = err.decode(errors='ignore')[-500:]
@@ -501,7 +520,63 @@ def _frame_filter(idx, w, h, in_label, out_label, bo_cuc=None):
     y = f"main_h*{ky:.4f}-overlay_h/2"
     return f"[{idx}:v]scale={fw}:{fh},format=rgba[frm];[{in_label}][frm]overlay={x}:{y}:shortest=1[{out_label}]"
 
-def _logo_filter(idx, w, in_label, out_label, pos="tr", pct=12, bo_cuc=None):
+LOGO_XOAY = {'khong': 'Đứng yên (không xoay)', 'dia_than': 'Quay như đĩa than (logo nằm giữa đĩa)', 'dia_tron': 'Cắt tròn, quay như đĩa nhạc',
+             'xoay_cham': 'Xoay tròn chậm', 'xoay_nhanh': 'Xoay tròn nhanh', 'lac': 'Lắc qua lại'}
+LOGO_DIA = ('dia_than', 'dia_tron')
+
+def lam_dia_logo(path, kieu, thu_muc=None):
+    """Kiểu đĩa nhạc: cắt logo thành hình tròn (đĩa than: đặt làm nhãn giữa đĩa có rãnh). Trả về file PNG mới (có bộ nhớ đệm)."""
+    if kieu not in LOGO_DIA or not path or not os.path.exists(path): return path
+    try:
+        import hashlib as _h
+        from PIL import Image, ImageDraw, ImageFilter
+        kho = os.path.abspath(thu_muc or os.path.join(TEMP_DIR, 'logo_dia')); os.makedirs(kho, exist_ok=True)
+        ra = os.path.join(kho, 'logo_' + kieu + '_' + _h.md5(f"{os.path.abspath(path)}|{os.path.getmtime(path)}|{os.path.getsize(path)}|4".encode('utf-8', 'ignore')).hexdigest()[:12] + '.png')
+        if os.path.exists(ra): return ra
+        S = 1024; R = S // 2
+        with Image.open(path) as g: g = g.convert('RGBA')
+        q = min(g.size); g = g.crop(((g.width - q) // 2, (g.height - q) // 2, (g.width + q) // 2, (g.height + q) // 2))
+        def tron(img, r):
+            img = img.resize((2 * r, 2 * r), Image.LANCZOS); m = Image.new('L', (2 * r, 2 * r), 0); ImageDraw.Draw(m).ellipse([0, 0, 2 * r - 1, 2 * r - 1], fill=255)
+            a = img.getchannel('A'); from PIL import ImageChops; img.putalpha(ImageChops.multiply(a, m)); return img
+        o = Image.new('RGBA', (S, S), (0, 0, 0, 0)); d = ImageDraw.Draw(o)
+        if kieu == 'dia_than':
+            d.ellipse([4, 4, S - 5, S - 5], fill=(14, 14, 17, 255))
+            for i, rr in enumerate(range(R - 18, int(R * .52), -7)):
+                c = 30 + (i % 3) * 7; d.ellipse([R - rr, R - rr, R + rr, R + rr], outline=(c, c, c + 4, 255), width=2)
+            sang = Image.new('RGBA', (S, S), (0, 0, 0, 0)); ds = ImageDraw.Draw(sang)
+            for a0 in (35, 215): ds.pieslice([4, 4, S - 5, S - 5], a0, a0 + 26, fill=(255, 255, 255, 34)); ds.pieslice([4, 4, S - 5, S - 5], a0 + 6, a0 + 18, fill=(255, 255, 255, 40))
+            m = Image.new('L', (S, S), 0); ImageDraw.Draw(m).ellipse([int(R * .6), int(R * .6), S - int(R * .6), S - int(R * .6)], fill=255)
+            sang.paste((0, 0, 0, 0), (0, 0), m)
+            o = Image.alpha_composite(o, sang.filter(ImageFilter.GaussianBlur(6))); d = ImageDraw.Draw(o)
+            d.ellipse([4, 4, S - 5, S - 5], outline=(60, 60, 66, 255), width=6)
+            rn = int(R * .5); nhan = Image.new('RGBA', (2 * rn, 2 * rn), (245, 240, 230, 255)); nhan.alpha_composite(g.resize((2 * rn, 2 * rn), Image.LANCZOS))
+            o.alpha_composite(tron(nhan, rn), (R - rn, R - rn)); d = ImageDraw.Draw(o)
+            d.ellipse([R - rn, R - rn, R + rn, R + rn], outline=(20, 20, 24, 255), width=5)
+            d.ellipse([R - 14, R - 14, R + 14, R + 14], fill=(10, 10, 12, 255)); d.ellipse([R - 14, R - 14, R + 14, R + 14], outline=(200, 200, 205, 255), width=3)
+        else:
+            nen = Image.new('RGBA', (S, S), (255, 255, 255, 255)); nen.alpha_composite(g.resize((S, S), Image.LANCZOS))
+            o.alpha_composite(tron(nen, R - 8), (8, 8)); d = ImageDraw.Draw(o)
+            d.ellipse([8, 8, S - 9, S - 9], outline=(255, 255, 255, 255), width=14); d.ellipse([2, 2, S - 3, S - 3], outline=(0, 0, 0, 90), width=6)
+        o.resize((512, 512), Image.LANCZOS).save(ra)
+        return ra
+    except Exception as e:
+        print(f"⚠️ Không làm được logo kiểu đĩa: {str(e)[:120]}")
+        return path
+
+def _loc_xoay_logo(bo_cuc, dai=None):
+    """Bộ lọc xoay logo. dai = độ dài đoạn nền sẽ lặp lại: làm tròn chu kỳ để chỗ nối vòng lặp không bị giật."""
+    k = (bo_cuc or {}).get('logo_xoay')
+    ck = {'xoay_cham': 12.0, 'xoay_nhanh': 4.0, 'lac': 2.5, 'dia_than': 2.4, 'dia_tron': 4.0}.get(k)
+    if not ck: return ''
+    try:
+        if dai and float(dai) > ck: ck = float(dai) / max(1, round(float(dai) / ck))
+    except Exception: pass
+    a = f"0.30*sin(2*PI*t/{ck:.4f})" if k == 'lac' else f"2*PI*t/{ck:.4f}"
+    if k in LOGO_DIA: return f",rotate=a={a}:c=none:ow=iw:oh=ih"      # ảnh tròn: xoay tại chỗ, không cần nới khung
+    return f",rotate=a={a}:c=none:ow=ceil(hypot(iw\\,ih)/2)*2:oh=ow"
+
+def _logo_filter(idx, w, in_label, out_label, pos="tr", pct=12, bo_cuc=None, dai=None, xoay=True):
     """Đè logo kênh (đã thu nhỏ theo % chiều rộng video) vào 1 trong 4 góc, làm CHUNG 1 lượt ffmpeg."""
     try: pct = float(pct)
     except Exception: pct = 12.0
@@ -515,7 +590,7 @@ def _logo_filter(idx, w, in_label, out_label, pos="tr", pct=12, bo_cuc=None):
         ly = _num_bc(bo_cuc, 'logo_y', 10, 0, 100) / 100.0
         x = f"min(max(main_w*{lx:.4f}-overlay_w/2\\,0)\\,main_w-overlay_w)"
         y = f"min(max(main_h*{ly:.4f}-overlay_h/2\\,0)\\,main_h-overlay_h)"
-    return f"[{idx}:v]scale={lw}:-1,format=rgba[lgo];[{in_label}][lgo]overlay={x}:{y}:shortest=1[{out_label}]"
+    return f"[{idx}:v]scale={lw}:-1,format=rgba{_loc_xoay_logo(bo_cuc, dai) if xoay else ''}[lgo];[{in_label}][lgo]overlay={x}:{y}:shortest=1[{out_label}]"
 
 def build_normalized_clip(input_path, target_size, fps, v_speed, output_path, chat_luong, update_status_func=None, index=0, ten_hien_thi="", file_khung=""):
     """Chuẩn hoá 1 clip đơn lẻ (dùng cho intro/outro): resize + fps + tốc độ, không hiệu ứng."""
@@ -554,13 +629,13 @@ def build_bridge(path_a, path_b, hieu_ung, T, fps, output_path, chat_luong, upda
     run_ffmpeg_gpu_first([path_a, path_b], fc, "[outv]", output_path, fps, chat_luong, update_status_func, index, total, ten_hien_thi)
     return get_video_duration(output_path)
 
-def build_phoi_video(segments, target_size, fps, v_speed, hieu_ung, T, output_path, chat_luong, update_status_func=None, index=0, ten_hien_thi="", file_khung="", loop_mode=False, file_logo="", logo_pos="tr", logo_size=12, bo_cuc=None, hieu_ung_video=None):
+def build_phoi_video(segments, target_size, fps, v_speed, hieu_ung, T, output_path, chat_luong, update_status_func=None, index=0, ten_hien_thi="", file_khung="", loop_mode=False, file_logo="", logo_pos="tr", logo_size=12, bo_cuc=None, hieu_ung_video=None, file_dau="", kv_bo_gio=False, tt_nen=None):
     """
     Nối nhiều clip lại (segments) kèm hiệu ứng chuyển cảnh, toàn bộ bằng filter native của ffmpeg
     (scale/xfade/fade/concat) thay vì MoviePy -> ram nhẹ hơn hẳn. Bước encode cuối ưu tiên GPU (NVENC).
     segments: list các dict {"path": str, "trim": (start, end) hoặc None}
     """
-    w, h = target_size
+    w, h = target_size; co_dau = False
     inputs = [seg['path'] for seg in segments]
     n = len(segments)
     filter_lines = []
@@ -583,7 +658,8 @@ def build_phoi_video(segments, target_size, fps, v_speed, hieu_ung, T, output_pa
     if loop_mode and n == 1 and la_xfade(hieu_ung) and durations[0] - 2 * T > 0.1:
         # Clip lặp liền mạch: đoạn cuối hoà vào đoạn đầu -> điểm lặp có chuyển cảnh mượt, không giật
         D = durations[0]
-        filter_lines.append("[v0]split=3[s1][s2][s3]")
+        filter_lines.append("[v0]split=4[s1][s2][s3][s4]" if file_dau else "[v0]split=3[s1][s2][s3]")
+        if file_dau: filter_lines.append(f"[s4]trim=end_frame={int(round(T * fps))},setpts=PTS-STARTPTS[dsach]"); co_dau = True
         filter_lines.append(f"[s1]trim=start={T:.3f}:end={D - T:.3f},setpts=PTS-STARTPTS,fps={fps}[mid]")
         filter_lines.append(f"[s2]trim=start={D - T:.3f}:end={D:.3f},setpts=PTS-STARTPTS,fps={fps}[tl]")
         filter_lines.append(f"[s3]trim=start=0:end={T:.3f},setpts=PTS-STARTPTS,fps={fps}[hd]")
@@ -591,6 +667,22 @@ def build_phoi_video(segments, target_size, fps, v_speed, hieu_ung, T, output_pa
         filter_lines.append("[mid][bl]concat=n=2:v=1:a=0[outv]")
         final_label = "outv"
         total_dur_est = D - T
+
+    elif loop_mode and n >= 2 and la_xfade(hieu_ung) and durations[0] - 2 * T > 0.1:
+        # Nhiều clip, nền sẽ lặp lại: bắt đầu từ giây T của clip 1, cuối cùng chuyển cảnh sang T giây đầu của clip 1
+        # -> chỗ nối vòng lặp (clip cuối -> clip 1) cũng có chuyển cảnh, không bị cắt cụt
+        filter_lines.append(f"[v0]split=3[v0a][v0b][v0c]" if file_dau else "[v0]split=2[v0a][v0b]")
+        if file_dau: filter_lines.append(f"[v0c]trim=end_frame={int(round(T * fps))},setpts=PTS-STARTPTS[dsach]"); co_dau = True
+        filter_lines.append(f"[v0a]trim=start={T:.3f},setpts=PTS-STARTPTS,fps={fps}[v0r]")
+        filter_lines.append(f"[v0b]trim=start=0:end={T:.3f},setpts=PTS-STARTPTS,fps={fps}[v0h]")
+        cur_label, cur_dur = "v0r", durations[0] - T
+        for i in range(1, n):
+            out_label = f"x{i}"
+            filter_lines.append(f"[{cur_label}][v{i}]xfade=transition={ten_xfade(hieu_ung)}:duration={T:.3f}:offset={max(0.0, cur_dur - T):.3f}[{out_label}]")
+            cur_dur = cur_dur + durations[i] - T; cur_label = out_label
+        filter_lines.append(f"[{cur_label}][v0h]xfade=transition={ten_xfade(hieu_ung)}:duration={T:.3f}:offset={max(0.0, cur_dur - T):.3f}[xlap]")
+        final_label = "xlap"
+        total_dur_est = cur_dur
 
     elif la_xfade(hieu_ung) and not (loop_mode and n == 1):
         cur_label, cur_dur = "v0", durations[0]
@@ -613,6 +705,7 @@ def build_phoi_video(segments, target_size, fps, v_speed, hieu_ung, T, output_pa
                 fade_parts.append(f"fade=t=in:st=0:d={T:.3f}:color={color}")
                 fade_parts.append(f"fade=t=out:st={max(0.0, dur_i - T):.3f}:d={T:.3f}:color={color}")
             elif i == 0:
+                if loop_mode: fade_parts.append(f"fade=t=in:st=0:d={T:.3f}:color={color}")      # nền lặp: clip 1 cũng hiện dần sau clip cuối
                 fade_parts.append(f"fade=t=out:st={max(0.0, dur_i - T):.3f}:d={T:.3f}:color={color}")
             elif i == n - 1:
                 fade_parts.append(f"fade=t=in:st=0:d={T:.3f}:color={color}")
@@ -631,9 +724,13 @@ def build_phoi_video(segments, target_size, fps, v_speed, hieu_ung, T, output_pa
         final_label = "outv"
         total_dur_est = sum(durations)
 
+    nd = int(round(T * fps)) if (co_dau and file_dau) else 0
+    if nd:      # [đầu nguyên vẹn][vòng lặp]: logo xoay / hiệu ứng có chu kỳ = 1 vòng nên cuối vòng vẫn khớp đầu vòng
+        filter_lines.append(f"[dsach][{final_label}]concat=n=2:v=1:a=0[cmb]"); final_label = "cmb"
+    elif file_dau and os.path.exists(file_dau): os.remove(file_dau)
     # Hiệu ứng video (màu phim, tuyết, mưa...) nằm dưới khung PNG và logo
     if hieu_ung_video:
-        dong_hu, inp_hu, final_label = them_hieu_ung(hieu_ung_video, final_label, len(inputs), w, h, fps, total_dur_est)
+        dong_hu, inp_hu, final_label = them_hieu_ung(hieu_ung_video, final_label, len(inputs), w, h, fps, total_dur_est, bo_gio=kv_bo_gio)
         filter_lines += dong_hu
         inputs += inp_hu
 
@@ -645,12 +742,24 @@ def build_phoi_video(segments, target_size, fps, v_speed, hieu_ung, T, output_pa
 
     # Logo kênh nằm trên cùng (đè lên cả khung PNG)
     if file_logo:
-        filter_lines.append(_logo_filter(len(inputs), w, final_label, "outl", logo_pos, logo_size, bo_cuc))
+        filter_lines.append(_logo_filter(len(inputs), w, final_label, "outl", logo_pos, logo_size, bo_cuc, dai=total_dur_est))
         inputs.append((file_logo, ["-loop", "1"]))
         final_label = "outl"
 
+    for i_, g in enumerate(tt_nen or []):
+        try: L_ = int(re.search(r'_lap(\d+)\.\w+$', g['file']).group(1)) / 1e6
+        except Exception: continue
+        D_ = max(L_, total_dur_est); Ls_ = D_ / max(1, round(D_ / L_))      # vòng nhãn dán chia hết 1 vòng nền -> nối vòng không giật
+        f_ = f"[{len(inputs)}:v]" + ('' if g.get('dung_co') else f"scale={g['w']}:{g['h']}:flags=bilinear,") + "format=yuva420p"
+        if g.get('mo', 1) < .995: f_ += f",colorchannelmixer=aa={g['mo']:.2f}"
+        filter_lines.append(f_ + f",setpts=PTS*{Ls_ / L_:.6f}[tn{i_}];[{final_label}][tn{i_}]overlay=x='main_w*{g['x'] / 100:.4f}-overlay_w/2':y='main_h*{g['y'] / 100:.4f}-overlay_h/2':eof_action=repeat:shortest=1[tno{i_}]")
+        inputs.append((g['file'], ["-stream_loop", "-1"])); final_label = f"tno{i_}"
+    ra_them = None
+    if nd:
+        filter_lines.append(f"[{final_label}]split=2[dd1][dd2];[dd1]trim=end_frame={nd},setpts=PTS-STARTPTS[odau];[dd2]trim=start_frame={nd},setpts=PTS-STARTPTS[olap]")
+        final_label, ra_them = "olap", [("[odau]", file_dau)]
     filter_complex = ";".join(filter_lines)
-    run_ffmpeg_gpu_first(inputs, filter_complex, f"[{final_label}]", output_path, fps, chat_luong, update_status_func, index, total_dur_est, ten_hien_thi)
+    run_ffmpeg_gpu_first(inputs, filter_complex, f"[{final_label}]", output_path, fps, chat_luong, update_status_func, index, total_dur_est, ten_hien_thi, ra_them=ra_them)
     return get_video_duration(output_path)
 
 def _stage_status(base_func, start_pct, end_pct):
@@ -2151,6 +2260,30 @@ class _KhoiThuCard(Exception): pass
 class _DoiCachCPU(Exception):
     """Card có mà không chạy được AI -> quay ra dùng cách nhanh cho CPU thay vì nghe bằng model nặng."""
 
+_NVDEC = {}
+def co_nvdec():
+    """Máy có card NVIDIA và bản ffmpeg có bộ giải mã CUDA -> True (dò 1 lần)."""
+    if 'ok' not in _NVDEC:
+        ok = False
+        try:
+            if _xem_card()['nv']:
+                flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+                r_ = subprocess.run([FFMPEG_EXE, "-hide_banner", "-hwaccels"], capture_output=True, timeout=20, creationflags=flags)
+                if 'cuda' in r_.stdout.decode(errors='ignore').split():      # thử giải mã thật 1 đoạn nhỏ bằng card cho chắc
+                    f_ = os.path.abspath(os.path.join(TEMP_DIR, '_thu_nvdec.mp4'))
+                    subprocess.run([FFMPEG_EXE, "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x240:r=25:d=1", "-c:v", "libx264", "-pix_fmt", "yuv420p", f_], capture_output=True, timeout=60, creationflags=flags)
+                    r2 = subprocess.run([FFMPEG_EXE, "-v", "error", "-hwaccel", "cuda", "-i", f_, "-f", "null", "-"], capture_output=True, timeout=60, creationflags=flags)
+                    ok = r2.returncode == 0 and os.path.exists(f_)
+                    try: os.remove(f_)
+                    except Exception: pass
+        except Exception: ok = False
+        _NVDEC['ok'] = ok
+        if ok: print("🎞️ Card NVIDIA sẽ đọc video nền khi ghép (đỡ việc cho CPU)")
+    return _NVDEC['ok']
+
+def tham_so_doc_card():
+    return ["-hwaccel", "cuda"] if co_nvdec() else []
+
 def _xem_card():
     """{'nv': [(tên, driver, MB bộ nhớ)], 'khac': [tên card khác]} của máy này."""
     if _GPU_AI['card'] is None:
@@ -2189,7 +2322,7 @@ def bao_tinh_trang_card():
     if _GPU_AI.get('da_bao'): return
     _GPU_AI['da_bao'] = True; c = _xem_card()
     print("🖥️ Card của máy: " + (', '.join([f"{n} {mb / 1024:.0f} GB, driver {d}" for n, d, mb in c['nv']] + c['khac']) or 'không tìm thấy'))
-    print("🖥️ Nén video: " + ("bằng CPU" if _bo_nen() == "x264" else f"bằng {TEN_BO_NEN[_bo_nen()]} ✅") + " • AI nghe lời: " + ("thấy card NVIDIA, sẽ thử chạy bằng card" if _ai_co_gpu() else f"bằng CPU, vì {_GPU_AI['ly_do'] or _ly_do_card()}"))
+    print("🖥️ Nén video: " + ("bằng CPU" if _bo_nen() == "x264" else f"bằng {TEN_BO_NEN[_bo_nen()]} ✅") + " • AI nghe lời: " + ("thấy card NVIDIA, sẽ thử chạy bằng card" if _ai_co_gpu(False) else f"bằng CPU, vì {_GPU_AI['ly_do'] or _ly_do_card()}"))
 # ---------- Thư viện CUDA cho AI: thiếu thì tự tải 1 lần (chạy nền), khỏi phải cài lại app ----------
 _CUDA_TAI, _CUDA_DLL = {'luong': None, 'hong': ''}, ('cublas64_12.dll', 'cudnn64_9.dll')
 
@@ -2276,15 +2409,24 @@ def _du_cuda():
         _CUDA_TAI['luong'] = threading.Thread(target=_tai_cuda, daemon=True); _CUDA_TAI['luong'].start()
     return False
 
-def _ai_co_gpu():
-    """Máy có chạy AI nghe lời bằng card NVIDIA được không (chỉ dò 1 lần)."""
+def _ai_co_gpu(cho=True):
+    """Máy có chạy AI nghe lời bằng card NVIDIA được không (chỉ dò 1 lần). cho=True: đang tải thư viện CUDA thì chờ tải xong."""
+    if cho and _GPU_AI['ok'] is False and _CUDA_TAI['luong'] is not None and _CUDA_TAI['luong'].is_alive(): _GPU_AI['ok'] = None      # đang tải dở -> dò lại và chờ
     if _GPU_AI['ok'] is None:
         try:
             import ctranslate2
             _GPU_AI['ok'] = ctranslate2.get_cuda_device_count() > 0
+            if _GPU_AI['ok'] and not _du_cuda() and cho:
+                t_ = _CUDA_TAI['luong']
+                if t_ is not None and t_.is_alive():
+                    print("⏳ Đang tải thư viện cho card NVIDIA (chỉ 1 lần) -> chờ tải xong để AI nghe lời bằng card, nhanh và chuẩn hơn nghe bằng CPU...")
+                    t_.join(1800)
+                if _thu_dll_cuda():
+                    _GPU_AI['ok'], _GPU_AI['ly_do'] = True, ''
+                    return True
             if _GPU_AI['ok'] and not _du_cuda():
                 _GPU_AI['ok'] = False
-                if not _GPU_AI['ly_do']: _GPU_AI['ly_do'] = 'đang tải thư viện cho card NVIDIA (chỉ 1 lần), tạm nghe bằng CPU'
+                if not _GPU_AI['ly_do']: _GPU_AI['ly_do'] = 'đang tải thư viện cho card NVIDIA (chỉ 1 lần), tải xong AI sẽ nghe lời bằng card'
         except Exception: _GPU_AI['ok'] = False
         if not _GPU_AI['ok'] and not _GPU_AI['ly_do']: _GPU_AI['ly_do'] = _ly_do_card()
     return _GPU_AI['ok']
@@ -3562,7 +3704,7 @@ def _tien_trinh_khuc(p):
             with open(p + ten, 'w', encoding='utf-8') as f: f.write(t)
         except Exception: pass
     def song_():
-        try: return time.time() - os.path.getmtime(v['tim']) < 90
+        try: return time.time() - os.path.getmtime(v['tim']) < 600
         except Exception: return False
     try: rc, err = _chay_khuc(v, lambda q: ghi('.pct', f'{q:.1f}'), song_); ghi('.err', err.decode('utf-8', 'ignore')[-1500:])
     except Exception: rc = 1; ghi('.err', traceback.format_exc()[-1500:])
@@ -3580,7 +3722,7 @@ def _ghep_song_song(base, dong, cuoi_fc, f_loop, f_nhac, cwd, out_abs, chat_luon
         if cung < 2 or tong < 60: return False
         os.makedirs(tam)
         # danh sách video nền có ghi độ dài từng đoạn -> ffmpeg nhảy thẳng tới giây bất kỳ, không phải giải mã lại từ đầu
-        dl, ds2, dai = {}, [], 0.0
+        dl, ds2, dai, muc_nen = {}, [], 0.0, []
         for d in open(f_loop, encoding='utf-8'):
             m = re.match(r"file '(.+)'\s*$", d)
             if not m: continue
@@ -3588,7 +3730,7 @@ def _ghep_song_song(base, dong, cuoi_fc, f_loop, f_nhac, cwd, out_abs, chat_luon
             if f not in dl: dl[f] = round(get_video_duration(f) * fps) / float(fps)
             if dl[f] <= 0: return False
             if dai > tong + 1: break
-            ds2.append(f"file '{f}'\nduration {dl[f]:.6f}\n"); dai += dl[f]
+            ds2.append(f"file '{f}'\nduration {dl[f]:.6f}\n"); muc_nen.append((f, dl[f], dai)); dai += dl[f]
         N = min(N, int(dai * fps + .5)); f_tua = os.path.join(tam, 'nen.txt')
         with open(f_tua, 'w', encoding='utf-8') as f: f.write(''.join(ds2))
         so = max(cung, min(cung * 3, int(N / fps // 45))); moc = [N * k // so for k in range(so + 1)]
@@ -3609,12 +3751,20 @@ def _ghep_song_song(base, dong, cuoi_fc, f_loop, f_nhac, cwd, out_abs, chat_luon
                 if duoi[j:j + 2] == ['-f', 'rawvideo']:
                     i_ten = duoi.index('-i', j) + 1; ten = duoi[i_ten]
                     vao += (["-itsoffset", f"{S:.6f}"] if ten == 'pipe:0' else ["-ss", f"{S:.6f}", "-itsoffset", f"{S:.6f}"]) + duoi[j:i_ten + 1]; j = i_ten + 1
+                elif duoi[j:j + 3] == ['-loop', '1', '-framerate']:
+                    i_ten = duoi.index('-i', j); vao += duoi[j:i_ten] + ["-ss", f"{S:.6f}", "-itsoffset", f"{S:.6f}", "-i", duoi[i_ten + 1]]; j = i_ten + 2
                 elif duoi[j] == '-stream_loop':
                     L_ = int(re.search(r'_lap(\d+)\.\w+$', duoi[duoi.index('-i', j) + 1]).group(1)) / 1e6; vao += ["-itsoffset", f"{int(S / L_ + 1e-6) * L_:.6f}", duoi[j]]; j += 1
                 else: vao.append(duoi[j]); j += 1
+            # nền: danh sách riêng của khúc, bắt đầu từ đoạn chứa giây S (đo thử: nhảy tới phút 6 trong danh sách chung mất ~28 giây, phút 60 mất vài phút / khúc)
+            f_nen_k, lui = f_tua, S - .25 / fps
+            if i0:
+                e = max([q for q, (_, _, bd) in enumerate(muc_nen) if bd <= S - .5] or [0]); lui = S - muc_nen[e][2] - .25 / fps
+                f_nen_k = os.path.join(tam, f'nen{k:03d}.txt')
+                with open(f_nen_k, 'w', encoding='utf-8') as f_: f_.write(''.join(f"file '{f}'\nduration {d:.6f}\n" for f, d, _ in muc_nen[e:]))
             fc = f"[0:v]fps={fps}:start_time=0,settb=1/{fps},setpts=N+{i0}[goc];" + ";".join(x.replace('[0:v]', '[goc]') for x in dong + [cuoi_fc.replace('[outv]', ',setpts=PTS-STARTPTS[outv]')])
             f_ra = os.path.join(tam, f'k{k:03d}.mp4')
-            cmd = [FFMPEG_EXE, "-y"] + ([] if song else ["-nostdin"]) + (["-ss", f"{S - .25 / fps:.6f}"] if i0 else []) + ["-f", "concat", "-safe", "0", "-i", f_tua, "-f", "lavfi", "-t", "0.1", "-i", "anullsrc"] + vao
+            cmd = [FFMPEG_EXE, "-y"] + ([] if song else ["-nostdin"]) + tham_so_doc_card() + (["-ss", f"{max(0.0, lui):.6f}"] if i0 else []) + ["-f", "concat", "-safe", "0", "-i", f_nen_k, "-f", "lavfi", "-t", "0.1", "-i", "anullsrc"] + vao
             cmd += ["-filter_complex", fc, "-map", "[outv]", "-an", "-frames:v", str(n), "-r", str(fps), "-pix_fmt", "yuv420p"] + venc + ["-video_track_timescale", "90000", f_ra]
             return dict(cmd=cmd, cwd=cwd, giay=n / float(fps), song=goi, i0=i0, n=n, tim=tim, ra=f_ra)
         ds = [viec_khuc(k) for k in range(so)]; pct, loi, hang, khoa = [0.0] * so, [], list(range(so)), threading.Lock(); gioi = [cung]; chay = [0]; tach = [bool(song)]
@@ -3658,7 +3808,17 @@ def _ghep_song_song(base, dong, cuoi_fc, f_loop, f_nhac, cwd, out_abs, chat_luon
                 except Exception: rc, err = 1, traceback.format_exc().encode('utf-8', 'ignore')
                 with khoa:
                     chay[0] -= 1
-                    if rc == 0 and os.path.exists(ds[k]['ra']): pct[k] = 100.0
+                    du_ = rc == 0 and os.path.exists(ds[k]['ra']) and get_video_duration(ds[k]['ra']) >= ds[k]['giay'] - 2.5 / fps
+                    if rc == 0 and not du_ and not ds[k].get('_lam_lai'):
+                        ds[k]['_lam_lai'] = True; hang.insert(0, k); pct[k] = 0.0
+                        print(f"ℹ️ [{nhan}] Khúc {k + 1} thiếu hình ({get_video_duration(ds[k]['ra']) if os.path.exists(ds[k]['ra']) else 0:.1f}/{ds[k]['giay']:.1f} giây) -> làm lại khúc này")
+                    elif du_: pct[k] = 100.0
+                    elif rc == 0: loi.append(f"khúc {k + 1} vẫn thiếu hình sau khi làm lại")
+                    elif rc != 0 and '-hwaccel' in ds[k]['cmd'] and re.search(r'cuda|hwaccel|hardware device', err.decode(errors='ignore'), re.I):
+                        _NVDEC['ok'] = False; hang.insert(0, k); pct[k] = 0.0      # card đọc video lỗi -> mọi khúc đọc bằng CPU, làm lại khúc này
+                        for v_ in ds:
+                            if '-hwaccel' in v_['cmd']: i_ = v_['cmd'].index('-hwaccel'); del v_['cmd'][i_:i_ + 2]
+                        print(f"ℹ️ [{nhan}] Card đọc video nền bị lỗi -> các khúc chuyển sang đọc bằng CPU")
                     elif gioi[0] > 1 and not loi:       # card đồ họa giới hạn số luồng nén cùng lúc -> bớt luồng, làm lại khúc này sau
                         gioi[0] = max(1, min(gioi[0] - 1, max(1, chay[0]))); hang.insert(0, k); pct[k] = 0.0
                         print(f"ℹ️ [{nhan}] Khúc {k + 1} lỗi, giảm còn {gioi[0]} luồng rồi làm lại: {err.decode(errors='ignore')[-160:].strip()}")
@@ -3688,15 +3848,18 @@ def _ghep_song_song(base, dong, cuoi_fc, f_loop, f_nhac, cwd, out_abs, chat_luon
         shutil.rmtree(tam, ignore_errors=True)
         with _KHOA_GHEP: _SO_DANG_GHEP[0] -= 1
 
-def ghep_loi_vao_video(f_loop, f_nhac, f_ass, thu_muc_tam, output_path, chat_luong, flags, tong_dur, on_pct, nhan, font='', song=None, nhip=None, so_khung=0, kich_thuoc=(0, 0), fps_song=30, van_ban=None, khung=None, chan_loi=None, sub=None, fps_ra=0, trang_tri=None):
+def ghep_loi_vao_video(f_loop, f_nhac, f_ass, thu_muc_tam, output_path, chat_luong, flags, tong_dur, on_pct, nhan, font='', song=None, nhip=None, so_khung=0, kich_thuoc=(0, 0), fps_song=30, van_ban=None, khung=None, chan_loi=None, sub=None, fps_ra=0, trang_tri=None, kv_gio=None):
     """Dựng lại video cuối: lớp sáng theo nhịp -> sóng nhạc -> lời bài hát (ưu tiên GPU NVENC, lỗi thì CPU). on_pct(nhãn, %). Trả về True nếu xong.
     f_ass = '' -> không có lời. song = NguonSong (hoặc None). nhip = danh sách từ lop_nhip()."""
     cwd = os.path.abspath(thu_muc_tam)
     fd = chon_fontsdir(font) if f_ass else ''
     co_fd = bool(fd) or any(chon_fontsdir(f) for _, f in (van_ban or []))
     out_abs = os.path.abspath(output_path)
-    base = [FFMPEG_EXE, "-y"] + ([] if song else ["-nostdin"]) + ["-f", "concat", "-safe", "0", "-i", os.path.abspath(f_loop), "-i", os.path.abspath(f_nhac)]
+    base = [FFMPEG_EXE, "-y"] + ([] if song else ["-nostdin"]) + tham_so_doc_card() + ["-f", "concat", "-safe", "0", "-i", os.path.abspath(f_loop), "-i", os.path.abspath(f_nhac)]
     dong, lb, idx = [], "0:v", 2
+    if kv_gio:      # đồng hồ / thanh tiến trình của khung video: nằm ngay trên nền, dưới mọi lớp khác
+        d2, inp, lb = loc_kv_gio(kv_gio, lb, idx)
+        dong += d2; base += inp; idx += sum(1 for x in inp if x == '-i')
     if khung:      # nhiều khung theo thời gian, rồi tới logo (giữ đúng thứ tự: logo luôn trên khung)
         dong, inp, so_vao, lb = loc_khung_lich(khung['tt'], lb, idx)
         base += inp; idx += so_vao
@@ -3712,7 +3875,7 @@ def ghep_loi_vao_video(f_loop, f_nhac, f_ass, thu_muc_tam, output_path, chat_luo
         dong.append(song.bo_loc(idx, lb, "sng")); lb = "sng"; idx += 1
     if sub:
         d2, inp, lb = loc_sub(sub, lb, idx)
-        dong.append(d2); base += inp; idx += 1
+        dong.append(d2); base += inp; idx += 2 if sub.get('suot') else 1
     if trang_tri:
         d2, inp, lb, so_ = loc_tt(trang_tri, lb, idx)
         dong.append(d2); base += inp; idx += so_
@@ -3731,7 +3894,7 @@ def ghep_loi_vao_video(f_loop, f_nhac, f_ass, thu_muc_tam, output_path, chat_luo
     thu = [(TEN_BO_NEN[m], True, _tham_so_nen(m, chat_luong)) for m in dict.fromkeys((_bo_nen(), 'x264'))]
     if co_fd:
         thu.append(("CPU (không chỉ định thư mục font)", False, x264))
-    viec = " + ".join([t for t, c in (("khung", khung), ("hiệu ứng nhịp", nhip), ("sóng nhạc", song), ("subscribe", sub), ("trang trí", trang_tri), ("văn bản", van_ban), ("lời", f_ass)) if c])
+    viec = " + ".join([t for t, c in (("khung", khung), ("hiệu ứng nhịp", nhip), ("sóng nhạc", song), ("subscribe", sub), ("trang trí", trang_tri), ("văn bản", van_ban), ("lời", f_ass), ("giờ khung", kv_gio)) if c])
     if fps_ra:
         try:
             if os.path.exists(out_abs): os.remove(out_abs)
@@ -3745,6 +3908,14 @@ def ghep_loi_vao_video(f_loop, f_nhac, f_ass, thu_muc_tam, output_path, chat_luo
             pass
         bom = (lambda f: song.bom(f, so_khung)) if song else None
         rc, err = _run_ffmpeg_with_progress(base + ["-filter_complex", _fc(f_dir)] + tail[:-1] + venc + tail[-1:], flags, tong_dur, lambda p, t=ten: on_pct(t, p), cwd=cwd, bom=bom)
+        if rc != 0 and '-hwaccel' in base:
+            print(f"ℹ️ [{nhan}] Card đọc video nền bị lỗi -> chuyển sang đọc bằng CPU rồi làm lại")
+            _NVDEC['ok'] = False; i_ = base.index('-hwaccel'); base = base[:i_] + base[i_ + 2:]
+            try:
+                if os.path.exists(out_abs): os.remove(out_abs)
+            except Exception: pass
+            bom = (lambda f: song.bom(f, so_khung)) if song else None
+            rc, err = _run_ffmpeg_with_progress(base + ["-filter_complex", _fc(f_dir)] + tail[:-1] + venc + tail[-1:], flags, tong_dur, lambda p, t=ten: on_pct(t, p), cwd=cwd, bom=bom)
         if rc == 0 and os.path.exists(out_abs):
             print(f"✅ [{nhan}] Đã ghép {viec} vào video bằng {ten}")
             return True
@@ -4327,15 +4498,17 @@ def loc_khung_lich(goi, vao, idx):
 
 def loc_logo_em(idx, w, vao, pos, pct, bo_cuc, t0, t1, fps, co_dau, co_cuoi):
     """Logo hiện / tắt mờ dần nửa giây ở sát Intro / Outro thay vì bật tắt đột ngột."""
-    mau = _logo_filter(idx, w, "IN", "OUT", pos, pct, bo_cuc)
+    mau = _logo_filter(idx, w, "IN", "OUT", pos, pct, bo_cuc, xoay=False)
     phong = mau.split("format=rgba[lgo]")[0]; vt = mau.split("[lgo]overlay=")[1].split(":shortest=1")[0]
+    xo = _loc_xoay_logo(bo_cuc)
     n = int(fps * .5) + 3
-    keo = lambda st: f"loop=loop={n}:size=1:start=0,settb=AVTB,setpts=N/{fps}/TB+{st:.3f}/TB"
     cuoi = t1 - .5 if co_cuoi else t1
+    keo = lambda st, den=None: f"loop=loop={(int((max(den, st) - st) * fps) + 2) if (xo and den is not None) else n}:size=1:start=0,settb=AVTB,setpts=N/{fps}/TB+{st:.3f}/TB" + (xo if den is not None else '')
     dong = [f"{phong}format=yuva420p" + (",split[lgA][lgB]" if co_cuoi else "[lgA]")]
-    dong.append(f"[lgA]{keo(t0) + f',fade=t=in:st={t0:.3f}:d=0.5:alpha=1' if co_dau else 'null'}[lgC];[{vao}][lgC]overlay={vt}:eof_action=repeat:enable='gte(t,{t0:.3f})*lt(t,{cuoi:.3f})'[lgk]")
+    dau = keo(t0, cuoi if xo else None) + (f',fade=t=in:st={t0:.3f}:d=0.5:alpha=1' if co_dau else '') if (co_dau or xo) else 'null'
+    dong.append(f"[lgA]{dau}[lgC];[{vao}][lgC]overlay={vt}:eof_action=repeat:enable='gte(t,{t0:.3f})*lt(t,{cuoi:.3f})'[lgk]")
     if co_cuoi:
-        dong.append(f"[lgB]{keo(cuoi)},fade=t=out:st={cuoi:.3f}:d=0.5:alpha=1[lgD];[lgk][lgD]overlay={vt}:eof_action=repeat:enable='gte(t,{cuoi:.3f})*lt(t,{t1:.3f})'[lgk2]")
+        dong.append(f"[lgB]{keo(cuoi, t1 if xo else None)},fade=t=out:st={cuoi:.3f}:d=0.5:alpha=1[lgD];[lgk][lgD]overlay={vt}:eof_action=repeat:enable='gte(t,{cuoi:.3f})*lt(t,{t1:.3f})'[lgk2]")
         return ";".join(dong), "lgk2"
     return ";".join(dong), "lgk"
 
@@ -7536,12 +7709,1107 @@ def lop_hat(ma, w, h, fps, D):
         os.replace(tam, p)
         return p
 
-def them_hieu_ung(ds_ma, vao, idx, w, h, fps, D):
+# ======== 9.36.0: KHUNG VIDEO (video nằm trong khung, nền mờ lấy từ chính video, chữ trên khung sửa được) ========
+import base64 as _b64
+
+class _HUDict(dict):
+    """Bảng hiệu ứng: mã khung có kèm chữ ('kv_vhs~<chữ mã hoá>') vẫn tra ra mục gốc 'kv_vhs'."""
+    @staticmethod
+    def _goc(k): return k.split('~', 1)[0] if isinstance(k, str) and k.startswith('kv_') and '~' in k else k
+    def __contains__(self, k): return dict.__contains__(self, self._goc(k))
+    def __getitem__(self, k): return dict.__getitem__(self, self._goc(k))
+    def get(self, k, d=None): return dict.get(self, self._goc(k), d)
+
+KHUNG_VIDEO = {      # mã: (tên, gợi ý ô tiêu đề, gợi ý ô chữ phụ, chữ mặc định, chữ phụ mặc định)
+    'kv_vhs':     ('Máy quay VHS (PLAY · SP · giờ chạy)', 'Chữ góc trên phải', '', "Best of 70's, 80's, 90's", ''),
+    'kv_vhs2':    ('Băng VHS PLAY (giờ chạy góc dưới)', 'Chữ góc dưới phải', '', '', ''),
+    'kv_phim':    ('Khung phim máy ảnh', 'Chữ dọc bên trái', 'Chữ dọc bên phải', 'OLDIES  400', 'FILM 1975  XTX'),
+    'kv_the':     ('Thẻ Now Playing kính mờ', 'Tiêu đề lớn', 'Chữ trên nút phát', 'Oldies Songs', 'NOW PLAYING'),
+    'kv_mood':    ('Khung Oldies Mood đĩa than', 'Tiêu đề viết tay', '', 'Oldies Mood', ''),
+    'kv_mood2':   ('Khung vàng & máy hát đĩa', 'Tiêu đề trên thanh tìm', '', 'Oldies Mood', ''),
+    'kv_polaroid': ('Ảnh Polaroid', 'Chữ viết dưới ảnh', 'Chữ nhỏ góc phải', 'Sweet memories', '1975'),
+    'kv_tv':      ('TV gỗ cổ điển', 'Chữ trên bảng tên TV', '', 'OLDIES TV', ''),
+    'kv_cuonphim': ('Dải phim ngang', 'Chữ trên dải phim', '', 'OLDIES  •  CLASSIC  •  35MM', ''),
+    'kv_cuaso':   ('Cửa sổ máy tính retro', 'Tên cửa sổ', 'Dòng trạng thái', 'oldies_mix.mp3', 'Now playing...'),
+    'kv_bia_dia': ('Bìa đĩa than & đĩa quay', 'Tên album', 'Dòng phụ dưới tên', 'Golden Oldies', 'GREATEST HITS • VOL. 1'),
+    'kv_cassette': ('Băng cassette (video trên nhãn)', 'Chữ viết trên nhãn', 'Chữ nhỏ góc nhãn', 'Mix Tape Vol. 3', 'C-90'),
+    'kv_dien_thoai': ('Màn hình điện thoại nghe nhạc', 'Tên bài / playlist', 'Dòng phụ', 'Oldies Playlist', 'Best of 60s · 70s · 80s'),
+    'kv_bao_cu': ('Trang báo cũ (ảnh nâu cổ)', 'Tên tờ báo', 'Tít báo', 'THE OLDIES TIMES', 'GOLDEN MUSIC RETURNS TONIGHT'),
+    'kv_tap_chi': ('Bìa tạp chí', 'Tên tạp chí', 'Dòng tít nổi bật', 'OLDIES', 'GOLDEN HITS'),
+    'kv_san_khau': ('Sân khấu rèm đỏ', 'Chữ trên bảng đèn', '', 'LIVE TONIGHT', ''),
+    'kv_neon': ('Khung neon phát sáng', 'Chữ neon', 'Chữ nhỏ phía dưới', 'Oldies Night', 'MUSIC • LOVE • MEMORIES'),
+    'kv_go': ('Khung gỗ & bảng đồng', 'Chữ trên bảng đồng', '', 'Timeless Classics', ''),
+    'kv_bang_phan': ('Bảng phấn quán cà phê', 'Chữ phấn phía trên', 'Chữ phấn phía dưới', 'Coffee & Oldies', 'play it again'),
+    'kv_jukebox': ('Máy hát Jukebox cửa vòm', 'Chữ trên bảng tên', '', 'Jukebox Hits', ''),
+    'kv_ve_xem': ('Vé xem nhạc hội', 'Tên chương trình', 'Dòng phụ trên vé', 'Oldies Night', 'ROW 7  •  SEAT 12'),
+    'kv_rap_phim': ('Rạp chiếu phim cổ', 'Chữ dưới màn chiếu', '', 'NOW SHOWING  •  OLDIES CLASSICS', ''),
+    'kv_player_toi': ('Trình phát nhạc tối giản', 'Tên bài / album', 'Chữ nhỏ phía trên', 'Golden Oldies', 'NOW PLAYING'),
+    'kv_lofi': ('Phòng lofi cửa sổ (video ngoài cửa sổ)', 'Chữ trên tấm áp phích', 'Chữ nhỏ dưới áp phích', 'Oldies & Chill', 'since 1960'),
+    'kv_sach': ('Cuốn sách mở', 'Tiêu đề trang phải', 'Chú thích dưới ảnh', 'Old Love Songs', 'summer of 1975'),
+    'kv_tem': ('Con tem bưu chính', 'Chữ trên tem', 'Giá trị tem', 'Golden Oldies', '25¢'),
+    'kv_tranh': ('Tranh bảo tàng khung vàng', 'Tên bức tranh', 'Dòng phụ trên bảng', 'Timeless Melody', 'oil on canvas, 1965'),
+    'kv_radio': ('Radio gỗ cổ (video trên mặt đài)', 'Chữ trên đài', 'Chữ nhỏ góc trái', 'Golden Radio', 'AM • FM'),
+    'kv_cd': ('Hộp đĩa CD & đĩa quay', 'Tên album trên nhãn', 'Dòng phụ trên nhãn', 'Greatest Hits', 'REMASTERED'),
+    'kv_drive_in': ('Rạp chiếu ngoài trời ban đêm', 'Chữ neon dưới màn chiếu', 'Chữ nhỏ góc trái', 'Drive-In Oldies', 'TONIGHT 8PM'),
+    'kv_ngam': ('Kính ngắm máy quay (REC · giờ chạy)', 'Chữ góc trên phải', 'Chữ góc dưới trái', 'OLDIES CAM', '1080p  •  24fps'),
+    'kv_buu_thiep': ('Bưu thiếp gửi người thương', 'Lời viết tay', 'Dòng phụ', 'Wish you were here', 'with love, 1968'),
+    'kv_marquee': ('Biển đèn bóng sân khấu', 'Chữ trên biển', 'Chữ phía dưới', 'OLDIES SHOW', 'ONE NIGHT ONLY'),
+    'kv_mac': ('Máy tính cổ màu kem', 'Chữ dưới màn hình', 'Chữ trên chân máy', 'Oldies Computer', 'est. 1984'),
+    'kv_ban_nhac': ('Tờ bản nhạc giấy', 'Tên bản nhạc', 'Tên tác giả', 'Moonlight Serenade', 'arr. 1939'),
+    'kv_phim_cam': ('Phim câm đen trắng', 'Chữ phía trên', 'Chữ phía dưới', 'THE OLDIES', 'a silent picture  •  1927'),
+    'kv_cua_mua': ('Cửa sổ ngày mưa', 'Chữ viết tay phía dưới', '', 'Rainy Day Oldies', ''),
+}
+KHUNG_CHU_DE = {
+    'kv_tet':     ('Khung Tết hoa mai đèn lồng', 'Chữ trên băng đỏ', 'Chữ phía dưới', 'Happy Lunar New Year', '2027'),
+    'kv_noel':    ('Khung Giáng sinh dây trang trí', 'Chữ phía trên', 'Chữ phía dưới', 'Merry Christmas', 'Happy New Year 2027'),
+    'kv_tinh_yeu': ('Khung tình yêu trái tim', 'Chữ viết tay phía dưới', '', 'Love Songs', ''),
+    'kv_hoa':     ('Khung hoa hồng cổ điển', 'Chữ viết tay phía dưới', '', 'Forever in Bloom', ''),
+    'kv_thu':     ('Khung mùa thu lá phong', 'Chữ viết tay phía dưới', '', 'Autumn Melodies', ''),
+    'kv_he':      ('Khung mùa hè biển xanh', 'Chữ phía dưới', '', 'Summer Oldies', ''),
+    'kv_trung_thu': ('Khung Trung thu trăng & đèn lồng', 'Chữ phía dưới', '', 'Mid-Autumn Festival', ''),
+    'kv_sinh_nhat': ('Khung sinh nhật bóng bay', 'Chữ phía dưới', '', 'Happy Birthday', ''),
+}
+KHUNG_VIDEO.update(KHUNG_CHU_DE)
+
+def kv_ma_chu(ma, t, p):
+    """Mã khung kèm chữ người dùng gõ (đi theo từng video trong hàng đợi)."""
+    goc = ma.split('~', 1)[0]
+    d = KHUNG_VIDEO.get(goc)
+    if not d: return ma
+    if (t, p) == (d[3], d[4]): return goc
+    return goc + '~' + _b64.urlsafe_b64encode(json.dumps({'t': t, 'p': p}, ensure_ascii=False).encode('utf-8')).decode('ascii').rstrip('=')
+
+def kv_chu(ma):
+    goc, _, m = ma.partition('~')
+    d = KHUNG_VIDEO.get(goc, ('', '', '', '', ''))
+    if not m: return d[3], d[4]
+    try:
+        o = json.loads(_b64.urlsafe_b64decode(m + '=' * (-len(m) % 4)).decode('utf-8'))
+        return str(o.get('t', d[3])), str(o.get('p', d[4]))
+    except Exception: return d[3], d[4]
+
+def _kv_font(ten, co):
+    from PIL import ImageFont
+    if not _FONT_FILE:
+        try: lay_ds_font()
+        except Exception: pass
+    p = _FONT_FILE.get(ten) or _FONT_FILE.get('RSP Black')
+    try: return ImageFont.truetype(p, max(6, int(co))) if p else _font_song(co, True)
+    except Exception: return _font_song(co, True)
+
+def _kv_chu_vua(d, text, ten, x, y, rong, cao, mau, neo='mm', vien=0, mau_vien=(0, 0, 0), bong=None):
+    """Vẽ chữ vừa khít khung (rong x cao) quanh điểm (x, y)."""
+    if not text: return
+    co = int(cao)
+    while co > 6:
+        f = _kv_font(ten, co); b = d.textbbox((0, 0), text, font=f, stroke_width=vien)
+        if b[2] - b[0] <= rong and b[3] - b[1] <= cao * 1.25: break
+        co = int(co * .92)
+    if bong: d.text((x + bong[0], y + bong[1]), text, font=f, fill=bong[2], anchor=neo, stroke_width=vien, stroke_fill=bong[2])
+    d.text((x, y), text, font=f, fill=mau, anchor=neo, stroke_width=vien, stroke_fill=mau_vien)
+
+def _kv_dia(dk, nhan=(220, 38, 38), vang=False):
+    """Ảnh đĩa than (RGBA, cạnh dk) để xoay."""
+    from PIL import Image, ImageDraw
+    S = dk * 2; R = S // 2; o = Image.new('RGBA', (S, S), (0, 0, 0, 0)); d = ImageDraw.Draw(o)
+    d.ellipse([0, 0, S - 1, S - 1], fill=(14, 14, 16, 255))
+    for i, rr in enumerate(range(R - 6, int(R * .4), -max(3, S // 120))):
+        c = 32 + (i % 3) * 8; d.ellipse([R - rr, R - rr, R + rr, R + rr], outline=(c, c, c + 4, 255), width=max(1, S // 400))
+    for a0 in (30, 210): d.pieslice([2, 2, S - 3, S - 3], a0, a0 + 22, fill=(255, 255, 255, 30))
+    rn = int(R * .36)
+    d.ellipse([R - rn, R - rn, R + rn, R + rn], fill=nhan + (255,))
+    if vang: d.ellipse([R - rn, R - rn, R + rn, R + rn], outline=(212, 175, 55, 255), width=max(2, S // 120))
+    d.arc([R - rn * .7, R - rn * .7, R + rn * .7, R + rn * .7], 200, 300, fill=(255, 255, 255, 120), width=max(1, S // 200))
+    d.ellipse([R - S // 40, R - S // 40, R + S // 40, R + S // 40], fill=(240, 235, 225, 255))
+    return o.resize((dk, dk), Image.LANCZOS)
+
+def _kv_icon(d, ten, x, y, s, mau, w_=None):
+    """Biểu tượng trình phát. Dùng _ve_icon có sẵn, thêm vài biểu tượng mới."""
+    lw = w_ or max(2, int(s * .1))
+    if ten == 'nha': d.line([(x - s * .45, y), (x, y - s * .45), (x + s * .45, y)], fill=mau, width=lw); d.rectangle([x - s * .3, y, x + s * .3, y + s * .4], outline=mau, width=lw)
+    elif ten == 'thich':
+        d.rectangle([x - s * .45, y - s * .05, x - s * .25, y + s * .4], outline=mau, width=lw)
+        d.line([(x - s * .2, y - s * .05), (x, y - s * .45), (x + s * .1, y - s * .45), (x + s * .05, y - s * .12), (x + s * .42, y - s * .12), (x + s * .35, y + s * .4), (x - s * .2, y + s * .4)], fill=mau, width=lw, joint='curve')
+    elif ten == 'tai_nghe':
+        d.arc([x - s * .45, y - s * .45, x + s * .45, y + s * .45], 180, 360, fill=mau, width=lw)
+        for e in (-1, 1): d.rounded_rectangle([x + e * s * .45 - s * .12, y - s * .02, x + e * s * .45 + s * .12, y + s * .4], radius=s * .08, outline=mau, width=lw)
+    elif ten == 'kinh_lup': d.ellipse([x - s * .4, y - s * .4, x + s * .15, y + s * .15], outline=mau, width=lw); d.line([(x + s * .1, y + s * .1), (x + s * .42, y + s * .42)], fill=mau, width=lw + 1)
+    elif ten == 'tron_bai2':
+        for e in (-1, 1): d.line([(x - s * .45, y + e * s * .3), (x - s * .1, y + e * s * .3), (x + s * .2, y - e * s * .3), (x + s * .45, y - e * s * .3)], fill=mau, width=lw)
+        for e in (-1, 1): d.polygon([(x + s * .5, y - e * s * .3), (x + s * .3, y - e * s * .45), (x + s * .3, y - e * s * .15)], fill=mau)
+    elif ten == 'ds':
+        for q in range(3): d.ellipse([x - s * .45, y - s * .35 + q * s * .35 - s * .06, x - s * .33, y - s * .35 + q * s * .35 + s * .06], fill=mau); d.line([(x - s * .2, y - s * .35 + q * s * .35), (x + s * .45, y - s * .35 + q * s * .35)], fill=mau, width=lw)
+    elif ten == 'lap2':
+        d.arc([x - s * .42, y - s * .3, x + s * .42, y + s * .3], 200, 340, fill=mau, width=lw); d.arc([x - s * .42, y - s * .3, x + s * .42, y + s * .3], 20, 160, fill=mau, width=lw)
+        d.polygon([(x + s * .42, y - s * .12), (x + s * .3, y - s * .32), (x + s * .52, y - s * .3)], fill=mau); d.polygon([(x - s * .42, y + s * .12), (x - s * .3, y + s * .32), (x - s * .52, y + s * .3)], fill=mau)
+    elif ten == 'phat_tron':
+        d.ellipse([x - s * .5, y - s * .5, x + s * .5, y + s * .5], fill=mau); d.polygon([(x - s * .14, y - s * .22), (x + s * .24, y), (x - s * .14, y + s * .22)], fill=(20, 20, 22))
+    else: _ve_icon(d, ten, x, y, s, mau)
+
+def _kv_sao4(d, x, y, r, mau):
+    d.polygon([(x, y - r), (x + r * .22, y - r * .22), (x + r, y), (x + r * .22, y + r * .22), (x, y + r), (x - r * .22, y + r * .22), (x - r, y), (x - r * .22, y - r * .22)], fill=mau)
+
+def kv_ve(ma, w, h):
+    """Vẽ các lớp tĩnh của 1 khung. Trả dict: rect, bo, nen, duoi (ảnh RGBA), tren, dia [(cx, cy, d, ảnh, chu_ky)], so (đồng hồ), nut, nhay."""
+    from PIL import Image, ImageDraw, ImageFilter
+    goc = ma.split('~', 1)[0]; t, p = kv_chu(ma)
+    S = 2; W, H = w * S, h * S
+    X = lambda f: f * W; Y = lambda f: f * H
+    duoi = Image.new('RGBA', (W, H), (0, 0, 0, 0)); d = ImageDraw.Draw(duoi)
+    tren = None; dia = []; so = None; nut = None; nhay = []; fg_loc = ''; toi = -.06; mat_kieu = ''
+    def rect(x, y, rw, rh): return (int(x * w) // 2 * 2, int(y * h) // 2 * 2, int(rw * w) // 2 * 2, int(rh * h) // 2 * 2)
+    if goc == 'kv_vhs':
+        R = rect(.04, .05, .92, .90); bo = int(.05 * h); nen = 'den'
+        x0, y0, x1, y1 = R[0] * S, R[1] * S, (R[0] + R[2]) * S, (R[1] + R[3]) * S
+        for yy in range(int(y0), int(y1), 4 * S): d.line([(x0, yy), (x1, yy)], fill=(0, 0, 0, 26), width=S)
+        vg = Image.new('L', (W, H), 0); dv = ImageDraw.Draw(vg)
+        for q in range(14): k = q / 14.0; dv.rounded_rectangle([x0 + k * X(.06), y0 + k * Y(.08), x1 - k * X(.06), y1 - k * Y(.08)], radius=bo * S, outline=int(150 * (1 - k)), width=int(X(.006)) + 1)
+        duoi.paste((0, 0, 0, 255), (0, 0), vg.filter(ImageFilter.GaussianBlur(X(.012)))); d = ImageDraw.Draw(duoi)
+        trang = (245, 245, 245, 255)
+        for (tx, ty, tt_) in ((X(.085), Y(.135), 'PLAY'), (X(.085), Y(.865), 'SP')): _kv_chu_vua(d, tt_, 'RSP Chakra', tx, ty, X(.12), Y(.06), trang, 'lm', bong=(S * 2, S * 2, (0, 0, 0, 120)))
+        tw = d.textlength('PLAY', font=_kv_font('RSP Chakra', Y(.06))); px = X(.085) + min(tw, X(.12)) + X(.012)
+        d.polygon([(px, Y(.115)), (px + X(.022), Y(.135)), (px, Y(.155))], fill=trang)
+        _kv_chu_vua(d, t, 'RSP Playball', X(.955), Y(.095), X(.42), Y(.07), (248, 232, 196, 255), 'rm', bong=(S * 3, S * 3, (40, 20, 0, 160)))
+        so = {'x': .945, 'y': .865, 'cao': .062, 'mau': (245, 245, 245), 'kieu': 'hms', 'neo': 'r', 'font': 'RSP Chakra'}
+    elif goc == 'kv_vhs2':
+        R = rect(.07, .04, .86, .87); bo = 0; nen = 'den'
+        for q in range(60):
+            yy = Y(.04) + q * Y(.0145); c = [(255, 80, 80), (80, 255, 120), (90, 140, 255), (240, 240, 240)][q % 4]
+            if q % 3: d.line([(X(.071), yy), (X(.071), yy + Y(.008))], fill=c + (200,), width=max(2, int(X(.002))))
+        _kv_chu_vua(d, 'PLAY', 'RSP Chakra', X(.085), Y(.11), X(.08), Y(.05), (250, 250, 250, 255), 'lm', bong=(S * 2, S * 2, (0, 0, 0, 140)))
+        tw = d.textlength('PLAY', font=_kv_font('RSP Chakra', Y(.05))); px = X(.085) + min(tw, X(.08)) + X(.008)
+        d.polygon([(px, Y(.093)), (px + X(.016), Y(.11)), (px, Y(.127))], fill=(250, 250, 250, 255))
+        d.rectangle([X(.04), Y(.80), X(.19), Y(.87)], fill=(0, 0, 0, 255))
+        _kv_chu_vua(d, t, 'RSP Chakra', X(.915), Y(.84), X(.4), Y(.05), (250, 250, 250, 255), 'rm', bong=(S * 2, S * 2, (0, 0, 0, 140)))
+        so = {'x': .045, 'y': .835, 'cao': .05, 'mau': (250, 250, 250), 'kieu': 'hmsf', 'neo': 'l', 'font': 'RSP Roboto Mono'}
+    elif goc == 'kv_phim':
+        R = rect(.05, .035, .905, .93); bo = int(.012 * h); nen = 'den'
+        cam = (245, 158, 11, 255)
+        for (cx, xoay, tt_) in ((X(.025), 90, t), (X(.976), 270, p)):
+            lop = Image.new('RGBA', (int(Y(.6)), int(X(.03))), (0, 0, 0, 0)); dl = ImageDraw.Draw(lop)
+            _kv_chu_vua(dl, tt_, 'RSP Oswald', lop.width / 2, lop.height / 2, lop.width, lop.height * .8, cam)
+            lop = lop.rotate(xoay, expand=True); duoi.alpha_composite(lop, (int(cx - lop.width / 2), int(Y(.62) - lop.height / 2)))
+            for yy in (Y(.07), Y(.36)):
+                _kv_chu_vua(d, '25', 'RSP Oswald', cx, yy, X(.02), Y(.035), cam)
+                d.polygon([(cx, yy + Y(.04)), (cx - X(.005), yy + Y(.085)), (cx + X(.005), yy + Y(.085))], fill=cam)
+        d.ellipse([X(.022), Y(.49), X(.03), Y(.505)], fill=cam)
+    elif goc == 'kv_the':
+        nen = 'mo'; R = rect(.615, .315, .205, .37); bo = int(.012 * h)
+        cx0, cy0, cx1, cy1 = X(.155), Y(.27), X(.845), Y(.74)
+        bong = Image.new('RGBA', (W, H), (0, 0, 0, 0)); ImageDraw.Draw(bong).rounded_rectangle([cx0 + S * 6, cy0 + S * 10, cx1 + S * 6, cy1 + S * 10], radius=Y(.03), fill=(0, 0, 0, 120))
+        duoi.alpha_composite(bong.filter(ImageFilter.GaussianBlur(S * 14))); d = ImageDraw.Draw(duoi)
+        d.rounded_rectangle([cx0, cy0, cx1, cy1], radius=Y(.03), fill=(42, 42, 46, 215))
+        x0, y0, x1, y1 = R[0] * S, R[1] * S, (R[0] + R[2]) * S, (R[1] + R[3]) * S; vi = int(Y(.006))
+        d.rounded_rectangle([x0 - vi, y0 - vi, x1 + vi, y1 + vi], radius=bo * S + vi, fill=(255, 255, 255, 255)); d.rounded_rectangle([x0, y0, x1, y1], radius=bo * S, fill=(0, 0, 0, 0))
+        d.rounded_rectangle([X(.178), Y(.325), X(.355), Y(.393)], radius=Y(.034), fill=(22, 22, 24, 240))
+        _kv_icon(d, 'phat_tron', X(.197), Y(.359), Y(.05), (255, 255, 255, 255))
+        _kv_chu_vua(d, p, 'RSP Serif', X(.215), Y(.36), X(.13), Y(.03), (240, 240, 240, 255), 'lm')
+        _kv_chu_vua(d, t, 'RSP Coiny', X(.37), Y(.49), X(.39), Y(.13), (255, 255, 255, 255), 'mm', vien=int(Y(.009)), mau_vien=(10, 10, 10), bong=(0, 0, (255, 255, 255, 90)))
+        d.rounded_rectangle([X(.178), Y(.66), X(.565), Y(.673)], radius=Y(.006), fill=(255, 255, 255, 235))
+        for q, ten in enumerate(('nha', 'thich', 'tai_nghe', 'tim', 'not')): _kv_icon(d, ten, X(.43) + q * X(.035), Y(.87), Y(.04), (235, 235, 235, 255), max(2, int(Y(.004))))
+        d.rounded_rectangle([X(.39), Y(.912), X(.61), Y(.95)], radius=Y(.02), outline=(235, 235, 235, 255), width=max(2, int(Y(.0035))))
+        _kv_icon(d, 'kinh_lup', X(.402), Y(.931), Y(.024), (235, 235, 235, 255), max(2, int(Y(.003))))
+        k = Image.new('RGBA', (int(Y(.03)), int(Y(.03))), (0, 0, 0, 0)); ImageDraw.Draw(k).ellipse([0, 0, k.width - 1, k.height - 1], fill=(255, 255, 255, 255))
+        nut = (.178, .565, .6665, k)
+    elif goc == 'kv_mood':
+        nen = 'mo'; R = rect(.045, .075, .875, .855); bo = int(.035 * h)
+        x0, y0, x1, y1 = R[0] * S, R[1] * S, (R[0] + R[2]) * S, (R[1] + R[3]) * S; g = X(.006)
+        d.rounded_rectangle([x0 - g, y0 - g, x1 + g, y1 + g], radius=bo * S + g, outline=(255, 255, 255, 235), width=max(2, int(Y(.004))))
+        _kv_chu_vua(d, t, 'RSP Lobster', X(.15), Y(.105), X(.33), Y(.12), (255, 255, 255, 255), 'lm', vien=int(Y(.005)), mau_vien=(40, 30, 30), bong=(S * 4, S * 5, (0, 0, 0, 110)))
+        d.arc([X(.13), Y(.10), X(.49), Y(.26)], 200, 330, fill=(255, 255, 255, 235), width=max(2, int(Y(.004))))
+        bar = (X(.32), Y(.89), X(.68), Y(.955))
+        d.rounded_rectangle(bar, radius=Y(.033), fill=(255, 255, 255, 60), outline=(255, 255, 255, 235), width=max(2, int(Y(.004))))
+        for (ten, fx_) in (('tim', .355), ('truoc', .44), ('sau', .56), ('tron_bai2', .645)): _kv_icon(d, ten, X(fx_), Y(.922), Y(.04), (255, 255, 255, 255), max(2, int(Y(.005))))
+        d.ellipse([X(.5) - Y(.042), Y(.88), X(.5) + Y(.042), Y(.964)], outline=(255, 255, 255, 255), width=max(2, int(Y(.005))))
+        _kv_icon(d, 'dung_tron', X(.5), Y(.922), Y(.04), (255, 255, 255, 255))
+        for fx_ in (.398, .602): d.line([(X(fx_), Y(.905)), (X(fx_), Y(.94))], fill=(255, 255, 255, 200), width=max(2, int(Y(.003))))
+        d.ellipse([X(.09), Y(.905), X(.13), Y(.975)], fill=(220, 38, 38, 255), outline=(255, 255, 255, 255), width=max(2, int(Y(.004))))
+        for (sx, sy, sr) in ((.04, .67, .028), (.055, .73, .016), (.915, .88, .025), (.9, .93, .014)): _kv_sao4(d, X(sx), Y(sy), Y(sr), (255, 255, 255, 240))
+        dia = [(.10, .11, .2, _kv_dia(int(.2 * h)), 2.4, False), (.985, .62, .42, _kv_dia(int(.42 * h)), 3.2, True)]
+        tren = Image.new('RGBA', (W, H), (0, 0, 0, 0)); dt = ImageDraw.Draw(tren)
+        dt.ellipse([X(.935), Y(.18), X(.965), Y(.23)], fill=(220, 220, 225, 255), outline=(90, 90, 95, 255), width=S * 2)
+        dt.line([(X(.95), Y(.205)), (X(.975), Y(.37)), (X(.955), Y(.62))], fill=(200, 200, 205, 255), width=int(Y(.008)), joint='curve')
+        dt.rounded_rectangle([X(.943), Y(.60), X(.962), Y(.66)], radius=S * 3, fill=(210, 210, 215, 255)); dt.rectangle([X(.948), Y(.655), X(.957), Y(.675)], fill=(200, 30, 30, 255))
+    elif goc == 'kv_mood2':
+        nen = 'mo'; R = rect(.04, .115, .655, .725); bo = 0
+        x0, y0, x1, y1 = R[0] * S, R[1] * S, (R[0] + R[2]) * S, (R[1] + R[3]) * S; vang = (214, 176, 80, 255); kem = (252, 244, 226, 255)
+        for q, (dd, c) in enumerate(((Y(.03), (160, 120, 40, 255)), (Y(.024), vang), (Y(.012), kem), (Y(.006), vang))):
+            d.rounded_rectangle([x0 - dd, y0 - dd, x1 + dd, y1 + dd], radius=Y(.02), outline=c, width=int(Y(.008)) if q == 1 else max(2, int(Y(.004))))
+        for (cx, cy) in ((x0, y1), (x1, y1)): d.ellipse([cx - Y(.03), cy - Y(.06), cx + Y(.03), cy], fill=kem, outline=vang, width=S * 2)
+        d.rounded_rectangle([X(.06), Y(.012), X(.435), Y(.098)], radius=Y(.043), fill=kem, outline=vang, width=int(Y(.006)))
+        _kv_chu_vua(d, t, 'RSP Crimson Italic', X(.22), Y(.056), X(.25), Y(.07), (70, 40, 20, 255), 'mm', vien=S, mau_vien=(70, 40, 20))
+        _kv_icon(d, 'kinh_lup', X(.405), Y(.053), Y(.045), (70, 40, 20, 255), int(Y(.006)))
+        _kv_chu_vua(d, '♪', 'RSP Roboto', X(.04), Y(.11), X(.04), Y(.08), vang, 'mm', vien=S, mau_vien=(90, 60, 20))
+        bar = (X(.30), Y(.865), X(.70), Y(.955))
+        d.rounded_rectangle(bar, radius=Y(.045), fill=kem, outline=vang, width=int(Y(.006)))
+        for (ten, fx_, c) in (('tim', .345, (220, 38, 38, 255)), ('lap2', .395, (30, 30, 34, 255)), ('truoc', .445, (30, 30, 34, 255)), ('dung_dac', .5, (30, 30, 34, 255)),
+                              ('sau', .555, (30, 30, 34, 255)), ('tron_bai2', .605, (30, 30, 34, 255)), ('ds', .655, (30, 30, 34, 255))):
+            _kv_icon(d, ten, X(fx_), Y(.91), Y(.045), c, int(Y(.006)))
+        for (a, b_) in ((X(.03), X(.3)), (X(.7), X(.97))):
+            d.line([(a, Y(.905)), (b_, Y(.905))], fill=vang, width=int(Y(.005)))
+        for kx in (X(.19), X(.815)): d.ellipse([kx - Y(.014), Y(.891), kx + Y(.014), Y(.919)], fill=kem, outline=vang, width=S * 2)
+        dia = [(.835, .47, .74, _kv_dia(int(.74 * h), (250, 246, 238), True), 3.6, True)]
+        tren = Image.new('RGBA', (W, H), (0, 0, 0, 0)); dt = ImageDraw.Draw(tren)
+        dt.ellipse([X(.925), Y(.11), X(.985), Y(.22)], fill=(150, 110, 40, 255), outline=vang, width=S * 3)
+        dt.ellipse([X(.94), Y(.135), X(.97), Y(.19)], fill=(240, 220, 160, 255))
+        dt.line([(X(.955), Y(.165)), (X(.957), Y(.45)), (X(.905), Y(.6))], fill=vang, width=int(Y(.012)), joint='curve')
+        dt.rounded_rectangle([X(.885), Y(.585), X(.915), Y(.65)], radius=S * 4, fill=(240, 225, 180, 255), outline=vang, width=S * 2)
+        dt.rectangle([X(.893), Y(.645), X(.905), Y(.672)], fill=(210, 30, 30, 255))
+    elif goc == 'kv_polaroid':
+        nen = 'mo'; R = rect(.255, .085, .49, .66); bo = 0
+        bong = Image.new('RGBA', (W, H), (0, 0, 0, 0)); ImageDraw.Draw(bong).rectangle([X(.235) + S * 10, Y(.055) + S * 14, X(.765) + S * 10, Y(.955) + S * 14], fill=(0, 0, 0, 140))
+        duoi.alpha_composite(bong.filter(ImageFilter.GaussianBlur(S * 16))); d = ImageDraw.Draw(duoi)
+        d.rectangle([X(.235), Y(.055), X(.765), Y(.955)], fill=(250, 248, 242, 255))
+        d.rectangle([R[0] * S, R[1] * S, (R[0] + R[2]) * S, (R[1] + R[3]) * S], fill=(0, 0, 0, 0))
+        _kv_chu_vua(d, t, 'RSP Patrick Hand', X(.5), Y(.84), X(.42), Y(.1), (40, 40, 60, 255))
+        _kv_chu_vua(d, p, 'RSP Patrick Hand', X(.735), Y(.925), X(.12), Y(.045), (120, 110, 100, 255), 'rm')
+        bang = Image.new('RGBA', (int(X(.14)), int(Y(.06))), (245, 230, 170, 170)); bang = bang.rotate(-6, expand=True, resample=Image.BICUBIC)
+        duoi.alpha_composite(bang, (int(X(.43)), int(Y(.025))))
+        _ve_icon(d, 'tim', X(.27), Y(.92), Y(.04), (220, 60, 80, 255))
+    elif goc == 'kv_tv':
+        nen = 'mo'; R = rect(.165, .155, .52, .62); bo = int(.06 * h)
+        go1, go2 = (120, 72, 36, 255), (84, 48, 22, 255)
+        bong = Image.new('RGBA', (W, H), (0, 0, 0, 0)); ImageDraw.Draw(bong).rounded_rectangle([X(.12) + S * 10, Y(.08) + S * 16, X(.88) + S * 10, Y(.9) + S * 16], radius=Y(.06), fill=(0, 0, 0, 150))
+        duoi.alpha_composite(bong.filter(ImageFilter.GaussianBlur(S * 16))); d = ImageDraw.Draw(duoi)
+        d.rounded_rectangle([X(.12), Y(.08), X(.88), Y(.9)], radius=Y(.06), fill=go2); d.rounded_rectangle([X(.13), Y(.095), X(.87), Y(.885)], radius=Y(.05), fill=go1)
+        x0, y0, x1, y1 = R[0] * S, R[1] * S, (R[0] + R[2]) * S, (R[1] + R[3]) * S
+        d.rounded_rectangle([x0 - Y(.02), y0 - Y(.02), x1 + Y(.02), y1 + Y(.02)], radius=bo * S + Y(.02), fill=(30, 30, 32, 255))
+        d.rounded_rectangle([x0, y0, x1, y1], radius=bo * S, fill=(0, 0, 0, 0))
+        for q, yy in enumerate((.24, .42)):
+            cx = X(.78); r = Y(.06); d.ellipse([cx - r, Y(yy) - r, cx + r, Y(yy) + r], fill=(50, 40, 30, 255)); d.ellipse([cx - r * .8, Y(yy) - r * .8, cx + r * .8, Y(yy) + r * .8], fill=(210, 200, 180, 255))
+            d.line([(cx, Y(yy)), (cx + r * .6 * (1 if q else -.5), Y(yy) - r * .6)], fill=(50, 40, 30, 255), width=S * 4)
+        for q in range(7): d.line([(X(.72), Y(.55) + q * Y(.035)), (X(.84), Y(.55) + q * Y(.035))], fill=go2, width=S * 4)
+        d.rounded_rectangle([X(.32), Y(.8), X(.54), Y(.86)], radius=S * 6, fill=(214, 176, 80, 255))
+        _kv_chu_vua(d, t, 'RSP Oswald', X(.43), Y(.83), X(.2), Y(.045), (60, 36, 16, 255))
+        for lx in (.2, .8): d.polygon([(X(lx) - X(.02), Y(.9)), (X(lx) + X(.02), Y(.9)), (X(lx) + X(.01) * (1 if lx > .5 else -1) * 2, Y(.985))], fill=go2)
+        d.line([(X(.42), Y(.08)), (X(.36), Y(.0))], fill=(150, 150, 160, 255), width=S * 4); d.line([(X(.46), Y(.08)), (X(.53), Y(.0))], fill=(150, 150, 160, 255), width=S * 4)
+    elif goc == 'kv_cuonphim':
+        nen = 'mo'; R = rect(.0, .2, 1.0, .6); bo = 0
+        d.rectangle([0, Y(.1), W, Y(.2)], fill=(16, 14, 12, 255)); d.rectangle([0, Y(.8), W, Y(.9)], fill=(16, 14, 12, 255))
+        for q in range(40):
+            x = q * X(.026) + X(.006)
+            for yy in (.13, .845): d.rounded_rectangle([x, Y(yy), x + X(.014), Y(yy + .04)], radius=S * 3, fill=(240, 236, 226, 230))
+        _kv_chu_vua(d, t, 'RSP Oswald', X(.5), Y(.185), X(.5), Y(.025), (245, 158, 11, 255))
+    elif goc == 'kv_cuaso':
+        nen = 'mo'; R = rect(.115, .16, .77, .67); bo = 0
+        bong = Image.new('RGBA', (W, H), (0, 0, 0, 0)); ImageDraw.Draw(bong).rectangle([X(.1) + S * 10, Y(.08) + S * 14, X(.9) + S * 10, Y(.92) + S * 14], fill=(0, 0, 0, 150))
+        duoi.alpha_composite(bong.filter(ImageFilter.GaussianBlur(S * 14))); d = ImageDraw.Draw(duoi)
+        xam, sang_, toi_ = (192, 192, 192, 255), (255, 255, 255, 255), (96, 96, 96, 255)
+        d.rectangle([X(.1), Y(.08), X(.9), Y(.92)], fill=xam); d.line([(X(.1), Y(.92)), (X(.1), Y(.08)), (X(.9), Y(.08))], fill=sang_, width=S * 3); d.line([(X(.9), Y(.08)), (X(.9), Y(.92)), (X(.1), Y(.92))], fill=toi_, width=S * 3)
+        for q in range(int(X(.79))):
+            k = q / X(.79); d.line([(X(.105) + q, Y(.088)), (X(.105) + q, Y(.143))], fill=(int(0 + 16 * k), int(0 + 132 * k), int(128 + 80 * k), 255))
+        _kv_chu_vua(d, t, 'RSP Roboto', X(.115), Y(.116), X(.5), Y(.035), sang_, 'lm')
+        for q, ky in enumerate(('_', '□', '×')):
+            bx = X(.835) + q * X(.021); d.rectangle([bx, Y(.097), bx + X(.018), Y(.135)], fill=xam); d.line([(bx, Y(.135)), (bx, Y(.097)), (bx + X(.018), Y(.097))], fill=sang_, width=S * 2)
+            _kv_chu_vua(d, ky, 'RSP Roboto', bx + X(.009), Y(.116), X(.014), Y(.028), (0, 0, 0, 255))
+        x0, y0, x1, y1 = R[0] * S, R[1] * S, (R[0] + R[2]) * S, (R[1] + R[3]) * S
+        d.rectangle([x0, y0, x1, y1], fill=(0, 0, 0, 0))
+        d.line([(x0 - S * 2, y1 + S * 2), (x0 - S * 2, y0 - S * 2), (x1 + S * 2, y0 - S * 2)], fill=toi_, width=S * 3)
+        d.rectangle([X(.115), Y(.85), X(.885), Y(.9)], fill=xam); d.line([(X(.115), Y(.9)), (X(.115), Y(.85)), (X(.885), Y(.85))], fill=toi_, width=S * 2)
+        _kv_chu_vua(d, p, 'RSP Roboto', X(.125), Y(.875), X(.3), Y(.03), (0, 0, 0, 255), 'lm')
+        d.rectangle([X(.5), Y(.862), X(.87), Y(.888)], fill=(255, 255, 255, 255)); d.line([(X(.5), Y(.888)), (X(.5), Y(.862)), (X(.87), Y(.862))], fill=toi_, width=S * 2)
+        k = Image.new('RGBA', (int(Y(.022)), int(Y(.03))), (0, 0, 128, 255)); nut = (.502, .875, .868, k)
+    elif goc == 'kv_tet':
+        nen = 'mo'; R = rect(.09, .14, .82, .74); bo = int(.02 * h)
+        do_, vang = (196, 30, 36, 255), (240, 196, 80, 255)
+        x0, y0, x1, y1 = R[0] * S, R[1] * S, (R[0] + R[2]) * S, (R[1] + R[3]) * S
+        d.rounded_rectangle([x0 - Y(.035), y0 - Y(.035), x1 + Y(.035), y1 + Y(.035)], radius=Y(.04), fill=do_)
+        d.rounded_rectangle([x0 - Y(.018), y0 - Y(.018), x1 + Y(.018), y1 + Y(.018)], radius=Y(.03), outline=vang, width=int(Y(.006)))
+        d.rounded_rectangle([x0, y0, x1, y1], radius=bo * S, fill=(0, 0, 0, 0))
+        def mai(cx, cy, r, f=(253, 204, 40, 255)):
+            for k_ in range(5): a = k_ * 2 * math.pi / 5 - math.pi / 2; d.ellipse([cx + r * .55 * math.cos(a) - r * .5, cy + r * .55 * math.sin(a) - r * .5, cx + r * .55 * math.cos(a) + r * .5, cy + r * .55 * math.sin(a) + r * .5], fill=f)
+            d.ellipse([cx - r * .25, cy - r * .25, cx + r * .25, cy + r * .25], fill=(214, 110, 20, 255))
+        for (bx, by, ex, ey) in ((X(.0), Y(.02), X(.2), Y(.2)), (X(1.0), Y(.98), X(.8), Y(.82))):
+            d.line([(bx, by), ((bx + ex) / 2, (by + ey) / 2 + Y(.03)), (ex, ey)], fill=(90, 50, 30, 255), width=int(Y(.012)), joint='curve')
+            for k_ in range(6): tt_ = k_ / 5.0; mai(bx + (ex - bx) * tt_ + Y(.02) * math.sin(k_ * 2), by + (ey - by) * tt_ + Y(.03) * math.cos(k_ * 3), Y(.032 - .003 * (k_ % 3)))
+        d.rounded_rectangle([X(.3), Y(.03), X(.7), Y(.12)], radius=Y(.02), fill=do_, outline=vang, width=int(Y(.005)))
+        _kv_chu_vua(d, t, 'RSP Playfair', X(.5), Y(.075), X(.37), Y(.06), vang, vien=S, mau_vien=(120, 20, 20))
+        _kv_chu_vua(d, p, 'RSP Playfair', X(.5), Y(.935), X(.2), Y(.05), vang, vien=S, mau_vien=(120, 20, 20))
+        for (lx, ly) in ((.06, .3), (.94, .3)):
+            d.line([(X(lx), 0), (X(lx), Y(ly - .06))], fill=vang, width=S * 2)
+            d.ellipse([X(lx) - Y(.045), Y(ly - .07), X(lx) + Y(.045), Y(ly + .05)], fill=do_, outline=vang, width=S * 3)
+            d.rectangle([X(lx) - Y(.02), Y(ly + .045), X(lx) + Y(.02), Y(ly + .06)], fill=vang)
+            for k_ in range(5): d.line([(X(lx) - Y(.012) + k_ * Y(.006), Y(ly + .06)), (X(lx) - Y(.012) + k_ * Y(.006), Y(ly + .1))], fill=vang, width=S)
+        nhay = [(.06, .29, 'den_long', 0.0), (.94, .29, 'den_long', .5)]
+    elif goc == 'kv_noel':
+        nen = 'mo'; R = rect(.08, .16, .84, .72); bo = int(.03 * h)
+        x0, y0, x1, y1 = R[0] * S, R[1] * S, (R[0] + R[2]) * S, (R[1] + R[3]) * S
+        d.rounded_rectangle([x0 - Y(.015), y0 - Y(.015), x1 + Y(.015), y1 + Y(.015)], radius=bo * S + Y(.015), fill=(255, 255, 255, 255)); d.rounded_rectangle([x0, y0, x1, y1], radius=bo * S, fill=(0, 0, 0, 0))
+        for k_ in range(7):
+            ax, bx_ = X(k_ / 6.0 - .09), X((k_ + 1) / 6.0 - .09)
+            d.arc([ax, Y(-.02), bx_, Y(.2)], 0, 180, fill=(22, 101, 52, 255), width=int(Y(.045)))
+            d.arc([ax, Y(-.02), bx_, Y(.2)], 10, 170, fill=(34, 139, 70, 255), width=int(Y(.02)))
+        for k_ in range(12):
+            bx = X(.04 + k_ * .084); by = Y(.17 + .03 * math.sin(k_ * 1.3)); c = [(220, 38, 38), (250, 204, 21), (59, 130, 246), (236, 72, 153)][k_ % 4]
+            d.line([(bx, by - Y(.035)), (bx, by - Y(.015))], fill=(200, 200, 200, 255), width=S * 2)
+            d.ellipse([bx - Y(.022), by - Y(.02), bx + Y(.022), by + Y(.024)], fill=c + (255,)); d.ellipse([bx - Y(.012), by - Y(.012), bx - Y(.002), by - Y(.002)], fill=(255, 255, 255, 180))
+        for k_ in range(9): d.ellipse([X(k_ * .125 - .06), Y(.9), X(k_ * .125 + .1), Y(1.06)], fill=(248, 250, 252, 255))
+        _kv_chu_vua(d, t, 'RSP Great Vibes', X(.5), Y(.075), X(.5), Y(.1), (255, 255, 255, 255), vien=int(Y(.004)), mau_vien=(150, 20, 30), bong=(S * 3, S * 4, (0, 0, 0, 120)))
+        _kv_chu_vua(d, p, 'RSP Playfair', X(.5), Y(.95), X(.3), Y(.04), (150, 20, 30, 255))
+        nhay = [(.04 + k_ * .084, .17 + .03 * math.sin(k_ * 1.3), 'sao_noel', (k_ % 2) * .5) for k_ in range(12)]
+    elif goc == 'kv_tinh_yeu':
+        nen = 'mo'; R = rect(.1, .13, .8, .74); bo = int(.06 * h)
+        hong = (244, 114, 182, 255)
+        x0, y0, x1, y1 = R[0] * S, R[1] * S, (R[0] + R[2]) * S, (R[1] + R[3]) * S
+        d.rounded_rectangle([x0 - Y(.03), y0 - Y(.03), x1 + Y(.03), y1 + Y(.03)], radius=bo * S + Y(.03), fill=(253, 230, 240, 255)); d.rounded_rectangle([x0 - Y(.012), y0 - Y(.012), x1 + Y(.012), y1 + Y(.012)], radius=bo * S + Y(.012), fill=hong)
+        d.rounded_rectangle([x0, y0, x1, y1], radius=bo * S, fill=(0, 0, 0, 0))
+        def tim(cx, cy, r, f):
+            d.ellipse([cx - r, cy - r * .8, cx, cy + r * .2], fill=f); d.ellipse([cx, cy - r * .8, cx + r, cy + r * .2], fill=f); d.polygon([(cx - r * .98, cy - r * .2), (cx + r * .98, cy - r * .2), (cx, cy + r)], fill=f)
+        ds_tim = [(X(.1 + k_ * .08), Y(.075)) for k_ in range(11) if k_ != 5] + [(X(.1 + k_ * .08), Y(.925)) for k_ in range(11) if k_ not in (3, 4, 5, 6, 7)]
+        ds_tim += [(X(.055), Y(.2 + k_ * .12)) for k_ in range(6)] + [(X(.945), Y(.2 + k_ * .12)) for k_ in range(6)]
+        for k_, (cx, cy) in enumerate(ds_tim): tim(cx, cy, Y(.02 + .007 * (k_ % 3)), [(244, 63, 94, 255), (251, 113, 133, 255), (255, 255, 255, 255)][k_ % 3])
+        tim(X(.5), Y(.055), Y(.05), (225, 29, 72, 255))
+        _kv_chu_vua(d, t, 'RSP Great Vibes', X(.5), Y(.935), X(.5), Y(.09), (255, 255, 255, 255), vien=int(Y(.004)), mau_vien=(190, 24, 93), bong=(S * 3, S * 3, (0, 0, 0, 100)))
+    elif goc == 'kv_hoa':
+        nen = 'mo'; R = rect(.12, .1, .76, .74); bo = 0
+        x0, y0, x1, y1 = R[0] * S, R[1] * S, (R[0] + R[2]) * S, (R[1] + R[3]) * S
+        d.rectangle([x0 - Y(.04), y0 - Y(.04), x1 + Y(.04), y1 + Y(.13)], fill=(250, 246, 236, 255)); d.rectangle([x0 - Y(.012), y0 - Y(.012), x1 + Y(.012), y1 + Y(.012)], outline=(200, 180, 140, 255), width=S * 2)
+        d.rectangle([x0, y0, x1, y1], fill=(0, 0, 0, 0))
+        def hong_(cx, cy, r, f):
+            for k_ in range(4, 0, -1): rr = r * k_ / 4; c = tuple(max(0, int(v * (.75 + .06 * k_))) for v in f[:3]) + (255,); d.ellipse([cx - rr, cy - rr * .9, cx + rr, cy + rr * .9], fill=c)
+            d.arc([cx - r * .4, cy - r * .35, cx + r * .4, cy + r * .35], 30, 300, fill=tuple(int(v * .6) for v in f[:3]) + (255,), width=S * 2)
+        def la(cx, cy, r, g):
+            pts = [(cx + r * math.cos(g) * k_ - r * .35 * math.sin(g) * math.sin(k_ * math.pi), cy + r * math.sin(g) * k_ + r * .35 * math.cos(g) * math.sin(k_ * math.pi)) for k_ in [i / 10 for i in range(11)]]
+            pts += [(cx + r * math.cos(g) * k_ + r * .35 * math.sin(g) * math.sin(k_ * math.pi), cy + r * math.sin(g) * k_ - r * .35 * math.cos(g) * math.sin(k_ * math.pi)) for k_ in [i / 10 for i in range(10, -1, -1)]]
+            d.polygon(pts, fill=(74, 124, 89, 255))
+        for (cx, cy, sx, sy) in ((X(.13), Y(.12), 1, 1), (X(.87), Y(.83), -1, -1)):
+            for k_, g in enumerate((0, .6, 1.2, 1.8, -.4)): la(cx, cy, Y(.13), g if sx > 0 else g + math.pi)
+            hong_(cx, cy, Y(.06), (236, 72, 120)); hong_(cx + sx * Y(.09), cy + sy * Y(.04), Y(.045), (251, 146, 160)); hong_(cx + sx * Y(.02), cy + sy * Y(.1), Y(.04), (255, 228, 230))
+        _kv_chu_vua(d, t, 'RSP Great Vibes', X(.5), Y(.92), X(.5), Y(.09), (120, 70, 60, 255))
+    elif goc == 'kv_bao_cu':
+        nen = 'den'; R = rect(.06, .3, .5, .58); bo = 0; fg_loc = 'colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131,eq=contrast=1.05'
+        giay, muc = (232, 220, 192, 255), (48, 38, 28, 255)
+        d.rectangle([0, 0, W, H], fill=giay)
+        for k_ in range(2200): x_ = (k_ * 7919) % W; y_ = (k_ * 104729) % H; d.point((x_, y_), fill=(200, 185, 150, 255))
+        _kv_chu_vua(d, t, 'RSP Playfair', X(.5), Y(.09), X(.86), Y(.12), muc)
+        d.line([(X(.04), Y(.165)), (X(.96), Y(.165))], fill=muc, width=S * 3); d.line([(X(.04), Y(.215)), (X(.96), Y(.215))], fill=muc, width=S)
+        _kv_chu_vua(d, 'VOL. LXX  •  SPECIAL MUSIC EDITION  •  PRICE 5 CENTS', 'RSP Crimson', X(.5), Y(.19), X(.8), Y(.03), muc)
+        _kv_chu_vua(d, p, 'RSP Playfair', X(.5), Y(.258), X(.9), Y(.05), muc)
+        x0, y0, x1, y1 = R[0] * S, R[1] * S, (R[0] + R[2]) * S, (R[1] + R[3]) * S
+        d.rectangle([x0 - S * 3, y0 - S * 3, x1 + S * 3, y1 + S * 3], outline=muc, width=S * 2); d.rectangle([x0, y0, x1, y1], fill=(0, 0, 0, 0))
+        for cot in range(2):
+            cx0 = X(.6 + cot * .19); d.line([(cx0 - X(.01), Y(.3)), (cx0 - X(.01), Y(.9))], fill=(150, 130, 100, 255), width=S)
+            for k_ in range(30): ln = X(.17) * (.6 if k_ % 7 == 6 else 1); d.line([(cx0, Y(.31) + k_ * Y(.0195)), (cx0 + ln, Y(.31) + k_ * Y(.0195))], fill=(120, 105, 80, 255), width=S * 2)
+        for k_ in range(3): d.line([(X(.06), Y(.915) + k_ * Y(.02)), (X(.56), Y(.915) + k_ * Y(.02))], fill=(120, 105, 80, 255), width=S * 2)
+    elif goc == 'kv_san_khau':
+        nen = 'mo'; R = rect(.15, .18, .7, .64); bo = 0; toi = -.14
+        do_ = (150, 20, 30)
+        for side in (0, 1):
+            for k_ in range(9):
+                xa = X(.0 + k_ * .02) if side == 0 else X(1 - (k_ + 1) * .02); c = tuple(int(v * (.7 + .3 * (k_ % 2))) for v in do_) + (255,)
+                d.polygon([(xa, 0), (xa + X(.02), 0), (xa + X(.02) + (X(.015) if side == 0 else -X(.015)) * (k_ / 8), H), (xa + (X(.015) if side == 0 else -X(.015)) * (k_ / 8), H)], fill=c)
+        for k_ in range(10): d.chord([X(k_ * .1 - .02), Y(-.06), X(k_ * .1 + .12), Y(.15)], 0, 180, fill=(170, 28, 40, 255))
+        d.rectangle([0, 0, W, Y(.045)], fill=(120, 14, 24, 255))
+        for k_ in range(30): d.ellipse([X(k_ * .034 + .01) - S * 3, Y(.04) - S * 3, X(k_ * .034 + .01) + S * 3, Y(.04) + S * 3], fill=(240, 196, 80, 255))
+        x0, y0, x1, y1 = R[0] * S, R[1] * S, (R[0] + R[2]) * S, (R[1] + R[3]) * S
+        d.rectangle([x0 - Y(.012), y0 - Y(.012), x1 + Y(.012), y1 + Y(.012)], outline=(240, 196, 80, 255), width=int(Y(.008)))
+        d.rounded_rectangle([X(.34), Y(.86), X(.66), Y(.96)], radius=Y(.02), fill=(30, 20, 18, 255), outline=(240, 196, 80, 255), width=S * 3)
+        _kv_chu_vua(d, t, 'RSP Oswald', X(.5), Y(.91), X(.28), Y(.06), (255, 236, 160, 255))
+        nhay = [(.345 + k_ * .031, .86, 'bong_den', (k_ % 2) * .5) for k_ in range(11)] + [(.345 + k_ * .031, .96, 'bong_den', ((k_ + 1) % 2) * .5) for k_ in range(11)]
+    elif goc == 'kv_dien_thoai':
+        nen = 'mo'; R = rect(.385, .1, .23, .44); bo = int(.02 * h)
+        bong = Image.new('RGBA', (W, H), (0, 0, 0, 0)); ImageDraw.Draw(bong).rounded_rectangle([X(.355) + S * 8, Y(.02) + S * 12, X(.645) + S * 8, Y(.98) + S * 12], radius=Y(.07), fill=(0, 0, 0, 150))
+        duoi.alpha_composite(bong.filter(ImageFilter.GaussianBlur(S * 14))); d = ImageDraw.Draw(duoi)
+        d.rounded_rectangle([X(.355), Y(.02), X(.645), Y(.98)], radius=Y(.07), fill=(20, 20, 24, 255)); d.rounded_rectangle([X(.365), Y(.04), X(.635), Y(.96)], radius=Y(.055), fill=(250, 246, 240, 255))
+        d.rounded_rectangle([X(.47), Y(.05), X(.53), Y(.075)], radius=Y(.012), fill=(20, 20, 24, 255))
+        x0, y0, x1, y1 = R[0] * S, R[1] * S, (R[0] + R[2]) * S, (R[1] + R[3]) * S; d.rounded_rectangle([x0, y0, x1, y1], radius=bo * S, fill=(0, 0, 0, 0))
+        _kv_chu_vua(d, t, 'RSP Black', X(.5), Y(.6), X(.21), Y(.05), (30, 30, 34, 255))
+        _kv_chu_vua(d, p, 'RSP Roboto', X(.5), Y(.65), X(.2), Y(.03), (120, 120, 128, 255))
+        d.rounded_rectangle([X(.395), Y(.71), X(.605), Y(.718)], radius=S * 3, fill=(210, 205, 200, 255))
+        _kv_chu_vua(d, '1:24', 'RSP Roboto', X(.395), Y(.735), X(.04), Y(.022), (120, 120, 128, 255), 'lm'); _kv_chu_vua(d, '3:58', 'RSP Roboto', X(.605), Y(.735), X(.04), Y(.022), (120, 120, 128, 255), 'rm')
+        for (ten, fx_) in (('tron_bai2', .41), ('truoc', .455), ('sau', .545), ('lap2', .59)): _kv_icon(d, ten, X(fx_), Y(.8), Y(.04), (40, 40, 46, 255), max(2, int(Y(.005))))
+        d.ellipse([X(.5) - Y(.045), Y(.755), X(.5) + Y(.045), Y(.845)], fill=(236, 72, 120, 255)); _kv_icon(d, 'dung_dac', X(.5), Y(.8), Y(.04), (255, 255, 255, 255))
+        for (ten, fx_) in (('tim', .43), ('ds', .57)): _kv_icon(d, ten, X(fx_), Y(.9), Y(.035), (150, 150, 158, 255), max(2, int(Y(.004))))
+        k = Image.new('RGBA', (int(Y(.024)), int(Y(.024))), (0, 0, 0, 0)); ImageDraw.Draw(k).ellipse([0, 0, k.width - 1, k.height - 1], fill=(236, 72, 120, 255)); nut = (.395, .605, .714, k)
+    elif goc == 'kv_neon':
+        nen = 'mo'; R = rect(.1, .17, .8, .7); bo = int(.04 * h); toi = -.25
+        x0, y0, x1, y1 = R[0] * S, R[1] * S, (R[0] + R[2]) * S, (R[1] + R[3]) * S
+        sang = Image.new('RGBA', (W, H), (0, 0, 0, 0)); ds_ = ImageDraw.Draw(sang)
+        ds_.rounded_rectangle([x0 - Y(.02), y0 - Y(.02), x1 + Y(.02), y1 + Y(.02)], radius=bo * S + Y(.02), outline=(255, 60, 170, 255), width=int(Y(.014)))
+        _kv_chu_vua(ds_, t, 'RSP Pacifico', X(.5), Y(.085), X(.6), Y(.1), (60, 220, 255, 255))
+        duoi.alpha_composite(sang.filter(ImageFilter.GaussianBlur(Y(.02)))); duoi.alpha_composite(sang.filter(ImageFilter.GaussianBlur(Y(.006)))); d = ImageDraw.Draw(duoi)
+        d.rounded_rectangle([x0 - Y(.02), y0 - Y(.02), x1 + Y(.02), y1 + Y(.02)], radius=bo * S + Y(.02), outline=(255, 200, 235, 255), width=int(Y(.005)))
+        _kv_chu_vua(d, t, 'RSP Pacifico', X(.5), Y(.085), X(.6), Y(.1), (220, 250, 255, 255))
+        _kv_chu_vua(d, p, 'RSP Oswald', X(.5), Y(.935), X(.4), Y(.04), (255, 160, 220, 255))
+    elif goc == 'kv_go':
+        nen = 'mo'; R = rect(.13, .1, .74, .7); bo = 0
+        x0, y0, x1, y1 = R[0] * S, R[1] * S, (R[0] + R[2]) * S, (R[1] + R[3]) * S; dd = Y(.055)
+        d.rectangle([x0 - dd, y0 - dd, x1 + dd, y1 + dd], fill=(120, 74, 38, 255))
+        for k_ in range(70):
+            yy = y0 - dd + k_ * (y1 - y0 + 2 * dd) / 70.0; c = (100 + (k_ * 37) % 40, 60 + (k_ * 17) % 25, 30, 255)
+            d.line([(x0 - dd, yy), (x1 + dd, yy + Y(.004) * math.sin(k_))], fill=c, width=S)
+        d.rectangle([x0 - Y(.012), y0 - Y(.012), x1 + Y(.012), y1 + Y(.012)], fill=(212, 175, 90, 255)); d.rectangle([x0 - Y(.006), y0 - Y(.006), x1 + Y(.006), y1 + Y(.006)], fill=(90, 60, 30, 255))
+        d.line([(x0 - dd, y0 - dd), (x0, y0)], fill=(70, 40, 20, 255), width=S * 2); d.line([(x1 + dd, y0 - dd), (x1, y0)], fill=(70, 40, 20, 255), width=S * 2)
+        d.line([(x0 - dd, y1 + dd), (x0, y1)], fill=(70, 40, 20, 255), width=S * 2); d.line([(x1 + dd, y1 + dd), (x1, y1)], fill=(70, 40, 20, 255), width=S * 2)
+        d.rectangle([x0, y0, x1, y1], fill=(0, 0, 0, 0))
+        d.rounded_rectangle([X(.36), Y(.86), X(.64), Y(.95)], radius=S * 6, fill=(200, 160, 80, 255), outline=(130, 95, 40, 255), width=S * 3)
+        for (sx, sy) in ((.375, .905), (.625, .905)): d.ellipse([X(sx) - S * 5, Y(sy) - S * 5, X(sx) + S * 5, Y(sy) + S * 5], fill=(130, 95, 40, 255))
+        _kv_chu_vua(d, t, 'RSP Playfair', X(.5), Y(.905), X(.22), Y(.05), (70, 45, 15, 255))
+    elif goc == 'kv_bang_phan':
+        nen = 'mo'; R = rect(.2, .2, .6, .58); bo = 0
+        d.rounded_rectangle([X(.06), Y(.05), X(.94), Y(.95)], radius=Y(.02), fill=(130, 84, 44, 255)); d.rectangle([X(.085), Y(.09), X(.915), Y(.91)], fill=(38, 54, 44, 255))
+        for k_ in range(400): x_ = X(.085) + (k_ * 7919) % int(X(.83)); y_ = Y(.09) + (k_ * 104729) % int(Y(.82)); d.point((x_, y_), fill=(70, 90, 78, 255))
+        x0, y0, x1, y1 = R[0] * S, R[1] * S, (R[0] + R[2]) * S, (R[1] + R[3]) * S
+        d.rectangle([x0 - S * 6, y0 - S * 6, x1 + S * 6, y1 + S * 6], outline=(235, 235, 225, 220), width=S * 3); d.rectangle([x0, y0, x1, y1], fill=(0, 0, 0, 0))
+        phan = (240, 240, 232, 235)
+        _kv_chu_vua(d, t, 'RSP Patrick Hand', X(.5), Y(.135), X(.6), Y(.09), phan)
+        _kv_chu_vua(d, p, 'RSP Patrick Hand', X(.5), Y(.85), X(.5), Y(.06), (250, 220, 140, 235))
+        for (sx, sy) in ((.13, .3), (.86, .25), (.12, .7), (.87, .72)): _kv_sao4(d, X(sx), Y(sy), Y(.03), phan)
+        for (nx, ny) in ((.14, .5), (.86, .5)): _ve_icon(d, 'not', X(nx), Y(ny), Y(.06), phan)
+        d.rectangle([X(.62), Y(.915), X(.72), Y(.935)], fill=(245, 245, 240, 255))
+    elif goc == 'kv_cassette':
+        nen = 'mo'; R = rect(.24, .2, .52, .36); bo = int(.015 * h)
+        d.rounded_rectangle([X(.16) + S * 8, Y(.1) + S * 12, X(.84) + S * 8, Y(.9) + S * 12], radius=Y(.04), fill=(0, 0, 0, 120))
+        d.rounded_rectangle([X(.16), Y(.1), X(.84), Y(.9)], radius=Y(.04), fill=(32, 32, 36, 255))
+        d.rounded_rectangle([X(.2), Y(.15), X(.8), Y(.66)], radius=Y(.02), fill=(245, 236, 214, 255))
+        for k_, c in enumerate(((249, 115, 22), (250, 204, 21), (236, 72, 153))): d.rectangle([X(.2), Y(.59) + k_ * Y(.022), X(.8), Y(.605) + k_ * Y(.022)], fill=c + (255,))
+        x0, y0, x1, y1 = R[0] * S, R[1] * S, (R[0] + R[2]) * S, (R[1] + R[3]) * S; d.rounded_rectangle([x0, y0, x1, y1], radius=bo * S, fill=(0, 0, 0, 0))
+        _kv_chu_vua(d, t, 'RSP Patrick Hand', X(.5), Y(.175), X(.5), Y(.04), (40, 40, 60, 255))
+        d.rounded_rectangle([X(.33), Y(.68), X(.67), Y(.8)], radius=Y(.03), fill=(20, 20, 22, 255))
+        d.polygon([(X(.27), Y(.9)), (X(.73), Y(.9)), (X(.69), Y(.83)), (X(.31), Y(.83))], fill=(44, 44, 50, 255))
+        for sx in (.2, .8): d.ellipse([X(sx) - S * 6, Y(.83) - S * 6, X(sx) + S * 6, Y(.83) + S * 6], fill=(70, 70, 76, 255))
+        _kv_chu_vua(d, p, 'RSP Oswald', X(.75), Y(.63), X(.08), Y(.03), (40, 40, 60, 255), 'rm')
+        cuon = Image.new('RGBA', (int(Y(.1)), int(Y(.1))), (0, 0, 0, 0)); dc = ImageDraw.Draw(cuon); rr = cuon.width
+        dc.ellipse([0, 0, rr - 1, rr - 1], fill=(245, 245, 245, 255)); dc.ellipse([rr * .3, rr * .3, rr * .7, rr * .7], fill=(20, 20, 22, 255))
+        for k_ in range(6): a = k_ * math.pi / 3; dc.polygon([(rr / 2 + rr * .2 * math.cos(a), rr / 2 + rr * .2 * math.sin(a)), (rr / 2 + rr * .36 * math.cos(a - .2), rr / 2 + rr * .36 * math.sin(a - .2)), (rr / 2 + rr * .36 * math.cos(a + .2), rr / 2 + rr * .36 * math.sin(a + .2))], fill=(245, 245, 245, 255))
+        cuon = cuon.resize((max(4, cuon.width // S), max(4, cuon.height // S)), Image.LANCZOS)
+        dia = [(.43, .74, .1, cuon, 1.6, False), (.57, .74, .1, cuon, 1.6, False)]
+    elif goc == 'kv_tap_chi':
+        nen = 'den'; R = rect(0, 0, 1, 1); bo = 0
+        _kv_chu_vua(d, t, 'RSP Playfair', X(.5), Y(.13), X(.9), Y(.22), (255, 255, 255, 255), bong=(S * 4, S * 4, (0, 0, 0, 120)))
+        _kv_chu_vua(d, 'THE MUSIC ISSUE  •  DECEMBER', 'RSP Oswald', X(.5), Y(.265), X(.4), Y(.035), (255, 255, 255, 255), bong=(S * 2, S * 2, (0, 0, 0, 140)))
+        for k_, (a, b_) in enumerate((('TOP 100', 'love songs of all time'), (p or 'GOLDEN HITS', 'the stories behind them'), ('VINYL', 'is back in style'))):
+            yy = Y(.45 + k_ * .14); d.rectangle([X(.04), yy - Y(.04), X(.045), yy + Y(.045)], fill=(250, 204, 21, 255))
+            _kv_chu_vua(d, a, 'RSP Oswald', X(.06), yy - Y(.012), X(.3), Y(.055), (255, 255, 255, 255), 'lm', bong=(S * 2, S * 2, (0, 0, 0, 150)))
+            _kv_chu_vua(d, b_, 'RSP Crimson Italic', X(.06), yy + Y(.035), X(.3), Y(.035), (250, 230, 200, 255), 'lm', bong=(S * 2, S * 2, (0, 0, 0, 150)))
+        d.rectangle([X(.85), Y(.84), X(.96), Y(.95)], fill=(255, 255, 255, 255))
+        for k_ in range(30): xx = X(.86) + k_ * X(.0032); d.line([(xx, Y(.85)), (xx, Y(.92))], fill=(0, 0, 0, 255), width=S * (1 + k_ % 3 // 2))
+        _kv_chu_vua(d, '$4.99', 'RSP Oswald', X(.905), Y(.935), X(.08), Y(.022), (0, 0, 0, 255))
+    elif goc == 'kv_bia_dia':
+        nen = 'mo'; R = rect(.1, .1, .45, .8); bo = 0
+        x0, y0, x1, y1 = R[0] * S, R[1] * S, (R[0] + R[2]) * S, (R[1] + R[3]) * S
+        bong = Image.new('RGBA', (W, H), (0, 0, 0, 0)); ImageDraw.Draw(bong).rectangle([x0 + S * 10, y0 + S * 14, x1 + S * 10, y1 + S * 14], fill=(0, 0, 0, 160))
+        duoi.alpha_composite(bong.filter(ImageFilter.GaussianBlur(S * 14))); d = ImageDraw.Draw(duoi)
+        d.rectangle([x0, y0, x1, y1], fill=(0, 0, 0, 0))
+        tr = Image.new('RGBA', (W, H), (0, 0, 0, 0)); dt = ImageDraw.Draw(tr)
+        dt.rectangle([x0, y1 - Y(.2), x1, y1], fill=(0, 0, 0, 110))
+        _kv_chu_vua(dt, t, 'RSP Playfair', x0 + X(.02), y1 - Y(.13), X(.4), Y(.08), (255, 255, 255, 255), 'lm')
+        _kv_chu_vua(dt, p, 'RSP Oswald', x0 + X(.02), y1 - Y(.055), X(.3), Y(.035), (250, 204, 21, 255), 'lm')
+        dt.rectangle([x0, y0, x1, y1], outline=(255, 255, 255, 60), width=S * 2)
+        tren = tr
+        dia = [(.6, .5, .74, _kv_dia(int(.74 * h), (220, 38, 38)), 2.4, True)]
+    elif goc == 'kv_jukebox':
+        nen = 'mo'; R = rect(.355, .15, .29, .42); bo = 0; mat_kieu = 'vom'
+        x0, y0, x1, y1 = R[0] * S, R[1] * S, (R[0] + R[2]) * S, (R[1] + R[3]) * S; cx = (x0 + x1) / 2; rv = (x1 - x0) / 2
+        bong = Image.new('RGBA', (W, H), (0, 0, 0, 0)); db = ImageDraw.Draw(bong)
+        db.rectangle([X(.28) + S * 10, Y(.2) + S * 12, X(.72) + S * 10, Y(.98) + S * 12], fill=(0, 0, 0, 140)); db.ellipse([X(.28) + S * 10, Y(.03) + S * 12, X(.72) + S * 10, Y(.37) + S * 12], fill=(0, 0, 0, 140))
+        duoi.alpha_composite(bong.filter(ImageFilter.GaussianBlur(S * 14))); d = ImageDraw.Draw(duoi)
+        go_ = (120, 40, 30, 255)
+        d.rectangle([X(.28), Y(.2), X(.72), Y(.98)], fill=go_); d.ellipse([X(.28), Y(.03), X(.72), Y(.37)], fill=go_)
+        for k_, c in enumerate(((239, 68, 68), (249, 115, 22), (250, 204, 21), (34, 197, 94), (59, 130, 246), (168, 85, 247))):
+            g = Y(.012) * (6 - k_) + rv
+            d.arc([cx - g, y0 + rv - g, cx + g, y0 + rv + g], 180, 360, fill=c + (255,), width=int(Y(.011)))
+            d.line([(cx - g, y0 + rv), (cx - g, y1 + Y(.02))], fill=c + (255,), width=int(Y(.011))); d.line([(cx + g, y0 + rv), (cx + g, y1 + Y(.02))], fill=c + (255,), width=int(Y(.011)))
+        d.rectangle([x0, y0 + rv, x1, y1], fill=(0, 0, 0, 0)); d.ellipse([x0, y0, x1, y0 + 2 * rv], fill=(0, 0, 0, 0))
+        d.rounded_rectangle([X(.33), Y(.6), X(.67), Y(.67)], radius=S * 6, fill=(240, 220, 170, 255), outline=(200, 160, 60, 255), width=S * 3)
+        _kv_chu_vua(d, t, 'RSP Lobster', X(.5), Y(.635), X(.3), Y(.05), (120, 30, 30, 255))
+        for k_ in range(10): bx = X(.35 + k_ * .031); d.rounded_rectangle([bx, Y(.7), bx + X(.022), Y(.74)], radius=S * 3, fill=(245, 245, 240, 255))
+        d.rounded_rectangle([X(.33), Y(.77), X(.67), Y(.95)], radius=S * 8, fill=(70, 20, 15, 255))
+        for k_ in range(12): d.line([(X(.345) + k_ * X(.0275), Y(.785)), (X(.345) + k_ * X(.0275), Y(.935))], fill=(200, 160, 60, 255), width=S * 2)
+        rp = .145 * w + .085 * h; cyp = .15 * h + .145 * w
+        nhay = [((.5 * w + rp * math.cos(math.pi + a_ * math.pi / 8)) / w, (cyp - rp * math.sin(a_ * math.pi / 8)) / h, 'bong_den', (a_ % 2) * .5) for a_ in range(9)]
+    elif goc == 'kv_ve_xem':
+        nen = 'mo'; R = rect(.11, .2, .56, .6); bo = int(.01 * h)
+        kem = (250, 240, 220, 255); do_ = (190, 30, 45, 255)
+        bong = Image.new('RGBA', (W, H), (0, 0, 0, 0)); ImageDraw.Draw(bong).rounded_rectangle([X(.07) + S * 10, Y(.14) + S * 14, X(.93) + S * 10, Y(.86) + S * 14], radius=Y(.03), fill=(0, 0, 0, 150))
+        duoi.alpha_composite(bong.filter(ImageFilter.GaussianBlur(S * 14))); d = ImageDraw.Draw(duoi)
+        d.rounded_rectangle([X(.07), Y(.14), X(.93), Y(.86)], radius=Y(.03), fill=kem)
+        for (nx, ny) in ((X(.72), Y(.14)), (X(.72), Y(.86))): d.ellipse([nx - Y(.04), ny - Y(.04), nx + Y(.04), ny + Y(.04)], fill=(0, 0, 0, 0))
+        for k_ in range(22): d.line([(X(.72), Y(.19) + k_ * Y(.03)), (X(.72), Y(.205) + k_ * Y(.03))], fill=(160, 140, 110, 255), width=S * 2)
+        d.rounded_rectangle([X(.085), Y(.16), X(.705), Y(.84)], radius=Y(.02), outline=do_, width=S * 3)
+        x0, y0, x1, y1 = R[0] * S, R[1] * S, (R[0] + R[2]) * S, (R[1] + R[3]) * S; d.rounded_rectangle([x0, y0, x1, y1], radius=bo * S, fill=(0, 0, 0, 0))
+        _kv_chu_vua(d, 'ADMIT ONE', 'RSP Oswald', X(.825), Y(.24), X(.17), Y(.06), do_)
+        _kv_chu_vua(d, t, 'RSP Lobster', X(.825), Y(.4), X(.17), Y(.12), (40, 30, 30, 255))
+        _kv_chu_vua(d, p, 'RSP Oswald', X(.825), Y(.53), X(.17), Y(.04), (90, 70, 60, 255))
+        for k_ in range(3): _kv_sao4(d, X(.79 + k_ * .035), Y(.6), Y(.018), do_)
+        for k_ in range(28): xx = X(.755) + k_ * X(.0045); d.line([(xx, Y(.67)), (xx, Y(.78))], fill=(30, 30, 30, 255), width=S * (1 + (k_ * 7) % 3 // 2))
+        _kv_chu_vua(d, 'Nº 001975', 'RSP Roboto Mono', X(.825), Y(.8), X(.12), Y(.025), (90, 70, 60, 255))
+    elif goc == 'kv_rap_phim':
+        nen = 'den'; R = rect(.13, .07, .74, .6); bo = 0
+        d.rectangle([0, 0, W, H], fill=(12, 10, 20, 255))
+        x0, y0, x1, y1 = R[0] * S, R[1] * S, (R[0] + R[2]) * S, (R[1] + R[3]) * S
+        sang = Image.new('RGBA', (W, H), (0, 0, 0, 0)); ImageDraw.Draw(sang).rectangle([x0 - Y(.03), y0 - Y(.03), x1 + Y(.03), y1 + Y(.06)], fill=(200, 190, 255, 90))
+        duoi.alpha_composite(sang.filter(ImageFilter.GaussianBlur(Y(.05)))); d = ImageDraw.Draw(duoi)
+        d.rectangle([x0, y0, x1, y1], fill=(0, 0, 0, 0))
+        for e in (0, 1):
+            for k_ in range(6):
+                xa = X(.02 * k_) if e == 0 else X(1 - .02 * (k_ + 1)); c = (110 + 30 * (k_ % 2), 16, 28, 255)
+                d.rectangle([xa, 0, xa + X(.02), Y(.72)], fill=c)
+        d.rectangle([0, 0, W, Y(.03)], fill=(90, 12, 22, 255))
+        _kv_chu_vua(d, t, 'RSP Oswald', X(.5), Y(.71), X(.4), Y(.04), (255, 225, 150, 255))
+        for hang in range(3):
+            yy = Y(.8 + hang * .085); c = (40 + hang * 6, 14, 22, 255)
+            d.rectangle([0, yy, W, H], fill=c)
+            for k_ in range(15 - hang):
+                hx = X(.03 + k_ * (1 / (14.5 - hang)) + (hang % 2) * .03); hr = Y(.045 + hang * .008)
+                d.ellipse([hx - hr * .8, yy - hr * 1.6, hx + hr * .8, yy + hr * .2], fill=(6, 6, 10, 255)); d.ellipse([hx - hr * 1.5, yy - hr * .2, hx + hr * 1.5, yy + hr * 1.6], fill=(6, 6, 10, 255))
+    elif goc == 'kv_player_toi':
+        nen = 'mo'; R = rect(.11, .19, .3, .62); bo = int(.02 * h); toi = -.2
+        bong = Image.new('RGBA', (W, H), (0, 0, 0, 0)); ImageDraw.Draw(bong).rounded_rectangle([X(.08) + S * 8, Y(.14) + S * 12, X(.92) + S * 8, Y(.86) + S * 12], radius=Y(.04), fill=(0, 0, 0, 150))
+        duoi.alpha_composite(bong.filter(ImageFilter.GaussianBlur(S * 14))); d = ImageDraw.Draw(duoi)
+        d.rounded_rectangle([X(.08), Y(.14), X(.92), Y(.86)], radius=Y(.04), fill=(18, 18, 22, 210))
+        x0, y0, x1, y1 = R[0] * S, R[1] * S, (R[0] + R[2]) * S, (R[1] + R[3]) * S; d.rounded_rectangle([x0, y0, x1, y1], radius=bo * S, fill=(0, 0, 0, 0))
+        trang = (245, 245, 245, 255); xam = (150, 150, 158, 255)
+        _kv_chu_vua(d, p, 'RSP Roboto', X(.46), Y(.25), X(.3), Y(.035), (30, 215, 96, 255), 'lm')
+        _kv_chu_vua(d, t, 'RSP Black', X(.46), Y(.36), X(.41), Y(.11), trang, 'lm')
+        _kv_chu_vua(d, 'Various Artists  •  Classic Collection', 'RSP Roboto', X(.46), Y(.45), X(.4), Y(.035), xam, 'lm')
+        d.rounded_rectangle([X(.46), Y(.56), X(.88), Y(.568)], radius=S * 3, fill=(80, 80, 88, 255))
+        _kv_chu_vua(d, '1:24', 'RSP Roboto', X(.46), Y(.6), X(.05), Y(.025), xam, 'lm'); _kv_chu_vua(d, '3:58', 'RSP Roboto', X(.88), Y(.6), X(.05), Y(.025), xam, 'rm')
+        for (ten, fx_) in (('tron_bai2', .52), ('truoc', .6), ('sau', .76), ('lap2', .84)): _kv_icon(d, ten, X(fx_), Y(.7), Y(.05), trang, max(2, int(Y(.005))))
+        d.ellipse([X(.68) - Y(.055), Y(.645), X(.68) + Y(.055), Y(.755)], fill=trang); _kv_icon(d, 'dung_dac', X(.68), Y(.7), Y(.045), (18, 18, 22, 255))
+        _kv_icon(d, 'tim', X(.87), Y(.25), Y(.04), (30, 215, 96, 255))
+        k = Image.new('RGBA', (int(Y(.026)), int(Y(.026))), (0, 0, 0, 0)); ImageDraw.Draw(k).ellipse([0, 0, k.width - 1, k.height - 1], fill=trang); nut = (.46, .88, .564, k)
+    elif goc == 'kv_lofi':
+        nen = 'den'; R = rect(.3, .1, .4, .56); bo = 0
+        tuong = (196, 160, 140, 255)
+        d.rectangle([0, 0, W, H], fill=tuong)
+        for k_ in range(30): d.line([(X(k_ / 30.0), 0), (X(k_ / 30.0), H)], fill=(186, 150, 132, 255), width=S)
+        x0, y0, x1, y1 = R[0] * S, R[1] * S, (R[0] + R[2]) * S, (R[1] + R[3]) * S; f_ = Y(.025)
+        d.rectangle([x0 - f_, y0 - f_, x1 + f_, y1 + f_], fill=(250, 248, 242, 255)); d.rectangle([x0, y0, x1, y1], fill=(0, 0, 0, 0))
+        d.rectangle([(x0 + x1) / 2 - S * 5, y0, (x0 + x1) / 2 + S * 5, y1], fill=(250, 248, 242, 255)); d.rectangle([x0, (y0 + y1) / 2 - S * 5, x1, (y0 + y1) / 2 + S * 5], fill=(250, 248, 242, 255))
+        d.rectangle([x0 - Y(.06), y1 + f_, x1 + Y(.06), y1 + f_ + Y(.035)], fill=(235, 230, 220, 255))
+        for e in (-1, 1):
+            bx = x0 - Y(.1) if e < 0 else x1 + Y(.1)
+            for k_ in range(5):
+                xa = bx + e * k_ * Y(.03); d.polygon([(xa - Y(.04), y0 - Y(.07)), (xa + Y(.04), y0 - Y(.07)), (xa + Y(.05) + e * Y(.02), y1 + Y(.15)), (xa - Y(.05) + e * Y(.02), y1 + Y(.15))], fill=(236, 170, 170, 255) if k_ % 2 else (226, 150, 152, 255))
+        d.rectangle([x0 - Y(.16), y0 - Y(.085), x1 + Y(.16), y0 - Y(.07)], fill=(120, 90, 60, 255))
+        cy_ = y1 + f_; d.polygon([(X(.6), cy_), (X(.66), cy_), (X(.65), cy_ - Y(.08)), (X(.61), cy_ - Y(.08))], fill=(190, 110, 70, 255))
+        for k_, g in enumerate((-1.2, -.6, 0, .6, 1.2)):
+            lx, ly = X(.63), cy_ - Y(.08); d.ellipse([lx + math.sin(g) * Y(.07) - Y(.025), ly - math.cos(g) * Y(.07) - Y(.04), lx + math.sin(g) * Y(.07) + Y(.025), ly - math.cos(g) * Y(.07) + Y(.04)], fill=(70, 130, 80, 255))
+        d.rounded_rectangle([X(.34), cy_ - Y(.06), X(.42), cy_], radius=S * 4, fill=(250, 245, 235, 255)); d.arc([X(.415), cy_ - Y(.05), X(.44), cy_ - Y(.02)], 270, 90, fill=(250, 245, 235, 255), width=S * 4)
+        for k_ in range(3): d.arc([X(.36) + k_ * X(.012), cy_ - Y(.13), X(.38) + k_ * X(.012), cy_ - Y(.07)], 200, 340, fill=(255, 255, 255, 140), width=S * 2)
+        d.rounded_rectangle([X(.06), Y(.22), X(.22), Y(.5)], radius=S * 4, fill=(60, 50, 70, 255)); d.rectangle([X(.07), Y(.235), X(.21), Y(.485)], fill=(240, 220, 190, 255))
+        _kv_chu_vua(d, t, 'RSP Patrick Hand', X(.14), Y(.33), X(.13), Y(.07), (60, 50, 70, 255))
+        _kv_chu_vua(d, p, 'RSP Patrick Hand', X(.14), Y(.42), X(.12), Y(.04), (160, 80, 80, 255))
+        d.line([(X(.27), Y(.03)), (X(.5), Y(.06)), (X(.73), Y(.03))], fill=(80, 70, 60, 255), width=S * 2, joint='curve')
+        nhay = [(.29 + k_ * .042, .03 + .03 * (1 - abs(k_ - 5.5) / 5.5), 'bong_den', (k_ % 2) * .5) for k_ in range(12)]
+    elif goc == 'kv_sach':
+        nen = 'mo'; R = rect(.135, .17, .33, .5); bo = 0
+        giay = (250, 244, 228, 255)
+        bong = Image.new('RGBA', (W, H), (0, 0, 0, 0)); ImageDraw.Draw(bong).rectangle([X(.08) + S * 8, Y(.08) + S * 14, X(.92) + S * 8, Y(.94) + S * 14], fill=(0, 0, 0, 150))
+        duoi.alpha_composite(bong.filter(ImageFilter.GaussianBlur(S * 16))); d = ImageDraw.Draw(duoi)
+        d.rectangle([X(.08), Y(.08), X(.92), Y(.93)], fill=(110, 60, 40, 255))
+        d.polygon([(X(.095), Y(.09)), (X(.5), Y(.11)), (X(.5), Y(.92)), (X(.095), Y(.9))], fill=giay); d.polygon([(X(.905), Y(.09)), (X(.5), Y(.11)), (X(.5), Y(.92)), (X(.905), Y(.9))], fill=giay)
+        bong2 = Image.new('RGBA', (W, H), (0, 0, 0, 0)); ImageDraw.Draw(bong2).rectangle([X(.48), Y(.1), X(.52), Y(.92)], fill=(120, 100, 70, 110))
+        duoi.alpha_composite(bong2.filter(ImageFilter.GaussianBlur(S * 12))); d = ImageDraw.Draw(duoi)
+        x0, y0, x1, y1 = R[0] * S, R[1] * S, (R[0] + R[2]) * S, (R[1] + R[3]) * S
+        d.rectangle([x0 - S * 8, y0 - S * 8, x1 + S * 8, y1 + S * 8], fill=(255, 255, 255, 255)); d.rectangle([x0, y0, x1, y1], fill=(0, 0, 0, 0))
+        for (cx_, cy_, a0) in ((x0, y0, 0), (x1, y0, 1), (x0, y1, 2), (x1, y1, 3)):
+            sx, sy = (1, 1) if a0 == 0 else (-1, 1) if a0 == 1 else (1, -1) if a0 == 2 else (-1, -1)
+            d.polygon([(cx_ - sx * S * 8, cy_ - sy * S * 8), (cx_ + sx * Y(.04), cy_ - sy * S * 8), (cx_ - sx * S * 8, cy_ + sy * Y(.04))], fill=(60, 40, 30, 255))
+        _kv_chu_vua(d, p, 'RSP Patrick Hand', X(.3), Y(.75), X(.3), Y(.04), (90, 70, 60, 255))
+        _kv_chu_vua(d, t, 'RSP Great Vibes', X(.71), Y(.2), X(.34), Y(.1), (110, 50, 40, 255))
+        for k_ in range(16):
+            ln = X(.3) * (.55 if k_ % 5 == 4 else 1); d.line([(X(.56), Y(.31) + k_ * Y(.032)), (X(.56) + ln, Y(.31) + k_ * Y(.032))], fill=(170, 155, 130, 255), width=S * 2)
+        _ve_icon(d, 'not', X(.84), Y(.85), Y(.05), (150, 90, 70, 255)); _ve_icon(d, 'tim', X(.78), Y(.86), Y(.03), (200, 80, 90, 255))
+    elif goc == 'kv_tem':
+        nen = 'mo'; R = rect(.27, .13, .46, .58); bo = 0
+        bx0, by0, bx1, by1 = X(.23), Y(.07), X(.77), Y(.93)
+        bong = Image.new('RGBA', (W, H), (0, 0, 0, 0)); ImageDraw.Draw(bong).rectangle([bx0 + S * 8, by0 + S * 12, bx1 + S * 8, by1 + S * 12], fill=(0, 0, 0, 150))
+        duoi.alpha_composite(bong.filter(ImageFilter.GaussianBlur(S * 14))); d = ImageDraw.Draw(duoi)
+        d.rectangle([bx0, by0, bx1, by1], fill=(252, 250, 244, 255))
+        rr = Y(.016); bc = Y(.042)
+        x_ = bx0
+        while x_ <= bx1 + 1: d.ellipse([x_ - rr, by0 - rr, x_ + rr, by0 + rr], fill=(0, 0, 0, 0)); d.ellipse([x_ - rr, by1 - rr, x_ + rr, by1 + rr], fill=(0, 0, 0, 0)); x_ += bc
+        y_ = by0
+        while y_ <= by1 + 1: d.ellipse([bx0 - rr, y_ - rr, bx0 + rr, y_ + rr], fill=(0, 0, 0, 0)); d.ellipse([bx1 - rr, y_ - rr, bx1 + rr, y_ + rr], fill=(0, 0, 0, 0)); y_ += bc
+        x0, y0, x1, y1 = R[0] * S, R[1] * S, (R[0] + R[2]) * S, (R[1] + R[3]) * S
+        d.rectangle([x0 - S * 4, y0 - S * 4, x1 + S * 4, y1 + S * 4], outline=(160, 40, 50, 255), width=S * 2); d.rectangle([x0, y0, x1, y1], fill=(0, 0, 0, 0))
+        _kv_chu_vua(d, t, 'RSP Playfair', X(.5), Y(.79), X(.44), Y(.08), (160, 40, 50, 255))
+        _kv_chu_vua(d, p, 'RSP Oswald', X(.69), Y(.87), X(.1), Y(.05), (160, 40, 50, 255), 'rm')
+        _kv_chu_vua(d, 'MUSIC POST', 'RSP Oswald', X(.31), Y(.87), X(.15), Y(.03), (120, 110, 100, 255), 'lm')
+        tr = Image.new('RGBA', (W, H), (0, 0, 0, 0)); dt = ImageDraw.Draw(tr); mx, my, mr = X(.74), Y(.2), Y(.11)
+        dt.ellipse([mx - mr, my - mr, mx + mr, my + mr], outline=(40, 40, 60, 150), width=S * 3); dt.ellipse([mx - mr * .7, my - mr * .7, mx + mr * .7, my + mr * .7], outline=(40, 40, 60, 150), width=S * 2)
+        _kv_chu_vua(dt, '1975', 'RSP Oswald', mx, my, mr * 1.1, mr * .5, (40, 40, 60, 150))
+        for k_ in range(4):
+            yy = my - mr * .5 + k_ * mr * .33; dt.line([(mx - mr * 3.2 + q * X(.012), yy + Y(.008) * math.sin(q)) for q in range(int(mr * 2.2 / X(.012)))], fill=(40, 40, 60, 130), width=S * 2)
+        tren = tr
+    elif goc == 'kv_tranh':
+        nen = 'den'; R = rect(.26, .17, .48, .52); bo = 0
+        d.rectangle([0, 0, W, H], fill=(36, 52, 46, 255))
+        for k_ in range(14):
+            for q in range(8): cx_, cy_ = X(k_ / 13.0), Y(q / 7.0); d.ellipse([cx_ - Y(.02), cy_ - Y(.03), cx_ + Y(.02), cy_ + Y(.03)], outline=(46, 64, 56, 255), width=S * 2)
+        sang = Image.new('RGBA', (W, H), (0, 0, 0, 0)); ImageDraw.Draw(sang).polygon([(X(.46), 0), (X(.54), 0), (X(.82), Y(.95)), (X(.18), Y(.95))], fill=(255, 240, 200, 50))
+        duoi.alpha_composite(sang.filter(ImageFilter.GaussianBlur(Y(.04)))); d = ImageDraw.Draw(duoi)
+        d.rounded_rectangle([X(.46), 0, X(.54), Y(.035)], radius=S * 6, fill=(40, 40, 44, 255))
+        x0, y0, x1, y1 = R[0] * S, R[1] * S, (R[0] + R[2]) * S, (R[1] + R[3]) * S
+        for k_, (dd, c) in enumerate(((Y(.075), (120, 84, 24)), (Y(.065), (200, 150, 50)), (Y(.05), (240, 200, 100)), (Y(.04), (170, 120, 30)), (Y(.03), (230, 190, 90)), (Y(.016), (250, 245, 230)))):
+            d.rectangle([x0 - dd, y0 - dd, x1 + dd, y1 + dd], fill=c + (255,))
+        for (cx_, cy_) in ((x0 - Y(.07), y0 - Y(.07)), (x1 + Y(.07), y0 - Y(.07)), (x0 - Y(.07), y1 + Y(.07)), (x1 + Y(.07), y1 + Y(.07))):
+            d.ellipse([cx_ - Y(.03), cy_ - Y(.03), cx_ + Y(.03), cy_ + Y(.03)], fill=(220, 175, 70, 255), outline=(150, 105, 30, 255), width=S * 3)
+            d.ellipse([cx_ - Y(.012), cy_ - Y(.012), cx_ + Y(.012), cy_ + Y(.012)], fill=(250, 225, 140, 255))
+        d.rectangle([x0, y0, x1, y1], fill=(0, 0, 0, 0))
+        d.rectangle([X(.41), Y(.86), X(.59), Y(.94)], fill=(212, 175, 90, 255), outline=(140, 100, 40, 255), width=S * 2)
+        _kv_chu_vua(d, t, 'RSP Playfair', X(.5), Y(.885), X(.16), Y(.03), (50, 34, 14, 255)); _kv_chu_vua(d, p, 'RSP Crimson Italic', X(.5), Y(.92), X(.15), Y(.022), (70, 50, 20, 255))
+    elif goc == 'kv_thu':
+        nen = 'mo'; R = rect(.1, .12, .8, .72); bo = int(.03 * h)
+        x0, y0, x1, y1 = R[0] * S, R[1] * S, (R[0] + R[2]) * S, (R[1] + R[3]) * S
+        d.rounded_rectangle([x0 - Y(.014), y0 - Y(.014), x1 + Y(.014), y1 + Y(.014)], radius=bo * S + Y(.014), fill=(255, 248, 235, 255)); d.rounded_rectangle([x0, y0, x1, y1], radius=bo * S, fill=(0, 0, 0, 0))
+        def phong(cx_, cy_, r, g, c):
+            pts = []
+            for k_ in range(10):
+                a = g + k_ * 2 * math.pi / 10; rr_ = r if k_ % 2 == 0 else r * .45
+                if k_ in (4, 6): rr_ = r * .75 if k_ % 2 == 0 else rr_
+                pts.append((cx_ + rr_ * math.cos(a), cy_ + rr_ * math.sin(a)))
+            d.polygon(pts, fill=c); d.line([(cx_, cy_), (cx_ + r * 1.1 * math.cos(g + math.pi / 2 + math.pi), cy_ + r * 1.1 * math.sin(g + math.pi / 2 + math.pi))], fill=(120, 60, 20, 255), width=S * 2)
+        mau_la = [(220, 80, 30, 255), (240, 140, 30, 255), (200, 40, 30, 255), (245, 190, 50, 255), (180, 90, 40, 255)]
+        for (gx, gy) in ((.07, .1), (.93, .9), (.92, .12)):
+            for k_ in range(7): phong(X(gx) + Y(.07) * math.cos(k_ * 1.9) * (1 + k_ % 2), Y(gy) + Y(.06) * math.sin(k_ * 1.9) * (1 + k_ % 2), Y(.045 + .01 * (k_ % 3)), k_ * .7, mau_la[k_ % 5])
+        for k_, (lx, ly) in enumerate(((.3, .05), (.62, .04), (.05, .55), (.96, .5), (.4, .95))): phong(X(lx), Y(ly), Y(.03), k_ * 1.3, mau_la[(k_ + 2) % 5])
+        _kv_chu_vua(d, t, 'RSP Great Vibes', X(.5), Y(.925), X(.5), Y(.09), (255, 240, 220, 255), vien=int(Y(.004)), mau_vien=(150, 60, 20), bong=(S * 3, S * 3, (0, 0, 0, 100)))
+    elif goc == 'kv_he':
+        nen = 'mo'; R = rect(.1, .1, .8, .7); bo = int(.035 * h)
+        x0, y0, x1, y1 = R[0] * S, R[1] * S, (R[0] + R[2]) * S, (R[1] + R[3]) * S
+        d.rounded_rectangle([x0 - Y(.015), y0 - Y(.015), x1 + Y(.015), y1 + Y(.015)], radius=bo * S + Y(.015), fill=(255, 255, 255, 255)); d.rounded_rectangle([x0, y0, x1, y1], radius=bo * S, fill=(0, 0, 0, 0))
+        cat = [(0, Y(.86))] + [(X(k_ / 20.0), Y(.86 - .03 * math.sin(k_ * .7))) for k_ in range(21)] + [(W, H), (0, H)]
+        d.polygon(cat, fill=(240, 214, 160, 255))
+        for k_ in range(60): d.point((X((k_ * 37 % 100) / 100.0), Y(.88 + (k_ * 13 % 12) / 100.0)), fill=(210, 180, 120, 255))
+        d.ellipse([X(.04) - Y(.08), Y(.04) - Y(.08), X(.04) + Y(.08), Y(.04) + Y(.08)], fill=(253, 200, 60, 255))
+        for k_ in range(10): a = k_ * math.pi / 5; d.line([(X(.04) + Y(.1) * math.cos(a), Y(.04) + Y(.1) * math.sin(a)), (X(.04) + Y(.14) * math.cos(a), Y(.04) + Y(.14) * math.sin(a))], fill=(253, 200, 60, 255), width=S * 4)
+        for k_, g in enumerate((2.3, 2.7, 3.1, 3.5, 1.9, 4.0)):
+            bx, by = X(1.0), Y(.0); L = Y(.3 + .04 * (k_ % 2)); ex, ey = bx + L * math.cos(g), by + L * math.sin(g) * -1 + L * .9
+            d.line([(bx, by), ((bx + ex) / 2, (by + ey) / 2 - Y(.04)), (ex, ey)], fill=(34, 120, 60, 255), width=S * 4, joint='curve')
+            for q in range(10): tq = q / 10.0; px_, py_ = bx + (ex - bx) * tq, by + (ey - by) * tq - Y(.04) * math.sin(tq * math.pi); d.line([(px_, py_), (px_ - Y(.05) * (1 - tq * .6), py_ + Y(.06) * (1 - tq * .6))], fill=(44, 150, 70, 255), width=S * 3)
+        for (sx, sy, c) in ((.12, .93, (250, 150, 130)), (.86, .94, (255, 200, 120))): _kv_sao4(d, X(sx), Y(sy), Y(.035), c + (255,))
+        d.chord([X(.75), Y(.89), X(.81), Y(.97)], 180, 360, fill=(250, 220, 210, 255))
+        _kv_chu_vua(d, t, 'RSP Pacifico', X(.5), Y(.92), X(.4), Y(.08), (255, 255, 255, 255), vien=int(Y(.004)), mau_vien=(14, 116, 144), bong=(S * 3, S * 3, (0, 0, 0, 90)))
+    elif goc == 'kv_trung_thu':
+        nen = 'mo'; R = rect(.14, .16, .72, .68); bo = int(.02 * h); toi = -.15
+        x0, y0, x1, y1 = R[0] * S, R[1] * S, (R[0] + R[2]) * S, (R[1] + R[3]) * S
+        sang = Image.new('RGBA', (W, H), (0, 0, 0, 0)); ImageDraw.Draw(sang).ellipse([X(.83) - Y(.2), Y(.12) - Y(.2), X(.83) + Y(.2), Y(.12) + Y(.2)], fill=(255, 230, 150, 120))
+        duoi.alpha_composite(sang.filter(ImageFilter.GaussianBlur(Y(.06)))); d = ImageDraw.Draw(duoi)
+        d.ellipse([X(.83) - Y(.12), Y(.12) - Y(.12), X(.83) + Y(.12), Y(.12) + Y(.12)], fill=(255, 226, 140, 255))
+        d.rounded_rectangle([x0 - Y(.012), y0 - Y(.012), x1 + Y(.012), y1 + Y(.012)], radius=bo * S + Y(.012), outline=(240, 196, 80, 255), width=int(Y(.007))); d.rounded_rectangle([x0, y0, x1, y1], radius=bo * S, fill=(0, 0, 0, 0))
+        for (mx_, my_) in ((.2, .08), (.62, .06)):
+            for k_ in range(4): d.ellipse([X(mx_ + k_ * .03) - Y(.035), Y(my_) - Y(.025), X(mx_ + k_ * .03) + Y(.035), Y(my_) + Y(.025)], fill=(250, 245, 235, 220))
+        def long_sao(cx_, cy_, r, c):
+            d.line([(cx_, 0), (cx_, cy_ - r)], fill=(240, 196, 80, 255), width=S * 2)
+            d.polygon([(cx_ + r * (1 if k_ % 2 == 0 else .45) * math.cos(-math.pi / 2 + k_ * math.pi / 5), cy_ + r * (1 if k_ % 2 == 0 else .45) * math.sin(-math.pi / 2 + k_ * math.pi / 5)) for k_ in range(10)], fill=c)
+            for k_ in range(3): d.line([(cx_ - r * .15 + k_ * r * .15, cy_ + r * .45), (cx_ - r * .15 + k_ * r * .15, cy_ + r * .9)], fill=(240, 196, 80, 255), width=S * 2)
+        def long_tron(cx_, cy_, r, c):
+            d.line([(cx_, 0), (cx_, cy_ - r)], fill=(240, 196, 80, 255), width=S * 2); d.ellipse([cx_ - r, cy_ - r * .85, cx_ + r, cy_ + r * .85], fill=c)
+            d.rectangle([cx_ - r * .5, cy_ - r * .95, cx_ + r * .5, cy_ - r * .8], fill=(240, 196, 80, 255)); d.rectangle([cx_ - r * .5, cy_ + r * .8, cx_ + r * .5, cy_ + r * .95], fill=(240, 196, 80, 255))
+        long_sao(X(.06), Y(.32), Y(.07), (220, 38, 38, 255)); long_tron(X(.95), Y(.42), Y(.06), (234, 88, 12, 255)); long_tron(X(.04), Y(.62), Y(.05), (250, 204, 21, 255)); long_sao(X(.96), Y(.7), Y(.055), (236, 72, 153, 255))
+        _kv_chu_vua(d, t, 'RSP Playfair', X(.5), Y(.92), X(.5), Y(.07), (255, 226, 140, 255), vien=S, mau_vien=(80, 30, 10), bong=(S * 3, S * 3, (0, 0, 0, 120)))
+        nhay = [(.06, .32, 'den_long', 0.0), (.95, .42, 'den_long', .5), (.04, .62, 'den_long', .25), (.96, .7, 'den_long', .75)]
+    elif goc == 'kv_sinh_nhat':
+        nen = 'mo'; R = rect(.12, .17, .76, .68); bo = int(.03 * h)
+        x0, y0, x1, y1 = R[0] * S, R[1] * S, (R[0] + R[2]) * S, (R[1] + R[3]) * S
+        d.rounded_rectangle([x0 - Y(.014), y0 - Y(.014), x1 + Y(.014), y1 + Y(.014)], radius=bo * S + Y(.014), fill=(255, 255, 255, 255)); d.rounded_rectangle([x0, y0, x1, y1], radius=bo * S, fill=(0, 0, 0, 0))
+        mau = [(239, 68, 68), (250, 204, 21), (34, 197, 94), (59, 130, 246), (168, 85, 247), (236, 72, 153)]
+        d.line([(0, Y(.02)), (X(.5), Y(.1)), (W, Y(.02))], fill=(120, 100, 90, 255), width=S * 2)
+        for k_ in range(14):
+            fx_ = (k_ + .5) / 14.0; yy = Y(.02) + (Y(.1) - Y(.02)) * (1 - abs(fx_ - .5) * 2); c = mau[k_ % 6] + (255,)
+            d.polygon([(X(fx_) - X(.025), yy - Y(.005)), (X(fx_) + X(.025), yy - Y(.005)), (X(fx_), yy + Y(.07))], fill=c)
+        for (bx, by, c) in ((.05, .35, 0), (.09, .5, 3), (.04, .62, 5), (.95, .38, 1), (.92, .53, 4), (.96, .64, 2)):
+            cc = mau[c] + (255,); d.line([(X(bx), Y(by + .08)), (X(bx) + X(.01), Y(by + .3))], fill=(200, 200, 200, 255), width=S * 2)
+            d.ellipse([X(bx) - Y(.045), Y(by) - Y(.06), X(bx) + Y(.045), Y(by) + Y(.06)], fill=cc); d.polygon([(X(bx) - Y(.01), Y(by + .06)), (X(bx) + Y(.01), Y(by + .06)), (X(bx), Y(by + .075))], fill=cc)
+            d.ellipse([X(bx) - Y(.025), Y(by) - Y(.04), X(bx) - Y(.01), Y(by) - Y(.015)], fill=(255, 255, 255, 150))
+        for k_ in range(40): cx_, cy_ = X((k_ * 37 % 97) / 97.0), Y(.86 + (k_ * 13 % 14) / 100.0); d.rectangle([cx_, cy_, cx_ + S * 6, cy_ + S * 3], fill=mau[k_ % 6] + (255,))
+        _kv_chu_vua(d, t, 'RSP Lobster', X(.5), Y(.925), X(.5), Y(.08), (255, 255, 255, 255), vien=int(Y(.004)), mau_vien=(190, 24, 93), bong=(S * 3, S * 3, (0, 0, 0, 100)))
+    elif goc == 'kv_radio':
+        nen = 'mo'; R = rect(.4, .2, .46, .5); bo = int(.012 * h)
+        x0, y0, x1, y1 = R[0] * S, R[1] * S, (R[0] + R[2]) * S, (R[1] + R[3]) * S
+        bong = Image.new('RGBA', (W, H), (0, 0, 0, 0)); ImageDraw.Draw(bong).rounded_rectangle([X(.07) + S * 10, Y(.08) + S * 14, X(.93) + S * 10, Y(.93) + S * 14], radius=Y(.06), fill=(0, 0, 0, 160))
+        duoi.alpha_composite(bong.filter(ImageFilter.GaussianBlur(S * 16))); d = ImageDraw.Draw(duoi)
+        d.rounded_rectangle([X(.07), Y(.08), X(.93), Y(.93)], radius=Y(.06), fill=(118, 66, 32, 255), outline=(70, 36, 16, 255), width=int(Y(.008)))
+        for k_ in range(46):      # vân gỗ
+            yy = Y(.1) + k_ * Y(.018); c = (128 + (k_ * 37) % 22, 72 + (k_ * 11) % 14, 36, 255)
+            d.line([(X(.09), yy), (X(.91), yy + Y(.004) * ((k_ % 3) - 1))], fill=c, width=S * 2)
+        d.rounded_rectangle([X(.07), Y(.08), X(.93), Y(.93)], radius=Y(.06), outline=(70, 36, 16, 255), width=int(Y(.008)))
+        d.rounded_rectangle([X(.12), Y(.2), X(.36), Y(.7)], radius=Y(.02), fill=(205, 178, 128, 255), outline=(212, 175, 55, 255), width=S * 3)
+        for k_ in range(9): xx = X(.135) + k_ * X(.0265); d.rounded_rectangle([xx, Y(.22), xx + X(.011), Y(.68)], radius=S * 3, fill=(96, 52, 24, 255))
+        for (kx, kc) in ((.17, (60, 30, 14)), (.31, (60, 30, 14))):
+            r_ = Y(.06); d.ellipse([X(kx) - r_, Y(.8) - r_, X(kx) + r_, Y(.8) + r_], fill=kc + (255,), outline=(212, 175, 55, 255), width=S * 3)
+            d.line([(X(kx), Y(.8)), (X(kx) + r_ * .6, Y(.8) - r_ * .6)], fill=(230, 210, 160, 255), width=S * 3)
+        d.rounded_rectangle([X(.4), Y(.74), X(.86), Y(.82)], radius=Y(.012), fill=(245, 232, 196, 255), outline=(212, 175, 55, 255), width=S * 3)
+        so_ = ('55', '60', '70', '80', '100', '120', '140', '160')
+        for k_, s_ in enumerate(so_):
+            xx = X(.42) + k_ * X(.0595); d.line([(xx, Y(.745)), (xx, Y(.765))], fill=(80, 50, 30, 255), width=S * 2)
+            _kv_chu_vua(d, s_, 'RSP Oswald', xx, Y(.795), X(.04), Y(.022), (80, 50, 30, 255))
+        d.line([(X(.6), Y(.742)), (X(.6), Y(.818))], fill=(220, 38, 38, 255), width=S * 3)
+        d.rounded_rectangle([x0 - Y(.012), y0 - Y(.012), x1 + Y(.012), y1 + Y(.012)], radius=bo * S + Y(.012), fill=(212, 175, 55, 255))
+        d.rounded_rectangle([x0, y0, x1, y1], radius=bo * S, fill=(0, 0, 0, 0))
+        _kv_chu_vua(d, t, 'RSP Lobster', X(.63), Y(.135), X(.4), Y(.075), (245, 215, 120, 255), bong=(S * 3, S * 3, (40, 20, 8, 160)))
+        _kv_chu_vua(d, p, 'RSP Oswald', X(.24), Y(.135), X(.2), Y(.035), (245, 232, 196, 255))
+    elif goc == 'kv_cd':
+        nen = 'mo'; R = rect(.285, .115, .465, .77); bo = 0
+        x0, y0, x1, y1 = R[0] * S, R[1] * S, (R[0] + R[2]) * S, (R[1] + R[3]) * S
+        bong = Image.new('RGBA', (W, H), (0, 0, 0, 0)); ImageDraw.Draw(bong).rectangle([X(.235) + S * 12, Y(.09) + S * 16, X(.765) + S * 12, Y(.91) + S * 16], fill=(0, 0, 0, 160))
+        duoi.alpha_composite(bong.filter(ImageFilter.GaussianBlur(S * 16))); d = ImageDraw.Draw(duoi)
+        d.rectangle([X(.235), Y(.09), X(.765), Y(.91)], fill=(230, 232, 240, 70), outline=(235, 238, 245, 220), width=S * 3)
+        d.rectangle([X(.235), Y(.09), X(.278), Y(.91)], fill=(25, 25, 30, 230))
+        for k_ in range(18): yy = Y(.11) + k_ * Y(.044); d.line([(X(.243), yy), (X(.27), yy)], fill=(90, 90, 100, 255), width=S * 2)
+        d.rectangle([x0, y0, x1, y1], fill=(0, 0, 0, 0))
+        tr = Image.new('RGBA', (W, H), (0, 0, 0, 0)); dt = ImageDraw.Draw(tr)
+        dt.polygon([(x0, y0), (x0 + (x1 - x0) * .55, y0), (x0, y0 + (y1 - y0) * .5)], fill=(255, 255, 255, 34))
+        dt.polygon([(x1, y1), (x1 - (x1 - x0) * .18, y1), (x1, y1 - (y1 - y0) * .14)], fill=(255, 255, 255, 22))
+        dt.rounded_rectangle([x1 - X(.2), y0 + Y(.035), x1 - X(.015), y0 + Y(.155)], radius=Y(.015), fill=(250, 250, 245, 235))
+        _kv_chu_vua(dt, t, 'RSP Playfair', x1 - X(.1075), y0 + Y(.08), X(.17), Y(.045), (25, 25, 30, 255))
+        _kv_chu_vua(dt, p, 'RSP Oswald', x1 - X(.1075), y0 + Y(.127), X(.16), Y(.022), (190, 30, 45, 255))
+        dt.rectangle([X(.235), Y(.09), X(.765), Y(.91)], outline=(255, 255, 255, 120), width=S * 2)
+        tren = tr
+        dia = [(.79, .5, .62, _kv_dia(int(.62 * h), (59, 130, 246)), 2.4, True)]
+    elif goc == 'kv_drive_in':
+        nen = 'den'; R = rect(.2, .12, .6, .5); bo = 0
+        x0, y0, x1, y1 = R[0] * S, R[1] * S, (R[0] + R[2]) * S, (R[1] + R[3]) * S
+        for k_ in range(24): c = (8 + k_, 10 + k_, 32 + k_ * 2, 255); d.rectangle([0, Y(k_ / 24 * .8), W, Y((k_ + 1) / 24 * .8)], fill=c)
+        import random as _rd; _g = _rd.Random(7)
+        for k_ in range(110): sx, sy = X(_g.random()), Y(_g.random() * .62); rr = S * _g.choice((1, 1, 2, 3)); d.ellipse([sx - rr, sy - rr, sx + rr, sy + rr], fill=(255, 255, 230, _g.randint(110, 240)))
+        d.ellipse([X(.86) - Y(.07), Y(.1) - Y(.07), X(.86) + Y(.07), Y(.1) + Y(.07)], fill=(250, 240, 200, 255))
+        sang = Image.new('RGBA', (W, H), (0, 0, 0, 0)); ImageDraw.Draw(sang).polygon([(X(.5) - X(.02), Y(.98)), (x0, y0), (x1, y0), (X(.5) + X(.02), Y(.98))], fill=(200, 210, 255, 26))
+        duoi.alpha_composite(sang.filter(ImageFilter.GaussianBlur(Y(.02)))); d = ImageDraw.Draw(duoi)
+        d.rectangle([X(.19), Y(.11), X(.81), Y(.63)], fill=(235, 235, 235, 255))
+        for e in (.3, .7): d.rectangle([X(e) - X(.006), Y(.63), X(e) + X(.006), Y(.8)], fill=(60, 60, 66, 255))
+        d.rectangle([0, Y(.76), W, H], fill=(18, 20, 26, 255))
+        for (cx_, cw_) in ((.12, .17), (.36, .18), (.62, .17), (.87, .18)):      # bóng xe hơi đời cũ
+            bx0, bx1 = X(cx_ - cw_ / 2), X(cx_ + cw_ / 2)
+            d.rounded_rectangle([bx0, Y(.84), bx1, Y(.95)], radius=Y(.03), fill=(4, 4, 8, 255))
+            d.rounded_rectangle([bx0 + (bx1 - bx0) * .22, Y(.78), bx1 - (bx1 - bx0) * .25, Y(.86)], radius=Y(.03), fill=(4, 4, 8, 255))
+            for e in (.2, .8): d.ellipse([bx0 + (bx1 - bx0) * e - Y(.028), Y(.92), bx0 + (bx1 - bx0) * e + Y(.028), Y(.976)], fill=(2, 2, 4, 255))
+        d.rectangle([x0, y0, x1, y1], fill=(0, 0, 0, 0))
+        _kv_chu_vua(d, t, 'RSP Lobster', X(.5), Y(.695), X(.42), Y(.06), (255, 120, 170, 255), vien=int(Y(.003)), mau_vien=(255, 230, 240), bong=(0, 0, (255, 60, 140, 120)))
+        _kv_chu_vua(d, p, 'RSP Oswald', X(.14), Y(.7), X(.2), Y(.03), (250, 204, 21, 255))
+    elif goc == 'kv_ngam':
+        nen = 'den'; R = rect(.13, .1, .74, .8); bo = int(.03 * h); fg_loc = 'eq=saturation=0.9:contrast=1.04'
+        x0, y0, x1, y1 = R[0] * S, R[1] * S, (R[0] + R[2]) * S, (R[1] + R[3]) * S
+        d.rectangle([0, 0, W, H], fill=(10, 10, 12, 255))
+        d.rounded_rectangle([x0, y0, x1, y1], radius=bo * S, fill=(0, 0, 0, 0))
+        tr = Image.new('RGBA', (W, H), (0, 0, 0, 0)); dt = ImageDraw.Draw(tr); tr_c = (255, 255, 255, 220); lw = S * 3; g = Y(.06)
+        for (cx_, cy_, ex, ey) in ((x0 + Y(.04), y0 + Y(.04), 1, 1), (x1 - Y(.04), y0 + Y(.04), -1, 1), (x0 + Y(.04), y1 - Y(.04), 1, -1), (x1 - Y(.04), y1 - Y(.04), -1, -1)):
+            dt.line([(cx_, cy_), (cx_ + ex * g, cy_)], fill=tr_c, width=lw); dt.line([(cx_, cy_), (cx_, cy_ + ey * g)], fill=tr_c, width=lw)
+        cx_, cy_ = (x0 + x1) / 2, (y0 + y1) / 2; r_ = Y(.07)
+        dt.ellipse([cx_ - r_, cy_ - r_, cx_ + r_, cy_ + r_], outline=(255, 255, 255, 150), width=S * 2)
+        dt.line([(cx_ - r_ * .35, cy_), (cx_ + r_ * .35, cy_)], fill=(255, 255, 255, 150), width=S * 2); dt.line([(cx_, cy_ - r_ * .35), (cx_, cy_ + r_ * .35)], fill=(255, 255, 255, 150), width=S * 2)
+        dt.ellipse([x0 + Y(.06), y0 + Y(.065), x0 + Y(.085), y0 + Y(.09)], fill=(239, 68, 68, 255))
+        _kv_chu_vua(dt, 'REC', 'RSP Oswald', x0 + Y(.095), y0 + Y(.078), X(.06), Y(.032), (255, 255, 255, 235), 'lm')
+        _kv_chu_vua(dt, t, 'RSP Oswald', x1 - Y(.06), y0 + Y(.078), X(.4), Y(.032), (255, 255, 255, 235), 'rm')
+        _kv_chu_vua(dt, p, 'RSP Roboto Mono', x0 + Y(.06), y1 - Y(.075), X(.4), Y(.026), (255, 255, 255, 220), 'lm')
+        for k_ in range(5): bx = x1 - Y(.06) - k_ * Y(.022); dt.rectangle([bx - Y(.014), y1 - Y(.09), bx, y1 - Y(.06)], fill=(255, 255, 255, 220 if k_ < 4 else 70))
+        tren = tr
+        so = {'font': 'RSP Roboto Mono', 'cao': .032, 'x': .458, 'y': R[1] / h + R[3] / h - .075, 'neo': 'l', 'kieu': 'hms', 'mau': (255, 255, 255)}
+    elif goc == 'kv_buu_thiep':
+        nen = 'mo'; R = rect(.13, .16, .43, .68); bo = 0
+        x0, y0, x1, y1 = R[0] * S, R[1] * S, (R[0] + R[2]) * S, (R[1] + R[3]) * S
+        bong = Image.new('RGBA', (W, H), (0, 0, 0, 0)); ImageDraw.Draw(bong).rectangle([X(.1) + S * 10, Y(.1) + S * 14, X(.9) + S * 10, Y(.9) + S * 14], fill=(0, 0, 0, 150))
+        duoi.alpha_composite(bong.filter(ImageFilter.GaussianBlur(S * 14))); d = ImageDraw.Draw(duoi)
+        d.rectangle([X(.1), Y(.1), X(.9), Y(.9)], fill=(246, 238, 220, 255))
+        for k_ in range(0, 40):      # viền thư hàng không xanh đỏ
+            c = (200, 40, 50, 255) if k_ % 2 == 0 else (40, 80, 170, 255); xa = X(.1) + k_ * X(.02)
+            d.polygon([(xa, Y(.1)), (xa + X(.012), Y(.1)), (xa + X(.022), Y(.115)), (xa + X(.01), Y(.115))], fill=c)
+            d.polygon([(xa, Y(.885)), (xa + X(.012), Y(.885)), (xa + X(.022), Y(.9)), (xa + X(.01), Y(.9))], fill=c)
+        d.rectangle([x0 - Y(.01), y0 - Y(.01), x1 + Y(.01), y1 + Y(.01)], fill=(255, 255, 255, 255)); d.rectangle([x0, y0, x1, y1], fill=(0, 0, 0, 0))
+        d.line([(X(.6), Y(.18)), (X(.6), Y(.82))], fill=(170, 150, 120, 255), width=S * 2)
+        sx0, sy0 = X(.76), Y(.17); d.rectangle([sx0, sy0, sx0 + X(.1), sy0 + Y(.2)], fill=(250, 250, 250, 255), outline=(200, 40, 50, 255), width=S * 3)
+        d.rectangle([sx0 + X(.01), sy0 + Y(.02), sx0 + X(.09), sy0 + Y(.18)], fill=(250, 210, 120, 255))
+        _kv_icon(d, 'not', sx0 + X(.05), sy0 + Y(.1), Y(.08), (120, 40, 30, 255))
+        for k_ in range(3): d.arc([X(.7) - Y(.07), Y(.2) + k_ * Y(.02) - Y(.05), X(.7) + Y(.07), Y(.2) + k_ * Y(.02) + Y(.05)], 200, 340, fill=(60, 60, 70, 200), width=S * 2)
+        for k_ in range(4): yy = Y(.6) + k_ * Y(.07); d.line([(X(.63), yy), (X(.87), yy)], fill=(170, 150, 120, 255), width=S * 2)
+        _kv_chu_vua(d, t, 'RSP Lobster', X(.745), Y(.47), X(.26), Y(.09), (40, 60, 130, 255))
+        _kv_chu_vua(d, p, 'RSP Sriracha', X(.745), Y(.565), X(.24), Y(.04), (120, 60, 40, 255))
+    elif goc == 'kv_marquee':
+        nen = 'mo'; R = rect(.17, .2, .66, .6); bo = 0
+        x0, y0, x1, y1 = R[0] * S, R[1] * S, (R[0] + R[2]) * S, (R[1] + R[3]) * S
+        bong = Image.new('RGBA', (W, H), (0, 0, 0, 0)); ImageDraw.Draw(bong).rectangle([X(.12) + S * 10, Y(.05) + S * 14, X(.88) + S * 10, Y(.9) + S * 14], fill=(0, 0, 0, 150))
+        duoi.alpha_composite(bong.filter(ImageFilter.GaussianBlur(S * 14))); d = ImageDraw.Draw(duoi)
+        d.rounded_rectangle([X(.12), Y(.05), X(.88), Y(.9)], radius=Y(.03), fill=(150, 18, 30, 255), outline=(240, 196, 80, 255), width=int(Y(.008)))
+        d.rounded_rectangle([X(.3), Y(.065), X(.7), Y(.175)], radius=Y(.02), fill=(30, 10, 12, 255), outline=(240, 196, 80, 255), width=S * 3)
+        _kv_chu_vua(d, t, 'RSP Oswald', X(.5), Y(.12), X(.37), Y(.065), (255, 226, 140, 255))
+        d.rectangle([x0, y0, x1, y1], fill=(0, 0, 0, 0))
+        _kv_chu_vua(d, p, 'RSP Oswald', X(.5), Y(.855), X(.5), Y(.035), (255, 226, 140, 255))
+        nhay = []; m_ = 0
+        for k_ in range(13): nhay.append((.155 + k_ * (.69 / 12), .19, 'bong_den', (k_ % 2) * .5)); nhay.append((.155 + k_ * (.69 / 12), .815, 'bong_den', ((k_ + 1) % 2) * .5))
+        for k_ in range(1, 8): nhay.append((.145, .19 + k_ * (.625 / 8), 'bong_den', (k_ % 2) * .5)); nhay.append((.855, .19 + k_ * (.625 / 8), 'bong_den', ((k_ + 1) % 2) * .5))
+        for (bx, by, *_r) in nhay: d.ellipse([X(bx) - Y(.012), Y(by) - Y(.012), X(bx) + Y(.012), Y(by) + Y(.012)], fill=(255, 236, 170, 255))
+    elif goc == 'kv_mac':
+        nen = 'mo'; R = rect(.33, .13, .34, .45); bo = int(.012 * h)
+        x0, y0, x1, y1 = R[0] * S, R[1] * S, (R[0] + R[2]) * S, (R[1] + R[3]) * S
+        bong = Image.new('RGBA', (W, H), (0, 0, 0, 0)); ImageDraw.Draw(bong).rounded_rectangle([X(.28) + S * 10, Y(.05) + S * 14, X(.72) + S * 10, Y(.96) + S * 14], radius=Y(.04), fill=(0, 0, 0, 150))
+        duoi.alpha_composite(bong.filter(ImageFilter.GaussianBlur(S * 14))); d = ImageDraw.Draw(duoi)
+        be = (222, 214, 192, 255)
+        d.rounded_rectangle([X(.28), Y(.05), X(.72), Y(.86)], radius=Y(.04), fill=be, outline=(180, 170, 150, 255), width=S * 3)
+        d.rectangle([X(.3), Y(.86), X(.7), Y(.96)], fill=(205, 196, 172, 255), outline=(180, 170, 150, 255), width=S * 2)
+        d.rounded_rectangle([x0 - Y(.025), y0 - Y(.025), x1 + Y(.025), y1 + Y(.025)], radius=bo * S + Y(.02), fill=(150, 145, 130, 255))
+        d.rounded_rectangle([x0, y0, x1, y1], radius=bo * S, fill=(0, 0, 0, 0))
+        d.rounded_rectangle([X(.5), Y(.74), X(.66), Y(.76)], radius=S * 3, fill=(60, 58, 54, 255))
+        for k_ in range(6): d.line([(X(.33), Y(.79) + k_ * Y(.012)), (X(.42), Y(.79) + k_ * Y(.012))], fill=(190, 182, 160, 255), width=S * 2)
+        for k_, c in enumerate(((97, 187, 70), (253, 184, 39), (245, 130, 31), (224, 58, 62), (150, 61, 151), (0, 157, 220))):
+            d.rectangle([X(.335), Y(.66) + k_ * Y(.009), X(.352), Y(.66) + (k_ + 1) * Y(.009)], fill=c + (255,))
+        _kv_chu_vua(d, t, 'RSP Garamond', X(.5), Y(.64), X(.26), Y(.045), (80, 76, 68, 255))
+        _kv_chu_vua(d, p, 'RSP Oswald', X(.5), Y(.91), X(.3), Y(.03), (110, 104, 92, 255))
+    elif goc == 'kv_ban_nhac':
+        nen = 'mo'; R = rect(.22, .24, .56, .5); bo = 0
+        x0, y0, x1, y1 = R[0] * S, R[1] * S, (R[0] + R[2]) * S, (R[1] + R[3]) * S
+        bong = Image.new('RGBA', (W, H), (0, 0, 0, 0)); ImageDraw.Draw(bong).rectangle([X(.15) + S * 10, Y(.04) + S * 14, X(.85) + S * 10, Y(.96) + S * 14], fill=(0, 0, 0, 150))
+        duoi.alpha_composite(bong.filter(ImageFilter.GaussianBlur(S * 14))); d = ImageDraw.Draw(duoi)
+        d.rectangle([X(.15), Y(.04), X(.85), Y(.96)], fill=(244, 236, 214, 255))
+        mau_m = (60, 48, 40, 255)
+        def khuong(yy):
+            for k_ in range(5): d.line([(X(.19), yy + k_ * Y(.012)), (X(.81), yy + k_ * Y(.012))], fill=mau_m, width=S)
+        for yy in (Y(.17), Y(.79), Y(.88)): khuong(yy)
+        for k_ in range(14):      # nốt nhạc
+            for (yy, lech) in ((Y(.17), 0), (Y(.79), 3), (Y(.88), 6)):
+                nx, ny = X(.24) + k_ * X(.042), yy + ((k_ * 5 + lech) % 7) * Y(.006); rr = Y(.008)
+                d.ellipse([nx - rr * 1.3, ny - rr, nx + rr * 1.3, ny + rr], fill=mau_m); d.line([(nx + rr * 1.2, ny), (nx + rr * 1.2, ny - Y(.04))], fill=mau_m, width=S * 2)
+        d.rectangle([x0 - Y(.008), y0 - Y(.008), x1 + Y(.008), y1 + Y(.008)], fill=(60, 48, 40, 255)); d.rectangle([x0, y0, x1, y1], fill=(0, 0, 0, 0))
+        _kv_chu_vua(d, t, 'RSP Playfair', X(.5), Y(.085), X(.6), Y(.055), (40, 30, 24, 255))
+        _kv_chu_vua(d, p, 'RSP Cormorant', X(.81), Y(.945), X(.25), Y(.026), (90, 70, 56, 255), 'rm')
+    elif goc == 'kv_phim_cam':
+        nen = 'den'; R = rect(.16, .14, .68, .66); bo = 0; fg_loc = 'hue=s=0,eq=contrast=1.12:brightness=0.02'
+        x0, y0, x1, y1 = R[0] * S, R[1] * S, (R[0] + R[2]) * S, (R[1] + R[3]) * S
+        d.rectangle([0, 0, W, H], fill=(14, 13, 12, 255)); vang_ = (214, 196, 150, 255)
+        d.rectangle([x0 - Y(.03), y0 - Y(.03), x1 + Y(.03), y1 + Y(.03)], outline=vang_, width=S * 3)
+        d.rectangle([x0 - Y(.018), y0 - Y(.018), x1 + Y(.018), y1 + Y(.018)], outline=vang_, width=S * 2)
+        for (cx_, cy_) in ((x0 - Y(.03), y0 - Y(.03)), (x1 + Y(.03), y0 - Y(.03)), (x0 - Y(.03), y1 + Y(.03)), (x1 + Y(.03), y1 + Y(.03))):
+            r_ = Y(.03); d.polygon([(cx_, cy_ - r_), (cx_ + r_, cy_), (cx_, cy_ + r_), (cx_ - r_, cy_)], fill=vang_)
+        for e in (-1, 1):      # hoa văn art deco hai bên
+            cx_ = X(.5) + e * X(.2)
+            for k_ in range(4): d.line([(X(.5) + e * X(.16), Y(.052) + k_ * Y(.012)), (X(.5) + e * X(.32), Y(.052) + k_ * Y(.012))], fill=vang_, width=S * 2)
+        _kv_chu_vua(d, t, 'RSP Playfair', X(.5), Y(.07), X(.28), Y(.05), vang_)
+        _kv_chu_vua(d, p, 'RSP Cormorant', X(.5), Y(.895), X(.5), Y(.04), vang_)
+        d.rectangle([x0, y0, x1, y1], fill=(0, 0, 0, 0))
+        tr = Image.new('RGBA', (W, H), (0, 0, 0, 0)); dt = ImageDraw.Draw(tr)
+        for k_ in range(7): xx = x0 + (x1 - x0) * ((k_ * 37 % 100) / 100.0); dt.line([(xx, y0), (xx + S * (k_ % 3 - 1) * 4, y1)], fill=(255, 255, 255, 28 + (k_ % 3) * 10), width=S)
+        for k_ in range(60): sx, sy = x0 + (x1 - x0) * ((k_ * 61 % 97) / 97.0), y0 + (y1 - y0) * ((k_ * 23 % 89) / 89.0); dt.ellipse([sx, sy, sx + S * 2, sy + S * 2], fill=(255, 255, 255, 40))
+        tren = tr
+    elif goc == 'kv_cua_mua':
+        nen = 'mo'; R = rect(.24, .12, .52, .72); bo = 0; toi = -.12
+        x0, y0, x1, y1 = R[0] * S, R[1] * S, (R[0] + R[2]) * S, (R[1] + R[3]) * S
+        bong = Image.new('RGBA', (W, H), (0, 0, 0, 0)); ImageDraw.Draw(bong).rectangle([x0 - Y(.05) + S * 10, y0 - Y(.05) + S * 14, x1 + Y(.05) + S * 10, y1 + Y(.08) + S * 14], fill=(0, 0, 0, 160))
+        duoi.alpha_composite(bong.filter(ImageFilter.GaussianBlur(S * 14))); d = ImageDraw.Draw(duoi)
+        go_ = (236, 232, 222, 255)
+        d.rectangle([x0 - Y(.04), y0 - Y(.04), x1 + Y(.04), y1 + Y(.04)], fill=go_, outline=(190, 184, 170, 255), width=S * 2)
+        d.rectangle([x0 - Y(.07), y1 + Y(.04), x1 + Y(.07), y1 + Y(.075)], fill=(220, 214, 200, 255))
+        d.rectangle([x0, y0, x1, y1], fill=(0, 0, 0, 0))
+        mx, my = (x0 + x1) / 2, (y0 + y1) / 2; lw = int(Y(.016))
+        d.rectangle([mx - lw / 2, y0, mx + lw / 2, y1], fill=go_); d.rectangle([x0, my - lw / 2, x1, my + lw / 2], fill=go_)
+        for (px_, c) in ((.1, (198, 40, 40)), (.18, (120, 160, 70))):      # chậu cây trên bậu cửa
+            cx_ = x0 + (x1 - x0) * px_; d.polygon([(cx_ - Y(.04), y1 + Y(.04)), (cx_ + Y(.04), y1 + Y(.04)), (cx_ + Y(.03), y1 - Y(.02)), (cx_ - Y(.03), y1 - Y(.02))], fill=(180, 90, 50, 255))
+            for k_ in range(5): d.ellipse([cx_ - Y(.05) + k_ * Y(.022), y1 - Y(.08) - (k_ % 2) * Y(.02), cx_ - Y(.02) + k_ * Y(.022), y1 - Y(.03)], fill=c + (255,))
+        tr = Image.new('RGBA', (W, H), (0, 0, 0, 0)); dt = ImageDraw.Draw(tr)
+        for k_ in range(70):      # giọt mưa trên kính
+            gx, gy = x0 + (x1 - x0) * ((k_ * 41 % 101) / 101.0), y0 + (y1 - y0) * ((k_ * 67 % 103) / 103.0); rr = S * (2 + k_ % 4)
+            dt.ellipse([gx - rr, gy - rr * 1.3, gx + rr, gy + rr], fill=(230, 240, 255, 70)); dt.ellipse([gx - rr * .4, gy - rr * .9, gx, gy - rr * .4], fill=(255, 255, 255, 120))
+            if k_ % 5 == 0: dt.line([(gx, gy + rr), (gx + S * 2, gy + rr + Y(.05))], fill=(230, 240, 255, 60), width=S * 2)
+        tren = tr
+        _kv_chu_vua(d, t, 'RSP Lobster', X(.5), Y(.935), X(.5), Y(.06), (255, 255, 255, 255), bong=(S * 3, S * 3, (0, 0, 0, 140)))
+    else:
+        return None
+    duoi = duoi.resize((w, h), Image.LANCZOS); tren = tren.resize((w, h), Image.LANCZOS) if tren is not None else None
+    if nut: nut = (nut[0], nut[1], nut[2], nut[3].resize((max(2, nut[3].width // S), max(2, nut[3].height // S)), Image.LANCZOS))
+    anh_nhay = []
+    for (cx, cy, kieu, pha) in nhay:
+        mau_, kt = {'den_long': ((255, 190, 70), .14), 'sao_noel': ((255, 250, 210), .05), 'bong_den': ((255, 240, 170), .03)}.get(kieu, ((255, 255, 255), .04))
+        n_ = max(6, int(kt * h)) // 2 * 2; g_ = Image.new('RGBA', (n_ * 2, n_ * 2), (0, 0, 0, 0)); dg = ImageDraw.Draw(g_)
+        for k_ in range(10, 0, -1): rr = n_ * k_ / 10; dg.ellipse([n_ - rr, n_ - rr, n_ + rr, n_ + rr], fill=mau_ + (int(255 * (1 - k_ / 10.0) ** 1.6),))
+        anh_nhay.append((cx, cy, g_.resize((n_, n_), Image.LANCZOS), pha))
+    return {'rect': R, 'bo': bo, 'nen': nen, 'duoi': duoi, 'tren': tren, 'dia': dia, 'so': so, 'nut': nut, 'nhay': anh_nhay, 'fg_loc': fg_loc, 'toi': toi, 'mat_kieu': mat_kieu}
+
+KV_PHIEN = 7
+def _kv_file(ma, w, h):
+    """Ghi các lớp khung ra file PNG (có bộ nhớ đệm). Trả về dict đường dẫn."""
+    from PIL import Image, ImageDraw
+    kho = os.path.abspath(os.path.join(HIEU_UNG_DIR, 'khung_video')); os.makedirs(kho, exist_ok=True)
+    k = hashlib.md5(f"{ma}|{w}|{h}|{KV_PHIEN}".encode('utf-8')).hexdigest()[:14]
+    tt = os.path.join(kho, k + '.json')
+    if os.path.exists(tt):
+        try:
+            o = json.load(open(tt, encoding='utf-8'))
+            if all(os.path.exists(f) for f in o['files']): return o
+        except Exception: pass
+    sp = kv_ve(ma, w, h)
+    if not sp: return None
+    o = {'rect': sp['rect'], 'bo': sp['bo'], 'nen': sp['nen'], 'fg_loc': sp.get('fg_loc') or '', 'toi': sp.get('toi', -.06), 'files': []}
+    def luu(im, ten):
+        f = os.path.join(kho, f"{k}_{ten}.png"); im.save(f); o['files'].append(f); return f
+    o['duoi'] = luu(sp['duoi'], 'duoi')
+    o['tren'] = luu(sp['tren'], 'tren') if sp['tren'] is not None else ''
+    if sp.get('mat_kieu') == 'vom':      # cửa sổ vòm: nửa trên tròn
+        rw, rh = sp['rect'][2], sp['rect'][3]; m = Image.new('L', (rw * 2, rh * 2), 0); dm = ImageDraw.Draw(m)
+        dm.rectangle([0, rw, rw * 2 - 1, rh * 2 - 1], fill=255); dm.ellipse([0, 0, rw * 2 - 1, rw * 2 - 1], fill=255)
+        o['mat'] = luu(m.resize((rw, rh), Image.LANCZOS), 'mat')
+    elif sp['bo'] > 0:
+        rw, rh = sp['rect'][2], sp['rect'][3]; m = Image.new('L', (rw * 2, rh * 2), 0); ImageDraw.Draw(m).rounded_rectangle([0, 0, rw * 2 - 1, rh * 2 - 1], radius=sp['bo'] * 2, fill=255)
+        o['mat'] = luu(m.resize((rw, rh), Image.LANCZOS), 'mat')
+    else: o['mat'] = ''
+    if o['nen'] == 'den' and o['mat']:      # tấm che góc màu đen gộp sẵn vào lớp viền -> lúc dựng khỏi phải cắt góc video
+        x_, y_, rw_, rh_ = sp['rect']; che = Image.new('RGBA', (w, h), (0, 0, 0, 255))
+        with Image.open(o['mat']) as mm: che.paste(Image.new('RGBA', (rw_, rh_), (0, 0, 0, 0)), (x_, y_), mm.convert('L'))
+        che.alpha_composite(sp['duoi'].convert('RGBA')); o['duoi_den'] = luu(che, 'duoi_den')
+    o['dia'] = [[cx, cy, dk, luu(im, f'dia{q}'), ck, sau] for q, (cx, cy, dk, im, ck, sau) in enumerate(sp['dia'])]
+    o['nhay'] = [[cx, cy, luu(im, f'nh{q}'), pha] for q, (cx, cy, im, pha) in enumerate(sp.get('nhay') or [])]
+    if sp['nut']: o['nut'] = [sp['nut'][0], sp['nut'][1], sp['nut'][2], luu(sp['nut'][3], 'nut')]
+    else: o['nut'] = None
+    if sp['so']:
+        s = sp['so']; co = max(8, int(s['cao'] * h)); f = _kv_font(s['font'], co)
+        dw = int(max(f.getlength(c) for c in '0123456789') + 2) // 2 * 2; dh = int(co * 1.25) // 2 * 2
+        at = Image.new('RGBA', (dw * 10, dh), (0, 0, 0, 0)); da = ImageDraw.Draw(at)
+        for q in range(10): da.text((q * dw + dw / 2 + 1, dh / 2 + 1), str(q), font=f, fill=(0, 0, 0, 120), anchor='mm'); da.text((q * dw + dw / 2, dh / 2), str(q), font=f, fill=tuple(s['mau']) + (255,), anchor='mm')
+        cw = int(f.getlength(':') + 2) // 2 * 2; ca = Image.new('RGBA', (cw, dh), (0, 0, 0, 0)); ImageDraw.Draw(ca).text((cw / 2, dh / 2), ':', font=f, fill=tuple(s['mau']) + (255,), anchor='mm')
+        at2 = Image.new('RGBA', (dw * 10 + cw, dh), (0, 0, 0, 0)); at2.paste(at, (0, 0)); at2.paste(ca, (dw * 10, 0))
+        o['so'] = {**s, 'dw': dw, 'dh': dh, 'cw': cw, 'atlas': luu(at2, 'so'), 'hai_cham': luu(ca, 'hc'), 'hc_x': dw * 10}
+    else: o['so'] = None
+    json.dump(o, open(tt, 'w', encoding='utf-8'))
+    return o
+
+def _loc_khung_video(ma, lb, idx, w, h, fps, D, q, bo_gio=False):
+    """Bộ lọc ffmpeg cho 1 khung video. Trả về (dòng lọc, input thêm, nhãn ra)."""
+    o = _kv_file(ma, w, h)
+    if not o: return [], [], lb
+    dong, inp = [], []
+    def vao(f, ar=None): inp.append((f, ar or ["-loop", "1"])); return idx + len(inp) - 1
+    x, y, rw, rh = o['rect']; z = f"kv{q}"
+    if o['nen'] == 'mo': nen = f"[{z}a]scale={max(16, w // 10 // 2 * 2)}:{max(16, h // 10 // 2 * 2)}:flags=bilinear,boxblur=3:2,eq=brightness={o.get('toi', -.06):.3f}:saturation=0.85,scale={w}:{h}:flags=bilinear[{z}n]"
+    else: nen = f"[{z}a]drawbox=x=0:y=0:w=iw:h=ih:color=black:t=fill[{z}n]"
+    fl = (',' + o['fg_loc']) if o.get('fg_loc') else ''
+    nhanh = o['nen'] == 'den' and not any(d_[5] for d_ in o['dia']) and (not o['mat'] or o.get('duoi_den'))
+    if nhanh:
+        n = [0]; cur = f"{z}c0"
+        dong.append(f"[{lb}]scale={rw}:{rh}:force_original_aspect_ratio=increase:flags=bicubic,crop={rw}:{rh}{fl},pad={w}:{h}:{x}:{y}:black[{cur}]")
+        def chong(nhan_vao, vi_tri, them=''):
+            n[0] += 1; ra = f"{z}c{n[0]}"; dong.append(f"[{cur}][{nhan_vao}]overlay={vi_tri}:shortest=1{them}[{ra}]"); return ra
+        di = vao(o.get('duoi_den') or o['duoi'], ["-loop", "1", "-framerate", "1"]); cur = chong(f"{di}:v", "0:0")
+        for k_, (cx, cy, dk, f, ck, s_) in enumerate(o['dia']):
+            ii = vao(f); ck_ = _chu_ky(D, ck)
+            dong.append(f"[{ii}:v]format=rgba,rotate=a=2*PI*t/{ck_:.4f}:c=none:ow=iw:oh=ih[{z}d{k_}]")
+            cur = chong(f"{z}d{k_}", f"{int(cx * w - dk * h / 2)}:{int(cy * h - dk * h / 2)}")
+        return _kv_xong(o, dong, inp, cur, idx, w, h, fps, D, z, bo_gio, vao, chong)
+    dong.append(f"[{lb}]split[{z}a][{z}b];" + nen)
+    if o['mat']:
+        mi = vao(o['mat'], ["-loop", "1", "-framerate", "1"])
+        dong.append(f"[{z}b]scale={rw}:{rh}:force_original_aspect_ratio=increase:flags=bicubic,crop={rw}:{rh}{fl},format=yuva420p[{z}f0];[{mi}:v]format=gray,scale={rw}:{rh}[{z}m];[{z}f0][{z}m]alphamerge[{z}f]")
+    else:
+        dong.append(f"[{z}b]scale={rw}:{rh}:force_original_aspect_ratio=increase:flags=bicubic,crop={rw}:{rh}{fl}[{z}f]")
+    n = [0]; cur = f"{z}n"
+    def chong(nhan_vao, vi_tri, them=''):
+        n[0] += 1; ra = f"{z}c{n[0]}"; dong.append(f"[{cur}][{nhan_vao}]overlay={vi_tri}:shortest=1{them}[{ra}]"); return ra
+    def dia(sau):
+        c = cur
+        for k_, (cx, cy, dk, f, ck, s_) in enumerate(o['dia']):
+            if bool(s_) != sau: continue
+            ii = vao(f); ck_ = _chu_ky(D, ck)
+            dong.append(f"[{ii}:v]format=rgba,rotate=a=2*PI*t/{ck_:.4f}:c=none:ow=iw:oh=ih[{z}d{k_}]")
+            n[0] += 1; ra = f"{z}c{n[0]}"; dong.append(f"[{c}][{z}d{k_}]overlay={int(cx * w - dk * h / 2)}:{int(cy * h - dk * h / 2)}:shortest=1[{ra}]"); c = ra
+        return c
+    cur = dia(True)
+    cur = chong(f"{z}f", f"{x}:{y}")
+    di = vao(o['duoi'], ["-loop", "1", "-framerate", "1"]); cur = chong(f"{di}:v", "0:0")
+    cur = dia(False)
+    return _kv_xong(o, dong, inp, cur, idx, w, h, fps, D, z, bo_gio, vao, chong)
+
+def _kv_xong(o, dong, inp, cur, idx, w, h, fps, D, z, bo_gio, vao, _chong=None):
+    """Phần chung cuối khung: lớp trên, đèn nhấp nháy, đồng hồ / nút trượt."""
+    n = [0]
+    def chong(nhan_vao, vi_tri, them=''):
+        nonlocal cur
+        n[0] += 1; ra = f"{z}x{n[0]}"; dong.append(f"[{cur}][{nhan_vao}]overlay={vi_tri}:shortest=1{them}[{ra}]"); cur = ra; return ra
+    if o['tren']: ti = vao(o['tren'], ["-loop", "1", "-framerate", "1"]); cur = chong(f"{ti}:v", "0:0")
+    for (cx, cy, f, pha) in (o.get('nhay') or []):
+        ni_ = vao(f, ["-loop", "1", "-framerate", "1"]); cur = chong(f"{ni_}:v", f"x={cx * w:.1f}-overlay_w/2:y={cy * h:.1f}-overlay_h/2", f":enable='lt(mod(t+{pha:.2f},1),0.55)'")
+    if not bo_gio:
+        d_, i_, cur = _kv_gio_loc(o, cur, idx + len(inp), w, h, fps, 't', f"{max(1.0, D):.3f}", z)
+        dong += d_; inp += i_
+    dong.append(f"[{cur}]format=yuv420p[{z}r]")
+    return [";".join(dong)], inp, f"{z}r"
+
+def kv_co_gio(ma, w, h):
+    """Khung này có đồng hồ chạy giây hoặc thanh tiến trình không."""
+    try:
+        o = _kv_file(ma, w, h); return bool(o and (o.get('nut') or o.get('so')))
+    except Exception: return False
+
+def kv_bieu_thuc_bai(ds_bai):
+    """ds_bai = [(giây bắt đầu, độ dài)...] -> (giây đã chạy trong bài hiện tại, độ dài bài hiện tại) dạng biểu thức ffmpeg."""
+    if not ds_bai: return 't', '1'
+    m0, d0 = ds_bai[0]; bd, dd = [f"{m0:.3f}"], [f"{max(1.0, d0):.3f}"]
+    for (m_t, d_t), (m_s, d_s) in zip(ds_bai, ds_bai[1:]):
+        bd.append(f"{m_s - m_t:.3f}*gte(t,{m_s:.3f})"); dd.append(f"{max(1.0, d_s) - max(1.0, d_t):.3f}*gte(t,{m_s:.3f})")
+    return f"max(0,t-({'+'.join(bd)}))", f"({'+'.join(dd)})"
+
+def _kv_gio_loc(o, lb, idx, w, h, fps, E, DD, z, ar=None, bat=''):
+    """Đồng hồ chạy giây + nút trượt của khung. E = số giây đã chạy, DD = độ dài để nút trượt hết thanh."""
+    dong, inp = [], []
+    def vao(f, tinh=False): inp.append((f, ["-loop", "1", "-framerate", "1"] if tinh else list(ar or ["-loop", "1"]))); return idx + len(inp) - 1
+    n = [0]; cur = [lb]
+    def chong(nhan_vao, vi_tri):
+        n[0] += 1; ra = f"{z}g{n[0]}"; dong.append(f"[{cur[0]}][{nhan_vao}]overlay={vi_tri}:shortest=1" + (f":enable='{bat}'" if bat else '') + f"[{ra}]"); cur[0] = ra
+    if o.get('nut'):
+        x0, x1, yy, f = o['nut']; ni = vao(f, True)
+        chong(f"{ni}:v", f"x='{x0 * w:.1f}+({(x1 - x0) * w:.1f}-overlay_w)*min(1,({E})/{DD})':y='{yy * h:.1f}-overlay_h/2'")
+    s = o.get('so')
+    if s:
+        F = max(1, int(round(fps)))
+        T_ = f"({E})"
+        so_vt = [('h10', f'floor({T_}/36000)'), ('h1', f'mod(floor({T_}/3600),10)'), (':', ''), ('m10', f'mod(floor({T_}/600),6)'), ('m1', f'mod(floor({T_}/60),10)'), (':', ''), ('s10', f'mod(floor({T_}/10),6)'), ('s1', f'mod(floor({T_}),10)')]
+        if s['kieu'] == 'hmsf': so_vt += [(':', ''), ('f10', f'floor(mod(floor({T_}*{F}),{F})/10)'), ('f1', f'mod(mod(floor({T_}*{F}),{F}),10)')]
+        so_chu = sum(1 for a, _ in so_vt if a != ':'); so_hc = len(so_vt) - so_chu
+        dai = so_chu * s['dw'] + so_hc * s['cw']; xx = s['x'] * w - (dai if s['neo'] == 'r' else 0); yy = s['y'] * h - s['dh'] / 2
+        if s.get('hc_x') is not None:      # 1 dải số: cắt từng ô từ cùng 1 ảnh, xếp ngang, chồng 1 lần
+            ai = vao(s['atlas']); dong.append(f"[{ai}:v]split={len(so_vt)}" + ''.join(f"[{z}s{k_}]" for k_ in range(len(so_vt))))
+            for k_, (ten, bt) in enumerate(so_vt):
+                if ten == ':': dong.append(f"[{z}s{k_}]crop=w={s['cw']}:h={s['dh']}:x={s['hc_x']}:y=0[{z}k{k_}]")
+                else: dong.append(f"[{z}s{k_}]crop=w={s['dw']}:h={s['dh']}:x='{s['dw']}*({bt})':y=0[{z}k{k_}]")
+            dong.append(''.join(f"[{z}k{k_}]" for k_ in range(len(so_vt))) + f"hstack=inputs={len(so_vt)}[{z}dai]")
+            chong(f"{z}dai", f"{xx:.1f}:{yy:.1f}")
+            return dong, inp, cur[0]
+        ai = vao(s['atlas']); hi = vao(s['hai_cham'], True)
+        dong.append(f"[{ai}:v]split={so_chu}" + ''.join(f"[{z}s{k_}]" for k_ in range(so_chu)) + f";[{hi}:v]split={so_hc}" + ''.join(f"[{z}h{k_}]" for k_ in range(so_hc)))
+        a_, b_ = 0, 0
+        for ten, bt in so_vt:
+            if ten == ':':
+                chong(f"{z}h{b_}", f"{xx:.1f}:{yy:.1f}"); xx += s['cw']; b_ += 1
+            else:
+                dong.append(f"[{z}s{a_}]crop=w={s['dw']}:h={s['dh']}:x='{s['dw']}*({bt})':y=0[{z}k{a_}]")
+                chong(f"{z}k{a_}", f"{xx:.1f}:{yy:.1f}"); xx += s['dw']; a_ += 1
+    return dong, inp, cur[0]
+
+def loc_kv_gio(goi, lb, idx):
+    """Lớp đồng hồ / thanh tiến trình của khung ở bước ghép cuối: chạy theo từng bài nhạc."""
+    o = _kv_file(goi['ma'], goi['w'], goi['h'])
+    if not o: return [], [], lb
+    E, DD = kv_bieu_thuc_bai(goi['bai'])
+    d_, i_, ra = _kv_gio_loc(o, lb, idx, goi['w'], goi['h'], goi['fps'], E, DD, 'kvg', ["-loop", "1", "-framerate", str(int(goi['fps']))], f"gte(t,{goi.get('t0', 0):.3f})*lt(t,{goi.get('t1', 9e9):.3f})")
+    inp = [x for f, a in i_ for x in (a + ["-i", f])]
+    return d_, inp, ra
+
+HIEU_UNG_VIDEO.update({k: (v[0], 'kv') for k, v in KHUNG_VIDEO.items()})
+HIEU_UNG_VIDEO = _HUDict(HIEU_UNG_VIDEO)
+NHOM_HIEU_UNG['kv'] = 'khung video'
+PHAN_LOAI_HIEU_UNG = {'Khung video': [k for k in KHUNG_VIDEO if k not in KHUNG_CHU_DE], 'Khung chủ đề': list(KHUNG_CHU_DE), **PHAN_LOAI_HIEU_UNG}
+
+def kv_gan_chu(ds, chu):
+    """Gắn chữ người dùng gõ vào mã khung video (mỗi video trong hàng đợi giữ chữ của nó)."""
+    ra = []
+    for m in (ds or []):
+        g = m.split('~', 1)[0] if isinstance(m, str) else m
+        if isinstance(g, str) and g in KHUNG_VIDEO:
+            t, p = (chu or {}).get(g) or (KHUNG_VIDEO[g][3], KHUNG_VIDEO[g][4]); m = kv_ma_chu(g, t, p)
+        ra.append(m)
+    return ra
+
+def them_hieu_ung(ds_ma, vao, idx, w, h, fps, D, bo_gio=False):
     """Nối các hiệu ứng (màu + hạt) vào filter_complex. Trả về (các dòng lọc, các input thêm, nhãn cuối). Hiệu ứng 'nhip' bỏ qua ở đây."""
     dong, inp, lb = [], [], vao
     ds = [m for m in (ds_ma or []) if m in HIEU_UNG_VIDEO]
-    for q, ma in enumerate([m for m in ds if HIEU_UNG_VIDEO[m][1] == 'loc'] + [m for m in ds if HIEU_UNG_VIDEO[m][1] in ('mau', 'meo')] + [m for m in ds if HIEU_UNG_VIDEO[m][1] == 'hat']):
+    kv_ = [m for m in ds if HIEU_UNG_VIDEO[m][1] == 'kv'][:1]      # chỉ 1 khung video
+    for q, ma in enumerate([m for m in ds if HIEU_UNG_VIDEO[m][1] == 'loc'] + [m for m in ds if HIEU_UNG_VIDEO[m][1] in ('mau', 'meo')] + kv_ + [m for m in ds if HIEU_UNG_VIDEO[m][1] == 'hat']):
         ra = f"hu{q}"
+        if HIEU_UNG_VIDEO[ma][1] == 'kv':
+            try:
+                d_, i_, ra_ = _loc_khung_video(ma, lb, idx + len(inp), w, h, fps, D, q, bo_gio)
+                dong += d_; inp += i_; lb = ra_
+            except Exception as e: print(f"⚠️ Bỏ qua khung video {HIEU_UNG_VIDEO[ma][0]}: {str(e)[:150]}")
+            continue
         if HIEU_UNG_VIDEO[ma][1] == 'loc':
             dong.append(_loc_bo_loc(ma, lb, ra))
         elif HIEU_UNG_VIDEO[ma][1] == 'mau':
@@ -7638,7 +8906,7 @@ KIEU_SUB = {      # mã: (tên, tỉ lệ cao/rộng, cỡ mặc định % bề 
     'sub_game': ('Phong cách game', .36, 34, '#22C55E'), 'sub_kinh': ('Kính mờ trong suốt', .28, 36, '#FFFFFF'),
 }
 SUB_CHU = {'en': ('SUBSCRIBE', 'SUBSCRIBED'), 'vi': ('ĐĂNG KÝ', 'ĐÃ ĐĂNG KÝ')}
-SUB_KHI = {'lap': 'Lặp lại đều đặn', 'dau': '1 lần ở đầu video', 'cuoi': '1 lần ở cuối video'}
+SUB_KHI = {'lap': 'Hiện rồi ẩn, lặp lại', 'suot': 'Lúc nào cũng hiện', 'dau': '1 lần ở đầu video', 'cuoi': '1 lần ở cuối video'}
 
 SUB_ANH = {'logo': 'Giống Logo kênh', 'rieng': 'Ảnh riêng', 'chu': 'Chữ cái đầu của tên'}
 
@@ -7850,6 +9118,8 @@ def ve_sub(cfg, W, H, t, D, logo=None, nho=None):
     im = im.reduce(2)
     # ---- vào / ra chung cho mọi kiểu
     vao, ra = min(1.0, t / tv), min(1.0, max(0.0, (D - t) / tr_ra))
+    if cfg.get('_khong_vao'): vao = 1.0      # hiện suốt: các vòng sau không bay vào lại
+    if cfg.get('_khong_ra'): ra = 1.0        # hiện suốt: không bay ra
     z, mo, dx, dy = 1.0, 1.0, 0.0, 0.0
     if truot is None: z *= .93 * max(.02, _bat(vao)); mo *= min(1, vao * 3)
     elif truot != (0, 0): dx, dy = truot[0] * W * (1 - _em(vao)), truot[1] * H * (1 - _em(vao)); mo *= min(1, vao * 2)
@@ -7873,6 +9143,8 @@ def chuan_bi_sub(cfg, vw, vh, fps, t0, t1, thu_muc, ten, file_logo='', mot_lan=F
     if t1 - t0 < D + .3: D = t1 - t0 - .3
     if D < 2.4: return None
     khi, buoc = cfg.get('khi', 'lap'), max(D + .5, float(cfg.get('moi') or 60))
+    if khi == 'lap' and not mot_lan: return _sub_vong(cfg, vw, vh, fps, t0, t1, thu_muc, ten, file_logo, D)
+    if khi == 'suot' and not mot_lan: return _sub_suot(cfg, vw, vh, fps, t0, t1, thu_muc, ten, file_logo)
     if mot_lan: moc = [t0 + .2]
     elif khi == 'cuoi': moc = [max(t0, t1 - D - 1.0)]
     else:
@@ -7904,7 +9176,67 @@ def chuan_bi_sub(cfg, vw, vh, fps, t0, t1, thu_muc, ten, file_logo='', mot_lan=F
         for j, a in enumerate(moc): g.write(f"file '{os.path.basename(f_clip)}'\n" + (f"duration {moc[j + 1] - a:.6f}\n" if j + 1 < len(moc) else ''))
     return {'file': ds, 'a': moc[0], 'b': moc[-1] + D + .1, 'w': sw, 'h': sh, 'x': float(cfg.get('x', 50)), 'y': float(cfg.get('y', 30)), 'so': len(moc)}
 
+def _sub_suot(cfg, vw, vh, fps, t0, t1, thu_muc, ten, file_logo=''):
+    """Nút subscribe hiện suốt video: lần đầu bay vào + bấm, sau đó cứ vài giây lại bấm 1 lần, không biến mất."""
+    if t1 - t0 < 4: return None
+    fps_i = max(1, int(round(fps))); n = max(2, int(round(6.0 * fps_i))); L = n / float(fps_i)      # 1 vòng bấm ~6 giây
+    a = min(t0 + 1.0, t1 - 2); k = max(2, int(math.ceil((a + L) / L))); DA = k * L - a                # đoạn đầu kết thúc đúng mốc chia hết cho vòng lặp
+    sw, sh = sub_kich_thuoc(cfg, vw, vh); kk = min(1.0, 900.0 / max(sw, sh)); W, H = max(16, int(sw * kk) // 2 * 2), max(16, int(sh * kk) // 2 * 2)
+    kieu_anh = cfg.get('anh_kieu', 'logo')
+    file_logo = cfg.get('anh') or '' if kieu_anh == 'rieng' else (file_logo if kieu_anh == 'logo' else '')
+    logo = None
+    if file_logo and os.path.exists(file_logo):
+        try:
+            from PIL import Image
+            with Image.open(file_logo) as g: logo = g.convert('RGBA')
+        except Exception: logo = None
+    flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+    def dung(f, so, c):
+        pr = subprocess.Popen([FFMPEG_EXE, "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{W}x{H}", "-framerate", str(fps_i), "-i", "pipe:0", "-pix_fmt", "yuva420p", "-c:v", "ffv1", "-level", "3", "-g", "1", f],
+                              stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags)
+        nho = {}
+        try:
+            for i in range(so): pr.stdin.write(ve_sub(c, W, H, i / float(fps_i), L, logo, nho).tobytes())
+        finally: pr.stdin.close(); pr.wait()
+        if pr.returncode != 0: raise RuntimeError("không dựng được nhãn dán subscribe")
+    f_dau = os.path.abspath(os.path.join(thu_muc, f"{ten}_dau.mkv")); f_lap = os.path.abspath(os.path.join(thu_muc, f"{ten}_lap{n * 1000000 // fps_i}.mkv"))
+    dung(f_dau, int(round(DA * fps_i)), dict(cfg, _khong_ra=True))
+    dung(f_lap, n, dict(cfg, _khong_vao=True, _khong_ra=True))
+    return {'suot': True, 'dau': f_dau, 'file': f_lap, 'a': a, 'm': a + DA, 'b': t1 + 1, 'w': sw, 'h': sh, 'x': float(cfg.get('x', 50)), 'y': float(cfg.get('y', 30)), 'so': 0}
+
+def _sub_vong(cfg, vw, vh, fps, t0, t1, thu_muc, ten, file_logo, D, nghi=3.0):
+    """Hiện rồi ẩn liên tục: [ẩn nghi giây][hiện D giây] lặp mãi -> dựng 1 vòng rồi cho ffmpeg lặp (nhẹ máy, dựng song song được)."""
+    fps_i = max(1, int(round(fps))); nn = int(round(nghi * fps_i)); nd = int(round(D * fps_i)); n = nn + nd
+    sw, sh = sub_kich_thuoc(cfg, vw, vh); kk = min(1.0, 900.0 / max(sw, sh)); W, H = max(16, int(sw * kk) // 2 * 2), max(16, int(sh * kk) // 2 * 2)
+    kieu_anh = cfg.get('anh_kieu', 'logo')
+    file_logo = cfg.get('anh') or '' if kieu_anh == 'rieng' else (file_logo if kieu_anh == 'logo' else '')
+    logo = None
+    if file_logo and os.path.exists(file_logo):
+        try:
+            from PIL import Image
+            with Image.open(file_logo) as g: logo = g.convert('RGBA')
+        except Exception: logo = None
+    flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+    f = os.path.abspath(os.path.join(thu_muc, f"{ten}_vong_lap{n * 1000000 // fps_i}.mkv"))
+    pr = subprocess.Popen([FFMPEG_EXE, "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{W}x{H}", "-framerate", str(fps_i), "-i", "pipe:0", "-pix_fmt", "yuva420p", "-c:v", "ffv1", "-level", "3", "-g", "1", f],
+                          stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags)
+    nho, trong = {}, bytes(W * H * 4)
+    try:
+        for i in range(nn): pr.stdin.write(trong)
+        for i in range(nd): pr.stdin.write(ve_sub(cfg, W, H, i / float(fps_i), nd / float(fps_i), logo, nho).tobytes())
+    finally: pr.stdin.close(); pr.wait()
+    if pr.returncode != 0: raise RuntimeError("không dựng được nhãn dán subscribe")
+    return {'vong': True, 'file': f, 'a': t0, 'b': t1 + 1, 'w': sw, 'h': sh, 'x': float(cfg.get('x', 50)), 'y': float(cfg.get('y', 30)), 'so': 0}
+
 def loc_sub(goi, vao, idx):
+    if goi.get('vong'):
+        return (f"[{idx}:v]scale={goi['w']}:{goi['h']}:flags=bicubic,format=yuva420p[sbl];[{vao}][sbl]overlay=x='main_w*{goi['x'] / 100:.4f}-overlay_w/2':y='main_h*{goi['y'] / 100:.4f}-overlay_h/2'"
+                f":eof_action=repeat:enable='gte(t,{goi['a']:.3f})*lt(t,{goi['b']:.3f})'[sbo]"), ["-threads", "1", "-stream_loop", "-1", "-i", goi['file']], "sbo"
+    if goi.get('suot'):
+        vt = f"x='main_w*{goi['x'] / 100:.4f}-overlay_w/2':y='main_h*{goi['y'] / 100:.4f}-overlay_h/2'"
+        inp = ["-threads", "1", "-i", goi['dau'], "-threads", "1", "-stream_loop", "-1", "-i", goi['file']]
+        return (f"[{idx}:v]setpts=PTS-STARTPTS+{goi['a']:.3f}/TB,scale={goi['w']}:{goi['h']}:flags=bicubic,format=yuva420p[sbd];[{vao}][sbd]overlay={vt}:eof_action=pass:enable='gte(t,{goi['a']:.3f})*lt(t,{goi['m']:.3f})'[sbm];"
+                f"[{idx + 1}:v]scale={goi['w']}:{goi['h']}:flags=bicubic,format=yuva420p[sbl];[sbm][sbl]overlay={vt}:eof_action=repeat:enable='gte(t,{goi['m']:.3f})*lt(t,{goi['b']:.3f})'[sbo]"), inp, "sbo"
     inp = ["-threads", "1", "-f", "concat", "-safe", "0", "-i", goi['file']]
     return (f"[{idx}:v]setpts=PTS-STARTPTS+{goi['a']:.3f}/TB,scale={goi['w']}:{goi['h']}:flags=bicubic,format=yuva420p[sbk];[{vao}][sbk]overlay=x='main_w*{goi['x'] / 100:.4f}-overlay_w/2':y='main_h*{goi['y'] / 100:.4f}-overlay_h/2'"
             f":eof_action=repeat:enable='gte(t,{goi['a']:.3f})*lt(t,{goi['b']:.3f})'[sbo]"), inp, "sbo"
@@ -10560,6 +11892,873 @@ def _v(b):
 
 NHOM_TT = NHOM_TT[:NHOM_TT.index('Thiên nhiên') + 1] + [_QH] + NHOM_TT[NHOM_TT.index('Thiên nhiên') + 1:]
 
+# ======== 9.32.0: nhóm nhãn dán "Oldies & Soul" ========
+_OG = 'Oldies & Soul'
+def _neon_hop(b, x0, y0, x1, y1, r, f, sang=1.0, d=1.6):
+    b.r(x0, y0, x1, y1, r, b.M(f, 50 * sang))
+    for w, a in ((d * 3, 60), (d * 1.8, 120), (d, 255)):
+        b.l([(x0 + r, y0), (x1 - r, y0)], b.M(f, a * sang), w); b.l([(x0 + r, y1), (x1 - r, y1)], b.M(f, a * sang), w)
+        b.l([(x0, y0 + r), (x0, y1 - r)], b.M(f, a * sang), w); b.l([(x1, y0 + r), (x1, y1 - r)], b.M(f, a * sang), w)
+        for cx, cy, a0 in ((x0 + r, y0 + r, 180), (x1 - r, y0 + r, 270), (x1 - r, y1 - r, 0), (x0 + r, y1 - r, 90)): b.a(cx, cy, r, r, a0, a0 + 90, b.M(f, a * sang), w)
+
+def _nhap_nhay(b, so=2):      # đèn neon chập chờn: phần lớn thời gian sáng, thỉnh thoảng tắt nhanh
+    z = (b.u * so) % 1
+    return .25 if (.62 < z < .66 or .70 < z < .72) else 1.0
+
+@_nd('og_oldies_neon', 'Biển neon OLDIES', _OG, .42, 30, 50, 14, ['#FFE4F3', '#FF4FA3', '#3B0A2A'], 1.0)
+def _v(b):
+    s = _nhap_nhay(b); b.r(4, 4, 96, 38, 8, b.M(b.C3, 200)); _neon_hop(b, 7, 7, 93, 35, 6, b.C2, s, 1.2)
+    b.chu('OLDIES', 50, 21, 72, 20, b.M(b.C1, 255 * s), 1.4 * s, b.C2)
+    b.not_nhac(14, 22, 8, b.M((120, 230, 255), 255 * s), False); b.not_nhac(86, 22, 8, b.M((120, 230, 255), 255 * s), True)
+
+@_nd('og_soul', 'Soul Music chữ uốn', _OG, .48, 30, 50, 14, ['#FFF1D6', '#E8A33D', '#5A2A0A'], .6)
+def _v(b):
+    b.chu('Soul', 50, 17, 66, 28, b.C2, 1.6, b.C3)
+    b.p([(14, 34), (86, 34), (80, 40), (86, 46), (14, 46), (20, 40)], b.C3); b.chu('MUSIC', 50, 40, 40, 7, b.C1)
+    b.tim(88, 12, 9 * (1 + .12 * b.s_(2)), (220, 60, 60)); _not_bay(b, 10, 20, 2, 14, 6, b.C2)
+
+@_nd('og_golden', 'Ruy băng Golden Oldies', _OG, .40, 32, 50, 14, ['#FFF6D5', '#E6B422', '#7A4B00'], .5)
+def _v(b):
+    for e in (-1, 1): b.p([(50 + e * 36, 14), (50 + e * 49, 14), (50 + e * 44, 22), (50 + e * 49, 30), (50 + e * 36, 30)], b.pha(b.C2, b.C3, .45))
+    b.c([(12, 8), (50, 4), (88, 8), (88, 28), (50, 24), (12, 28)], b.C3); b.c([(12, 6), (50, 2), (88, 6), (88, 26), (50, 22), (12, 26)], b.C2)
+    b.chu('GOLDEN OLDIES', 50, 14.5, 66, 9, b.C1, .5, b.C3)
+    for q, x in enumerate((30, 40, 50, 60, 70)): b.sao(x, 34 + (2 if q in (0, 4) else 0) - (1 if q == 2 else 0), 3.4 * (.8 + .2 * b.s_(2, q * .2)), b.C2, 0, .45, 5)
+
+@_nd('og_rnb', 'R&B Classics', _OG, .45, 28, 50, 14, ['#F5E1FF', '#A855F7', '#1E0B33'], .9)
+def _v(b):
+    with b(16, 22, b.u * _P2): b.e(0, 0, 16, None, (16, 14, 20)); [b.a(0, 0, r, r, 20, 120, (70, 60, 90), .5) for r in (13, 10.5, 8)]; b.e(0, 0, 5, None, b.C2)
+    b.chu('R&B', 60, 16, 40, 18, b.C1, 1.2, b.C2); b.chu('CLASSICS', 60, 34, 52, 8, b.C1, .5, b.C2)
+    b.lap(92, 8, 5, .2)
+
+@_nd('og_jazz', 'Jazz Night', _OG, .45, 28, 50, 14, ['#E0F2FE', '#38BDF8', '#0C1A33'], .9)
+def _v(b):
+    s = _nhap_nhay(b, 1)
+    b.p([(12 + 10 * math.cos(t), 16 + 10 * math.sin(t)) for t in b.np.linspace(.9, 5.4, 26)] + [(18 + 8 * math.cos(t), 13 + 8 * math.sin(t)) for t in b.np.linspace(4.9, 1.4, 26)], (253, 230, 138))
+    b.chu('Jazz', 56, 16, 50, 22, b.M(b.C1, 255 * s), 1.4 * s, b.C2); b.chu('NIGHT', 56, 36, 34, 8, b.C2)
+    _not_bay(b, 92, 30, 3, 20, 6, b.C1)
+
+@_nd('og_blues', 'Blues Café', _OG, .42, 28, 50, 14, ['#DBEAFE', '#2563EB', '#0B1B3F'], .4)
+def _v(b):
+    b.r(3, 4, 97, 38, 7, b.C3)
+    for q in range(3): b.cl([(x, 30 + q * 2.4 + 1.2 * math.sin(x * .15 + b.u * _P2 * 2 + q)) for x in range(8, 94, 4)], b.M(b.C2, 200 - q * 50), .8)
+    b.chu('BLUES', 50, 15, 60, 16, b.C1, .8, b.C2); b.chu('café', 80, 27, 18, 6, b.C1)
+    with b(18, 27, .1 * b.s_(1)): b.r(-5, -4, 5, 5, 1.6, b.C1); b.a(5, 0, 3, 3, 270, 450, b.C1, 1.2); [b.cl([(x, -6), (x + 1.4 * math.sin(b.u * _P2 * 2 + x), -10), (x, -13)], b.M(b.C1, 160), .6) for x in (-2, 2)]
+
+@_nd('og_rock', "Rock 'n' Roll", _OG, .45, 30, 50, 14, ['#FFFFFF', '#EF4444', '#111111'], .5)
+def _v(b):
+    k = 1 + .05 * max(0, b.s_(4)) ** 2
+    with b(46, 22, -.06, k * .92):
+        b.p([(-46, -12), (44, -16), (46, 12), (-44, 16)], b.C3); b.p([(-44, -10), (42, -14), (44, 10), (-42, 14)], b.C2)
+        b.chu("ROCK 'N' ROLL", 0, 0, 76, 14, b.C1, .8, b.C3)
+    b.p([(93, 1), (88, 10), (92, 10), (88, 19), (98, 7), (94, 7), (98, 1)], (250, 204, 21)) if (b.u * 4) % 1 < .5 else None
+    b.sao(10, 36, 5, (250, 204, 21), b.u * _P2, .45, 5)
+
+@_nd('og_doowop', 'Doo-Wop thập niên 50', _OG, .45, 28, 50, 14, ['#FFFFFF', '#F472B6', '#14B8A6'], .3)
+def _v(b):
+    for q, (x, y, k) in enumerate(((10, 10, 7), (90, 34, 8), (88, 8, 5))):
+        with b(x, y, b.u * _P2 * (1 if q % 2 else -1) / 4): [b.l([(0, 0), (k * math.cos(a), k * math.sin(a))], b.C3, .8) for a in b.np.linspace(0, _P2, 9)[:-1]]
+    b.c([(14, 12), (40, 6), (86, 14), (80, 32), (40, 36), (18, 30)], b.C3); b.c([(16, 10), (40, 4), (84, 12), (78, 30), (40, 34), (20, 28)], b.C2)
+    b.chu('DOO-WOP', 49, 17, 54, 13, b.C1, .6, b.C3); b.chu("50's", 49, 28, 18, 6, b.C1)
+
+@_nd('og_disco', 'Disco Fever', _OG, .50, 30, 50, 14, ['#FFFFFF', '#F59E0B', '#7C3AED'], .8)
+def _v(b):
+    with b(14, 22, b.u * _P2 / 3):
+        b.e(0, 0, 12, None, (190, 195, 210))
+        for i in range(-3, 4):
+            for j in range(-3, 4):
+                if i * i + j * j <= 9: f = _hsv_t((i * 3 + j * 5) / 20.0 + b.u, .3, 1.0) if (i + j + int(b.u * 8)) % 3 == 0 else (150, 155, 170); b.r(i * 3.3 - 1.4, j * 3.3 - 1.4, i * 3.3 + 1.4, j * 3.3 + 1.4, .3, f)
+    b.l([(14, 0), (14, 10)], (150, 150, 160), .5)
+    for q, t in enumerate('DISCO'): b.chu(t, 34 + q * 12, 17, 11, 16, _hsv_t(q / 5.0 + b.u, .75, 1.0), .5, (40, 0, 60))
+    b.chu('FEVER', 58, 36, 40, 9, b.C1, .5, b.C3)
+
+@_nd('og_funk', 'Funky Groove chữ nhún', _OG, .45, 28, 50, 14, ['#FFFFFF', '#F97316', '#7C2D12'], .4)
+def _v(b):
+    for q, t in enumerate('FUNKY'):
+        y = 15 - 4 * max(0, math.sin(b.u * _P2 * 2 - q * .9)); g = .15 * math.sin(b.u * _P2 * 2 - q * .9 + 1)
+        with b(16 + q * 17, y, g): b.chu(t, 0, 0, 16, 20, _hsv_t(.05 + q * .07, .85, 1.0), 1.2, b.C3)
+    b.chu('GROOVE', 50, 37, 50, 8, b.C1, .5, b.C3)
+
+@_nd('og_swing', 'Swing Era kiểu Art Deco', _OG, .45, 28, 50, 14, ['#FFF7E0', '#D4AF37', '#141414'], .4)
+def _v(b):
+    b.p([(10, 4), (90, 4), (98, 22), (90, 40), (10, 40), (2, 22)], b.C3)
+    for w in (1.2, .5): b.l([(12, 7), (88, 7), (95, 22), (88, 37), (12, 37), (5, 22), (12, 7)], b.C2, w)
+    b.chu('SWING', 50, 18, 54, 15, b.C2); b.chu('ERA', 50, 31, 18, 6, b.C1)
+    for e in (-1, 1):
+        for q in range(3): b.l([(50 + e * (30 + q * 4), 14), (50 + e * (30 + q * 4), 30)], b.M(b.C2, 255 - q * 60), .6)
+    x = 12 + 76 * ((b.u * 2) % 1); b.l([(x, 7.2), (x + 6, 7.2)], b.C1, 1.2)
+
+@_nd('og_love_songs', 'Love Songs', _OG, .45, 28, 50, 14, ['#FFE4E6', '#FB7185', '#881337'], .7)
+def _v(b):
+    b.chu('Love', 44, 16, 56, 24, b.C2, 1.2, b.C1); b.chu('SONGS', 44, 36, 34, 8, b.C1, .5, b.C3)
+    k = 1 + .14 * max(0, b.s_(2)) ** 3; b.tim(84, 18, 22 * k, b.C3); b.tim(84, 17, 19 * k, b.C2); b.not_nhac(84, 18, 10, b.C1, False)
+    for q, X, Y, a, z in b.bay(3, 84, 8, 10, 8): b.tim(X, Y, 3 + 3 * z, b.M(b.C2, a))
+
+@_nd('og_thap_nien', 'Thập niên 50 · 60 · 70', _OG, .38, 30, 50, 14, ['#FFFFFF', '#F59E0B', '#1F2937'], .3)
+def _v(b):
+    for q, (t, f) in enumerate((("50's", (244, 114, 182)), ("60's", (56, 189, 248)), ("70's", (250, 204, 21)))):
+        x = 18 + q * 32; y = 19 - 3 * max(0, math.sin(b.u * _P2 * 2 - q * 1.2))
+        b.e(x, y + 1.5, 15, None, b.C3); b.e(x, y, 15, None, f); b.a(x, y, 12.5, 12.5, 0, 360, b.M(b.C1, 200), .7); b.chu(t, x, y, 20, 10, b.C3)
+
+@_nd('og_evergreen', 'Evergreen Hits', _OG, .42, 28, 50, 14, ['#F0FDF4', '#22C55E', '#14532D'], .3)
+def _v(b):
+    b.r(3, 6, 97, 36, 15, b.C3)
+    for e, x in ((-1, 14), (1, 86)):
+        with b(x, 21, e * .3 + .1 * b.s_(1)): [b.e(e * (k * 3), -k * 3 + 6, 4, 1.8, b.pha(b.C2, b.C1, k * .15), e * (.5 + k * .3)) for k in range(4)]; b.l([(0, 8), (e * 10, -6)], b.C1, .5)
+    b.chu('EVERGREEN', 50, 17, 58, 11, b.C1); b.chu('HITS', 50, 29, 20, 6, b.C2)
+
+@_nd('og_dia45', 'Đĩa đơn 45 vòng', _OG, 1, 11, 12, 22, ['#FDE047', '#111111', '#EF4444'], .2)
+def _v(b):
+    with b(50, 50, b.u * _P2 * 1.5):
+        b.e(0, 1.5, 44, None, (0, 0, 0, 90)); b.e(0, 0, 44, None, b.C2)
+        for r in (40, 36, 32, 28, 24): b.a(0, 0, r, r, 0, 360, (40, 40, 46), .35)
+        b.p([(0, 0), (44 * math.cos(-.6), 44 * math.sin(-.6)), (44 * math.cos(-.35), 44 * math.sin(-.35))], b.M((255, 255, 255), 40))
+        b.e(0, 0, 19, None, b.C3); b.chu('45', 0, -9, 12, 6, b.C1)
+        b.e(0, 0, 11, None, b.C1); [b.p([(9 * math.cos(a), 9 * math.sin(a)), (12 * math.cos(a + .25), 12 * math.sin(a + .25)), (12 * math.cos(a - .25), 12 * math.sin(a - .25))], b.C3) for a in (0, 2.09, 4.19)]
+        b.e(0, 0, 5, None, b.C3)
+
+@_nd('og_mixtape', 'Băng cassette Soul Mix', _OG, .64, 16, 12, 84, ['#FFF7E0', '#F97316', '#1F2937'], .2)
+def _v(b):
+    with b(50, 32, .05 * b.s_(1)):
+        b.r(-46, -29, 46, 31, 4, (0, 0, 0, 80)); b.r(-46, -30, 46, 29, 4, b.C3); b.r(-40, -25, 40, 8, 3, b.C1); b.r(-40, -25, 40, -17, 3, b.C2)
+        b.chu('SOUL MIX', 0, -10, 46, 8, b.C3); b.chu('side A', 28, -21, 14, 4, b.C1)
+        b.r(-22, -4, 22, 6, 3, (40, 46, 60))
+        for e in (-1, 1):
+            with b(e * 13, 1, b.u * _P2 * 2): b.e(0, 0, 5, None, b.C1); [b.l([(0, 0), (4.4 * math.cos(a), 4.4 * math.sin(a))], b.C3, .9) for a in (0, 2.09, 4.19)]
+        b.p([(-26, 29), (26, 29), (20, 18), (-20, 18)], b.pha(b.C3, b.C1, .15)); [b.e(x, 24, 1.8, None, (20, 20, 26)) for x in (-12, 12)]
+
+@_nd('og_on_air', 'Đèn ON AIR', _OG, .42, 22, 88, 10, ['#FFFFFF', '#EF4444', '#1F1F1F'], 1.0)
+def _v(b):
+    s = .75 + .25 * math.sin(b.u * _P2 * 2)
+    b.r(3, 4, 97, 38, 6, b.C3); b.r(7, 8, 93, 34, 4, b.M(b.C2, 120 + 120 * s))
+    b.chu('ON AIR', 50, 21, 72, 18, b.M(b.C1, 180 + 75 * s), .8 * s, b.C2)
+    for x in (8, 92): b.e(x, 21, 1.2, None, (90, 90, 90))
+
+@_nd('og_bia_dia', 'Bìa đĩa than', _OG, .80, 16, 12, 80, ['#FDE68A', '#B45309', '#111111'], .2)
+def _v(b):
+    ra = 14 * max(0, b.s_(1))
+    with b(56 + ra, 40, b.u * _P2):
+        b.e(0, 0, 36, None, b.C3); [b.a(0, 0, r, r, 0, 360, (40, 40, 46), .35) for r in (32, 27, 22)]; b.e(0, 0, 12, None, (220, 38, 38)); b.e(0, 0, 2, None, b.C1)
+    b.r(4, 4, 76, 76, 2, b.pha(b.C2, b.C3, .2)); b.r(6, 6, 74, 74, 1, b.C2)
+    for q in range(4): b.e(22 + q * 10, 28 + (q % 2) * 10, 8 - q, None, b.M(b.C1, 160))
+    b.chu('SOUL', 40, 54, 52, 13, b.C1, .5, b.C3); b.chu('GREATEST HITS', 40, 66, 52, 5, b.C3)
+
+@_nd('og_loa_thung', 'Loa thùng gỗ cổ', _OG, 1.30, 10, 88, 74, ['#E7C9A0', '#8B5A2B', '#3B2412'], .1)
+def _v(b):
+    b.r(12, 6, 88, 126, 6, b.C3); b.r(15, 9, 85, 123, 5, b.C2); b.r(20, 14, 80, 118, 3, (60, 40, 25))
+    for q in range(10): b.l([(22, 18 + q * 10), (78, 18 + q * 10)], b.M(b.C1, 40), .5)
+    for y, r, p in ((42, 22, 0), (96, 15, .15)):
+        z = 1 + .08 * max(0, b.s_(4, p)) ** 2
+        b.e(50, y, r * z, None, (30, 22, 16)); b.e(50, y, r * .75 * z, None, (70, 55, 40)); b.e(50, y, r * .3 * z, None, (20, 16, 12)); b.e(48, y - 2, r * .1, None, b.M(b.C1, 120))
+    b.chu('HI-FI', 50, 70, 26, 6, b.C1)
+
+NHOM_TT = NHOM_TT[:NHOM_TT.index('Đang dùng') + 1] + [_OG] + NHOM_TT[NHOM_TT.index('Đang dùng') + 1:]
+
+# ======== 9.34.0: thêm nhãn dán Oldies đợt 3 ========
+def _mua_roi(b, x0, x1, y0, y1, n=12, f=(191, 219, 254), p=0.0):
+    for q in range(n):
+        z = (b.u * 2 + q / float(n) + p) % 1; x = x0 + (x1 - x0) * ((q * 37 % n) / float(n)); y = y0 + (y1 - y0) * z
+        b.l([(x, y), (x - 1, y + 4)], b.M(f, 200 * min(1, (1 - z) * 4)), .6)
+
+# ---------------------------------------------------------------- NHẠC CỤ / ĐỒ VẬT
+@_nd('og_piano_tu', 'Đàn piano tủ', _OG, .85, 15, 14, 82, ['#FFFFFF', '#3F2A1D', '#111111'], .2)
+def _v(b):
+    _not_bay(b, 70, 12, 3, 12, 6, (255, 230, 170))
+    b.r(8, 8, 92, 82, 3, b.C2); b.r(10, 10, 90, 34, 2, b.pha(b.C2, (0, 0, 0), .25)); b.r(10, 52, 90, 80, 2, b.pha(b.C2, (0, 0, 0), .15))
+    b.r(6, 34, 94, 40, 1, b.C2); b.r(12, 40, 88, 52, 0, b.C1)
+    n = int(b.u * 14) % 14
+    for q in range(14):
+        x = 12 + q * 76 / 14.0; b.l([(x, 40), (x, 52)], (160, 160, 160), .3)
+        if q == n: b.r(x, 40, x + 76 / 14.0, 52, 0, (255, 214, 120))
+    for q in range(13):
+        if q % 7 in (2, 6): continue
+        x = 12 + (q + 1) * 76 / 14.0 - 1.6; b.r(x, 40, x + 3.2, 47, .4, b.C3)
+    b.r(30, 14, 70, 26, 1, (245, 235, 215)); [b.l([(33, 17 + q * 2.2), (67, 17 + q * 2.2)], (120, 100, 80), .3) for q in range(4)]
+    b.r(12, 82, 18, 90, 1, b.C2); b.r(82, 82, 88, 90, 1, b.C2)
+
+@_nd('og_guitar_dien', 'Guitar điện retro', _OG, 1.60, 8, 88, 66, ['#FDE68A', '#F59E0B', '#7C2D12'], .3)
+def _v(b):
+    with b(50, 80, .25 + .06 * b.s_(1)):
+        b.r(-4, -74, 4, -10, 1.4, (120, 70, 30)); b.r(-6, -86, 6, -72, 2, (40, 30, 20))
+        for q in range(6): b.e(-7 if q < 3 else 7, -84 + (q % 3) * 4.6, 1.4, None, (220, 220, 225))
+        for q in range(7): b.l([(-4, -62 + q * 8), (4, -62 + q * 8)], (220, 220, 225), .4)
+        b.c([(-10, -12), (-24, -16), (-30, 0), (-26, 18), (-28, 34), (-14, 46), (14, 46), (28, 34), (26, 18), (30, 0), (24, -16), (10, -12)], b.C3)
+        b.c([(-9, -10), (-22, -14), (-27, 0), (-23, 17), (-25, 32), (-13, 43), (13, 43), (25, 32), (23, 17), (27, 0), (22, -14), (9, -10)], b.C2)
+        b.e(-6, 8, 12, 14, b.pha(b.C2, b.C1, .45))
+        for y in (6, 18): b.r(-8, y - 2, 8, y + 2, 1, (30, 30, 34))
+        b.r(-9, 30, 9, 34, 1, (30, 30, 34)); [b.l([(x, -72), (x, 32)], (230, 230, 235), .25) for x in (-2.4, -1.2, 0, 1.2, 2.4)]
+        for x, y in ((16, 24), (20, 30), (16, 36)): b.e(x, y, 2, None, (240, 240, 240))
+    _not_bay(b, 20, 40, 3, 30, 7, b.C1)
+
+@_nd('og_trong_jazz', 'Bộ trống jazz', _OG, .85, 16, 86, 80, ['#FDE68A', '#DC2626', '#1F2937'], .3)
+def _v(b):
+    go = (b.u * 4) % 1 < .25
+    for x, y, g in ((22, 22, -.2), (80, 18, .2)):
+        b.l([(x, y), (x, 70)], (150, 150, 160), 1)
+        with b(x, y + (1.2 if go and x > 50 else 0), g + (.08 * math.sin(b.u * _P2 * 8) if go else 0)): b.e(0, 0, 14, 3, b.C1); b.e(0, 0, 3, 1.4, (180, 140, 40))
+    b.e(50, 58, 22, None, b.C3); b.e(50, 58, 18, None, b.C2); b.e(50, 58, 12, None, b.C1); b.chu('JAZZ', 50, 58, 18, 7, b.C3)
+    for x, r in ((28, 9), (72, 10)): b.r(x - r, 34, x + r, 46, 2, b.C2); b.e(x, 34, r, 3, b.C1)
+    b.r(76, 56, 94, 76, 2, b.C2); b.e(85, 56, 9, 3, b.C1)
+    for e, x in ((-1, 30), (1, 70)):
+        a = .5 * max(0, math.sin(b.u * _P2 * 4 + (0 if e < 0 else math.pi)))
+        with b(x, 30, e * (.9 - a)): b.l([(0, 0), (0, -20)], (200, 160, 100), 1.4)
+
+@_nd('og_loa_phong_thanh', 'Loa phóng thanh cổ', _OG, .80, 12, 12, 24, ['#E2E8F0', '#94A3B8', '#334155'], .2)
+def _v(b):
+    with b(30, 40, -.15 + .05 * b.s_(2)):
+        b.p([(0, -6), (44, -24), (44, 24), (0, 6)], b.C2); b.p([(0, -6), (44, -24), (44, -16), (0, -2)], b.C1); b.e(44, 0, 4, 24, b.C3)
+        b.r(-14, -7, 2, 7, 2, b.C3); b.l([(-8, 7), (-10, 22)], b.C3, 3)
+    for q in range(3):
+        z = (b.u * 2 + q / 3.0) % 1; R = 10 + 20 * z
+        b.a(76, 32, R * .4, R, -50, 50, b.M(b.C3, 230 * (1 - z)), 1.6)
+
+@_nd('og_thu_tinh', 'Bức thư tình', _OG, .75, 12, 88, 78, ['#FFF7ED', '#FDE68A', '#DC2626'], .3)
+def _v(b):
+    with b(50, 40, .07 * b.s_(1), 1 + .03 * b.s_(2)):
+        b.r(-40, -26, 40, 26, 2, b.pha(b.C2, (0, 0, 0), .1)); b.r(-40, -27, 40, 25, 2, b.C1)
+        b.p([(-40, -27), (0, 4), (40, -27)], b.C2); b.l([(-40, 25), (-8, 0)], b.pha(b.C2, (0, 0, 0), .2), .6); b.l([(40, 25), (8, 0)], b.pha(b.C2, (0, 0, 0), .2), .6)
+        b.e(0, 2, 9, None, b.C3); b.tim(0, 2, 10, b.pha(b.C3, b.TR, .3))
+    for q, X, Y, a, z in b.bay(3, 70, 14, 12, 8): b.tim(X, Y, 3 + 3 * z, b.M(b.C3, a))
+
+@_nd('og_ca_phe', 'Ly cà phê bốc khói', _OG, 1, 10, 12, 80, ['#FFFFFF', '#F5F0E6', '#6B3E1F'], .2)
+def _v(b):
+    for e in (-1, 0, 1):
+        ph = (b.u + (e + 1) / 3.0) % 1
+        b.cl([(50 + e * 10 + 3 * math.sin((ph + t / 4.0) * _P2), 44 - t * 8) for t in range(5)], b.M((241, 245, 249), 180 * (1 - abs(ph - .5) * 1.4)), 1.6)
+    b.e(50, 90, 36, 6, b.pha(b.C2, (0, 0, 0), .15)); b.e(50, 88, 34, 5, b.C2)
+    b.a(80, 66, 10, 10, 270, 450, b.C1, 4); b.p([(24, 50), (76, 50), (70, 86), (30, 86)], b.C1); b.e(50, 50, 26, 5, b.C3)
+    b.tim(50, 50, 8, b.pha(b.C3, b.TR, .5)); b.p([(28, 54), (34, 54), (36, 84), (32, 84)], b.M((200, 200, 200), 60))
+
+@_nd('og_nen', 'Ngọn nến lung linh', _OG, 1.50, 7, 88, 72, ['#FFF7D6', '#FBBF24', '#FB7185'], 1.0)
+def _v(b):
+    l = 1 + .12 * math.sin(b.u * _P2 * 5) * math.cos(b.u * _P2 * 3)
+    b.e(50, 50, 26 * l, None, b.M(b.C2, 50)); b.e(50, 140, 30, 5, b.M((0, 0, 0), 50))
+    b.r(34, 70, 66, 140, 4, b.C3); b.r(36, 70, 44, 138, 3, b.M(b.TR, 90)); b.c([(40, 70), (60, 70), (58, 80), (54, 76), (50, 84), (46, 76), (42, 80)], b.pha(b.C3, b.TR, .2))
+    b.l([(50, 70), (50, 62)], (40, 30, 20), 1)
+    with b(50, 62, .08 * math.sin(b.u * _P2 * 4), l): b.c([(0, 0), (-7, -10), (0, -30), (7, -10)], b.C2); b.c([(0, -2), (-4, -9), (0, -20), (4, -9)], b.C1)
+
+@_nd('og_khieu_vu', 'Đôi nhảy khiêu vũ', _OG, 1.20, 12, 12, 76, ['#FFFFFF', '#E11D48', '#1E1B2E'], .4)
+def _v(b):
+    with b(50, 120, .1 * b.s_(1)):
+        # bóng dáng 2 người đang khiêu vũ (đơn giản, không chi tiết mặt)
+        b.e(-10, -96, 7, 8, b.C3); b.e(12, -92, 6.4, 7.4, b.C3)
+        b.c([(-16, -86), (-4, -86), (-2, -50), (-6, -4), (-12, 0), (-16, -50)], b.C3)
+        b.c([(6, -82), (18, -82), (16, -60), (34, -4), (26, 4), (0, 4), (6, -60)], b.C2)
+        b.l([(-6, -78), (8, -72)], b.C3, 3); b.l([(-14, -80), (-24, -94)], b.C3, 3); b.l([(16, -80), (-22, -95)], b.C2, 2.4)
+        b.l([(-10, -4), (-14, 4)], b.C3, 3)
+    for q, (x, y) in enumerate(((16, 20), (84, 30), (80, 90))): b.not_nhac(x, y + 2 * b.s_(2, q * .3), 9, b.C2, q % 2 == 0)
+
+@_nd('og_den_duong', 'Đèn đường dưới mưa', _OG, 1.60, 9, 88, 66, ['#FFF7D6', '#FBBF24', '#334155'], .6)
+def _v(b):
+    l = .85 + .15 * math.sin(b.u * _P2 * 3)
+    b.p([(52, 30), (38, 30), (14, 150), (80, 150)], b.M(b.C1, 45 * l)); b.e(50, 150, 34, 5, b.M(b.C1, 70 * l))
+    _mua_roi(b, 4, 96, 10, 150, 18)
+    b.r(46, 30, 52, 156, 1, b.C3); b.r(42, 150, 56, 158, 2, b.C3); b.a(58, 30, 10, 10, 180, 270, b.C3, 2.4)
+    b.c([(36, 24), (54, 24), (58, 32), (32, 32)], b.C3); b.r(38, 32, 52, 42, 2, b.M(b.C2, 180 + 60 * l)); b.r(36, 42, 54, 44, 1, b.C3)
+
+@_nd('og_polaroid', 'Ảnh Polaroid kỷ niệm', _OG, 1.15, 12, 88, 26, ['#FFFFFF', '#FDBA74', '#1E293B'], .2)
+def _v(b):
+    with b(50, 56, -.1 + .06 * b.s_(1)):
+        b.r(-38, -48, 40, 52, 2, (0, 0, 0, 60)); b.r(-40, -50, 38, 50, 2, b.C1)
+        for q in range(8):
+            y0 = -42 + q * 7; f = b.pha((253, 186, 116), (124, 58, 237), q / 7.0); b.r(-34, y0, 32, y0 + 7.4, 0, f)
+        b.e(-1, -6, 10, None, (254, 240, 138)); b.p([(-34, 14), (-34, 4), (-14, -6), (6, 6), (20, -2), (32, 6), (32, 14)], b.C3)
+        b.chu('1975', -1, 32, 30, 10, b.C3)
+    b.r(40, 4, 60, 12, 1, b.M((254, 240, 138), 200))
+
+@_nd('og_khung_vang', 'Khung ảnh cổ viền vàng', _OG, 1.25, 14, 88, 30, ['#FEF3C7', '#D4AF37', '#7A5A10'], .4)
+def _v(b):
+    b.r(4, 4, 96, 121, 6, b.C3); b.r(7, 7, 93, 118, 5, b.C2); b.r(14, 14, 86, 111, 3, b.C3); b.r(16, 16, 84, 109, 2, (60, 40, 25))
+    for x, y in ((10, 10), (90, 10), (10, 115), (90, 115)):
+        b.e(x, y, 6, None, b.C2); b.e(x, y, 3, None, b.C1)
+    for x in (50,): b.e(x, 6, 8, 4, b.C2); b.e(x, 119, 8, 4, b.C2)
+    b.not_nhac(50, 66, 34, b.M(b.C1, 200), True); b.lap(74, 30, 7, b.u)
+    x = 16 + 68 * ((b.u * 2) % 1); b.p([(x - 6, 16), (x, 16), (x - 14, 109), (x - 20, 109)], b.M(b.TR, 40))
+
+@_nd('og_may_chieu', 'Máy chiếu phim cổ', _OG, .80, 16, 12, 80, ['#FFFBEB', '#475569', '#0F172A'], .6)
+def _v(b):
+    b.p([(78, 50), (100, 30), (100, 74)], b.M(b.C1, 70 + 30 * math.sin(b.u * _P2 * 6)))
+    for x, y in ((30, 22), (60, 22)):
+        with b(x, y, b.u * _P2 * 2): b.e(0, 0, 15, None, b.C2); b.e(0, 0, 12, None, b.C3); [b.e(7 * math.cos(a), 7 * math.sin(a), 3, None, b.C2) for a in (0, 2.09, 4.19)]; b.e(0, 0, 2.4, None, b.C2)
+    b.r(16, 38, 76, 66, 4, b.C2); b.r(16, 38, 76, 44, 3, b.pha(b.C2, b.TR, .2)); b.r(74, 44, 84, 58, 2, b.C3); b.e(84, 51, 5, None, (186, 230, 253))
+    b.r(26, 66, 34, 76, 1, b.C3); b.r(58, 66, 66, 76, 1, b.C3); b.l([(30, 22), (46, 40), (60, 22)], (40, 40, 44), .6)
+
+@_nd('og_cuon_phim', 'Viền cuộn phim', _OG, .14, 100, 50, 92, ['#FFFFFF', '#1C1917', '#FDE68A'], .1)
+def _v(b):
+    b.r(0, 0, 100, 14, 0, b.C2)
+    dx = (b.u * 8) % 8
+    for q in range(14):
+        x = q * 8 - dx
+        b.r(x + 1.6, 1, x + 4.4, 2.6, .4, b.C1); b.r(x + 1.6, 11.4, x + 4.4, 13, .4, b.C1)
+    for q in range(5):
+        x = q * 24 - (b.u * 24) % 24; b.r(x + 1, 3.6, x + 22, 10.4, .6, b.pha(b.C3, (140, 90, 40), (q % 3) / 3.0))
+        b.not_nhac(x + 11.5, 7, 4.4, b.C2, q % 2 == 0)
+
+@_nd('og_postcard', 'Bưu thiếp có tem', _OG, .70, 16, 88, 80, ['#FFF7ED', '#E11D48', '#1E3A8A'], .2)
+def _v(b):
+    with b(50, 35, .06 * b.s_(1)):
+        b.r(-46, -31, 46, 33, 2, (0, 0, 0, 60)); b.r(-46, -33, 46, 31, 2, b.C1)
+        b.l([(4, -26), (4, 26)], (200, 180, 160), .6)
+        for q in range(3): b.l([(10, -2 + q * 8), (40, -2 + q * 8)], (200, 180, 160), .6)
+        b.cl([(-40, -14), (-34, -18), (-26, -12), (-18, -16), (-10, -10)], b.C3, .9); b.cl([(-40, -4), (-30, -8), (-20, -2), (-10, -6)], b.C3, .9); b.cl([(-40, 6), (-28, 2), (-16, 8)], b.C3, .9)
+        b.tim(-24, 18, 9 * (1 + .1 * b.s_(2)), b.C2)
+        for x in range(26, 42, 3): b.e(x, -27, .9, None, b.C2); b.e(x, -11, .9, None, b.C2)
+        for y in range(-26, -11, 3): b.e(25, y, .9, None, b.C2); b.e(41, y, .9, None, b.C2)
+        b.r(26, -26, 40, -12, 0, b.C2); b.not_nhac(33, -19, 9, b.C1, False)
+        b.a(22, -12, 8, 8, 200, 340, b.M(b.C3, 160), .8); b.a(22, -12, 11, 11, 210, 330, b.M(b.C3, 160), .8)
+
+@_nd('og_o_mua', 'Chiếc ô dưới mưa', _OG, 1.20, 10, 12, 30, ['#FFE4E6', '#F43F5E', '#475569'], .2)
+def _v(b):
+    _mua_roi(b, 2, 98, 0, 120, 20)
+    with b(50, 48, .08 * b.s_(1)):
+        b.p([(-40, 0)] + [(40 * math.cos(t), -30 * math.sin(t)) for t in b.np.linspace(math.pi, 0, 30)] + [(40, 0), (30, -4), (20, 0), (10, -4), (0, 0), (-10, -4), (-20, 0), (-30, -4)], b.C2)
+        for x in (-20, 0, 20): b.cl([(x * .2, -30), (x * .7, -14), (x, 0)], b.pha(b.C2, b.C3, .4), .6)
+        b.l([(0, -30), (0, -36)], b.C3, 1.4); b.l([(0, 0), (0, 52)], b.C3, 1.6); b.a(-5, 52, 5, 5, 0, 180, b.C3, 1.6)
+        b.tim(-18, -14, 6, b.C1)
+
+# ---------------------------------------------------------------- CHỮ
+@_nd('og_old_gold', 'Old But Gold', _OG, .45, 28, 50, 14, ['#FFF7D6', '#E6B422', '#3B2A05'], .7)
+def _v(b):
+    b.chu('OLD BUT', 50, 12, 44, 9, b.C1, .5, b.C3); b.chu('GOLD', 50, 30, 64, 22, b.C2, 1.4, b.C3)
+    x = 18 + 64 * ((b.u * 2) % 1); b.p([(x - 3, 20), (x + 3, 20), (x - 3, 40), (x - 9, 40)], b.M(b.TR, 110))
+    b.lap(88, 22, 6, .1); b.lap(12, 36, 5, .6)
+
+@_nd('og_throwback', 'Throwback', _OG, .40, 28, 50, 14, ['#FFFFFF', '#06B6D4', '#EC4899'], .8)
+def _v(b):
+    d = 1.2 * math.sin(b.u * _P2 * 2)
+    b.chu('THROWBACK', 50 - 1.4 + d * .3, 20 + 1, 84, 18, b.M(b.C3, 200)); b.chu('THROWBACK', 50 + 1.4 - d * .3, 20 - 1, 84, 18, b.M(b.C2, 200)); b.chu('THROWBACK', 50, 20, 84, 18, b.C1)
+    b.chu('♪ CLASSIC SONGS ♪', 50, 35, 50, 5, b.C1)
+
+@_nd('og_golden_era', 'Golden Era', _OG, .45, 28, 50, 14, ['#FFF7E0', '#D4AF37', '#1C1917'], .5)
+def _v(b):
+    b.p([(6, 6), (94, 6), (88, 22), (94, 38), (6, 38), (12, 22)], b.C3)
+    b.l([(10, 9), (90, 9), (85, 22), (90, 35), (10, 35), (15, 22), (10, 9)], b.C2, .9)
+    b.chu('GOLDEN ERA', 50, 18, 64, 12, b.C2); b.chu('1950 — 1980', 50, 29, 34, 5, b.C1)
+    for e in (-1, 1): b.sao(50 + e * 40, 22, 3.4 * (.8 + .3 * b.s_(2, e * .25)), b.C2, 0, .45, 4)
+
+@_nd('og_sweet_mem', 'Sweet Memories', _OG, .45, 30, 50, 14, ['#FDF2F8', '#F9A8D4', '#9D174D'], .7)
+def _v(b):
+    b.chu('Sweet', 40, 15, 56, 22, b.C2, 1.2, b.C3); b.chu('MEMORIES', 52, 36, 54, 8, b.C1, .5, b.C3)
+    k = 1 + .1 * b.s_(2); b.tim(84, 16, 16 * k, b.C3); b.tim(84, 15, 13 * k, b.C2)
+    for q, X, Y, a, z in b.bay(2, 84, 8, 8, 6): b.tim(X, Y, 3 + 2 * z, b.M(b.C2, a))
+
+@_nd('og_good_old', 'Good Old Days', _OG, .45, 28, 50, 14, ['#FEF3C7', '#B45309', '#FFFFFF'], .3)
+def _v(b):
+    b.r(3, 5, 97, 39, 18, b.C2)
+    b.a(50, 22, 44, 15, 0, 360, b.C1, .8)
+    b.chu('GOOD OLD DAYS', 50, 17, 70, 11, b.C3); b.chu('— since forever —', 50, 29, 40, 5, b.C1)
+
+@_nd('og_80s', 'Back to the 80s', _OG, .50, 30, 50, 14, ['#FFFFFF', '#22D3EE', '#DB2777'], .9)
+def _v(b):
+    for q in range(5): y = 36 + q * 3; b.l([(4, y), (96, y)], b.M(b.C3, 200 - q * 30), .5)
+    for q in range(9): x = 10 + q * 10; b.l([(50 + (x - 50) * .3, 36), (x, 50)], b.M(b.C3, 140), .4)
+    b.chu('BACK TO THE', 50, 9, 50, 7, b.C2); b.chu("80's", 50, 24, 50, 22, b.C1, 1.6 * (.8 + .2 * b.s_(2)), b.C3)
+
+@_nd('og_nghe_la_nho', 'Nghe là nhớ', _OG, .40, 28, 50, 14, ['#FFFFFF', '#F59E0B', '#7C2D12'], .5)
+def _v(b):
+    b.chu('Nghe là nhớ', 50, 18, 80, 20, b.C1, 1.2, b.C2)
+    for e in (-1, 1): b.not_nhac(50 + e * 44, 18 + 2 * b.s_(2, e * .25), 8, b.C2, e > 0)
+    b.cl([(20, 33), (35, 35), (50, 33), (65, 35), (80, 33)], b.C2, 1)
+
+@_nd('og_tuyen_tap', 'Tuyển tập nhạc xưa', _OG, .42, 30, 50, 14, ['#FEF3C7', '#DC2626', '#3B0A0A'], .3)
+def _v(b):
+    b.r(2, 4, 98, 38, 4, b.C3); b.r(4, 6, 96, 36, 3, b.C2)
+    b.chu('TUYỂN TẬP', 50, 14, 50, 8, b.C1); b.chu('NHẠC XƯA', 50, 28, 76, 14, b.C1, .5, b.C3)
+    for e in (-1, 1): b.sao(50 + e * 42, 21, 4 * (.8 + .3 * b.s_(2, e * .25)), b.C1, 0, .45, 5)
+
+@_nd('og_giai_dieu', 'Giai điệu vượt thời gian', _OG, .40, 32, 50, 14, ['#E0F2FE', '#38BDF8', '#0C1A33'], .6)
+def _v(b):
+    b.chu('GIAI ĐIỆU', 56, 12, 52, 11, b.C1, .6, b.C3); b.chu('VƯỢT THỜI GIAN', 56, 27, 72, 10, b.C2, .5, b.C3)
+    with b(8, 20, b.u * _P2): b.e(0, 0, 7, None, b.C1); b.e(0, 0, 5.6, None, b.C3); b.l([(0, 0), (0, -4)], b.C1, .8); b.l([(0, 0), (3, 0)], b.C1, .8)
+    b.lap(92, 12, 6, .3)
+
+@_nd('og_nhac_phap', 'Nhạc Pháp bất hủ', _OG, .45, 28, 50, 14, ['#FFFFFF', '#2563EB', '#DC2626'], .3)
+def _v(b):
+    for q, f in enumerate((b.C2, b.C1, b.C3)): b.r(10 + q * 8, 6, 18 + q * 8, 36, 0 if q == 1 else 1, f)
+    b.chu('Chanson', 66, 14, 54, 14, b.C1, .6, b.C2); b.chu('NHẠC PHÁP BẤT HỦ', 66, 30, 58, 6, b.C1)
+
+@_nd('og_nhac_hoa', 'Nhạc Hoa lời Việt', _OG, .42, 28, 50, 14, ['#FEF08A', '#DC2626', '#7F1D1D'], .4)
+def _v(b):
+    b.r(3, 4, 97, 38, 8, b.C2)
+    for x in (12, 88):
+        with b(x, 21, .1 * b.s_(1, x / 100.0)): b.r(-5, -9, 5, 9, 4, b.C1); b.r(-6, -10, 6, -8, 1, b.C3); b.r(-6, 8, 6, 10, 1, b.C3); b.l([(0, 10), (0, 16)], b.C1, .6)
+    b.chu('NHẠC HOA', 50, 15, 58, 12, b.C1); b.chu('LỜI VIỆT', 50, 29, 36, 7, b.C1)
+
+@_nd('og_thanh_xuan', 'Thanh xuân một thời', _OG, .42, 30, 50, 14, ['#FFFFFF', '#A78BFA', '#4C1D95'], .7)
+def _v(b):
+    b.chu('Thanh xuân', 50, 15, 74, 18, b.C1, 1.2, b.C2); b.chu('MỘT THỜI', 50, 33, 36, 7, b.C1, .5, b.C3)
+    for q, X, Y, a, z in b.bay(4, 50, 8, 10, 70): b.e(X, Y, 1 + z, None, b.M(b.C1, a))
+
+# ======== 9.33.0: thêm nhãn dán Oldies (đồ vật xưa + chữ trang trí) ========
+def _con_dau(b, cx, cy, R, f, nen, rang=28):      # tem / con dấu viền răng cưa
+    b.p([(cx + (R if q % 2 == 0 else R * .9) * math.cos(q * math.pi / rang), cy + (R if q % 2 == 0 else R * .9) * math.sin(q * math.pi / rang)) for q in range(rang * 2)], f)
+    b.e(cx, cy, R * .82, None, nen); b.a(cx, cy, R * .74, R * .74, 0, 360, f, .8)
+
+# ---------------------------------------------------------------- ĐỒ VẬT XƯA
+@_nd('og_tv_xua', 'TV đen trắng xưa', _OG, 1.05, 12, 88, 76, ['#E7D3B0', '#8B5A2B', '#2B1B10'], .3)
+def _v(b):
+    a = .25 * b.s_(1)
+    for e in (-1, 1): b.l([(50, 26), (50 + e * 22 + e * 4 * a, 4)], (80, 80, 90), 1.2); b.e(50 + e * 22 + e * 4 * a, 4, 2, None, (200, 50, 50))
+    b.e(50, 26, 5, 3, b.C3)
+    b.r(8, 26, 92, 92, 8, b.C3); b.r(11, 29, 89, 89, 7, b.C2); b.r(16, 34, 68, 84, 8, (25, 25, 28))
+    sang = .8 + .2 * math.sin(b.u * _P2 * 6)
+    b.r(19, 37, 65, 81, 7, b.M((200, 210, 200), 200 * sang))
+    for q in range(11): y = 39 + q * 4 + ((b.u * 40) % 4); b.l([(20, y), (64, y)], b.M((90, 100, 95), 60), .5) if y < 80 else None
+    b.not_nhac(42, 60, 22, (40, 40, 44), True)
+    for y in (44, 58): b.e(79, y, 5, None, b.C3); b.e(79, y, 3.6, None, b.C1); b.l([(79, y), (79 + 3 * math.cos(b.u * _P2 + y), y + 3 * math.sin(b.u * _P2 + y))], b.C3, .8)
+    for q in range(4): b.l([(73, 68 + q * 3), (85, 68 + q * 3)], b.C3, .6)
+    b.r(18, 92, 26, 100, 1, b.C3); b.r(74, 92, 82, 100, 1, b.C3)
+
+@_nd('og_dt_quay_so', 'Điện thoại quay số', _OG, .85, 12, 12, 82, ['#FFE4E6', '#E11D48', '#4C0519'], .2)
+def _v(b):
+    reo = (b.u * 2) % 1 < .45; d = 1.6 * math.sin(b.u * _P2 * 24) if reo else 0
+    with b(d, 0):
+        b.c([(14, 80), (24, 46), (76, 46), (86, 80)], b.C3); b.c([(16, 78), (26, 48), (74, 48), (84, 78)], b.C2)
+        with b(50, 62, .4 * b.s_(1)): b.e(0, 0, 15, None, b.C1); [b.e(10.5 * math.cos(a), 10.5 * math.sin(a), 2.4, None, b.C3) for a in b.np.linspace(0, _P2 * .8, 10)]; b.e(0, 0, 5, None, b.C2)
+        with b(50, 36 - (5 if reo else 0) * abs(math.sin(b.u * _P2 * 12)), .05 * d):
+            b.r(-36, -6, 36, 4, 4, b.C3); b.r(-35, -7, 35, 2, 4, b.C2); b.e(-32, 0, 9, 7, b.C2); b.e(32, 0, 9, 7, b.C2)
+    b.cl([(14, 74), (4, 66), (8, 50), (4, 36)], b.C3, 1.4)
+    if reo:
+        for e in (-1, 1): [b.a(50, 32, 40 + q * 5, 22 + q * 3, 200 if e < 0 else 300, 240 if e < 0 else 340, b.M(b.C2, 200 - q * 70), 1.2) for q in range(2)]
+
+@_nd('og_may_anh', 'Máy ảnh phim cổ', _OG, .80, 12, 88, 78, ['#F1F5F9', '#334155', '#C2A27A'], .4)
+def _v(b):
+    flash = (b.u * 2) % 1 < .08
+    if flash: b.e(28, 14, 30, None, b.M((255, 255, 240), 160)); b.lap(28, 14, 16, 0)
+    b.r(18, 6, 38, 20, 2, b.C2); b.r(20, 8, 36, 16, 1, (230, 230, 210) if flash else (120, 130, 140))
+    b.r(6, 18, 94, 74, 6, b.C2); b.r(6, 30, 94, 62, 0, b.C3); [b.l([(6, 32 + q * 3), (94, 32 + q * 3)], b.pha(b.C3, (0, 0, 0), .2), .4) for q in range(10)]
+    b.e(52, 46, 24, None, (30, 34, 44)); b.e(52, 46, 20, None, b.C1); b.e(52, 46, 15, None, (20, 24, 32)); b.e(52, 46, 9, None, (50, 70, 110))
+    b.e(48, 41, 4, 3, b.M(b.TR, 180), -.6); b.e(56, 50, 1.6, None, b.M(b.TR, 120))
+    b.r(76, 12, 88, 18, 2, b.C3)
+
+@_nd('og_xe_co', 'Xe hơi cổ điển', _OG, .55, 22, 16, 86, ['#E0F2FE', '#06B6D4', '#164E63'])
+def _v(b):
+    nh = .8 * abs(math.sin(b.u * _P2 * 4))
+    with b(0, -nh):
+        b.c([(4, 38), (6, 28), (24, 24), (34, 10), (64, 10), (76, 24), (94, 28), (96, 38), (90, 42), (10, 42)], b.C3)
+        b.c([(5, 36), (7, 27), (25, 22), (35, 9), (63, 9), (75, 22), (93, 27), (95, 36), (89, 40), (11, 40)], b.C2)
+        b.p([(37, 12), (48, 12), (48, 22), (30, 22)], (186, 230, 253)); b.p([(52, 12), (62, 12), (70, 22), (52, 22)], (186, 230, 253))
+        b.l([(8, 30), (92, 30)], b.C1, 1.2); b.e(94, 31, 2.4, None, (254, 240, 138)); b.r(2, 35, 12, 38, 1, (200, 205, 215)); b.r(88, 35, 98, 38, 1, (200, 205, 215))
+    for x in (24, 76):
+        b.e(x, 42, 9, None, (20, 20, 24)); b.e(x, 42, 5, None, b.C1)
+        with b(x, 42, b.u * _P2 * 4): [b.l([(0, 0), (4.6 * math.cos(a), 4.6 * math.sin(a))], (120, 120, 130), .7) for a in (0, 1.57, 3.14, 4.71)]
+    for q in range(3): z = (b.u * 2 + q / 3.0) % 1; b.e(-2 - z * 8, 38 - z * 6, 2 + 3 * z, None, b.M((220, 225, 235), 180 * (1 - z)))
+
+@_nd('og_milkshake', 'Ly milkshake diner', _OG, 1.45, 9, 88, 74, ['#FFFFFF', '#F9A8D4', '#DC2626'])
+def _v(b):
+    b.l([(60, 2), (52, 50)], (239, 68, 68), 4); b.l([(60, 2), (52, 50)], b.C1, 1.2)
+    for q in range(5): b.e(32 + q * 9, 40 - 3 * (q % 2), 10, None, b.C1)
+    y = 22 + 1.5 * b.s_(2); b.cl([(54, y + 4), (56, y - 6)], (22, 101, 52), .8); b.e(52, y + 6, 7, None, b.C3); b.e(50, y + 4, 2, None, b.M(b.TR, 200))
+    b.p([(24, 44), (76, 44), (64, 110), (36, 110)], b.C2); b.p([(28, 44), (36, 44), (42, 108), (38, 108)], b.M(b.TR, 90))
+    b.r(34, 110, 66, 114, 2, b.pha(b.C2, b.C3, .3)); b.r(46, 114, 54, 128, 1, b.C1); b.e(50, 132, 18, 5, b.C1)
+
+@_nd('og_giay_patin', 'Giày patin retro', _OG, 1, 11, 12, 82, ['#FFFFFF', '#F472B6', '#7C3AED'])
+def _v(b):
+    with b(50, 46, .08 * b.s_(2)):
+        b.c([(-14, -38), (8, -38), (10, 0), (36, 8), (40, 22), (-24, 22), (-26, 0)], b.C2)
+        b.r(-18, -38, 6, -32, 2, b.C1)
+        for q in range(4): b.l([(-12, -26 + q * 7), (6, -26 + q * 7)], b.C1, 1.2)
+        b.r(-28, 20, 42, 26, 3, b.C3); b.e(-30, 18, 4, None, b.C1)
+    for x in (-14, 6, 26):
+        b.e(50 + x, 78, 8, None, b.C3)
+        with b(50 + x, 78, b.u * _P2 * 3): b.e(0, 0, 5, None, (250, 204, 21)); b.l([(-4, 0), (4, 0)], b.C3, 1)
+    for q in range(3): z = (b.u * 2 + q / 3.0) % 1; b.l([(10 - z * 6, 60 + q * 8), (2 - z * 6, 60 + q * 8)], b.M(b.C1, 220 * (1 - z)), 1.2)
+
+@_nd('og_chong_dia', 'Chồng đĩa than', _OG, .90, 14, 12, 80, ['#FDE68A', '#111111', '#2563EB'])
+def _v(b):
+    for q, f in enumerate(((239, 68, 68), (34, 197, 94), (37, 99, 235), (245, 158, 11))):
+        y = 78 - q * 9; g = 1.5 * b.s_(1, q * .2) if q == 3 else 0
+        b.r(8 + q * 2 + g, y - 6, 92 - q * 2 + g, y, 2, (20, 20, 24)); b.r(10 + q * 2 + g, y - 7, 90 - q * 2 + g, y - 2, 2, f)
+    with b(50, 30, b.u * _P2):
+        b.e(0, 0, 26, 12, b.C2); [b.a(0, 0, 26 * k, 12 * k, 0, 360, (50, 50, 56), .4) for k in (.85, .7)]; b.e(0, 0, 9, 4, b.C1); b.e(0, 0, 1.6, .8, b.C2)
+
+@_nd('og_tai_nghe', 'Tai nghe cổ', _OG, .90, 12, 88, 78, ['#FDE68A', '#78350F', '#1C1917'], .2)
+def _v(b):
+    k = 1 + .04 * max(0, b.s_(4)) ** 2
+    with b(50, 46, .06 * b.s_(2), k):
+        b.a(0, 4, 34, 34, 185, 355, b.C3, 6); b.a(0, 4, 34, 34, 200, 340, b.C2, 2.4)
+        for e in (-1, 1): b.r(e * 34 - 10, -2, e * 34 + 10, 30, 8, b.C3); b.r(e * 34 - 7, 1, e * 34 + 7, 27, 6, b.C2); b.e(e * 34, 14, 5, None, b.C1)
+    _not_bay(b, 50, 30, 3, 26, 7, b.C1)
+
+@_nd('og_ve_nhac_hoi', 'Vé nhạc hội ADMIT ONE', _OG, .50, 18, 12, 84, ['#FFF7E0', '#E11D48', '#7C2D12'], .2)
+def _v(b):
+    with b(50, 25, .06 * b.s_(1)):
+        b.p([(-46, -20), (46, -20), (46, -6)] + [(46 - 3 * math.sin(t), -6 + t * 2) for t in b.np.linspace(0, math.pi, 6)] + [(46, 20), (-46, 20), (-46, 6)] + [(-46 + 3 * math.sin(t), 6 - t * 2) for t in b.np.linspace(0, math.pi, 6)], b.C2)
+        for q in range(9): b.e(24, -16 + q * 4, .7, None, b.C1)
+        b.chu('ADMIT', -10, -7, 50, 10, b.C1); b.chu('ONE', -10, 7, 30, 10, b.C1)
+        b.chu('Nº 1960', 35, 0, 16, 5, b.C1)
+
+@_nd('og_bao_thuc', 'Đồng hồ báo thức cổ', _OG, 1.10, 10, 88, 74, ['#FFFFFF', '#14B8A6', '#134E4A'])
+def _v(b):
+    reo = (b.u * 2) % 1 < .5; d = .12 * math.sin(b.u * _P2 * 30) if reo else 0
+    with b(50, 58, d):
+        for e in (-1, 1): b.e(e * 22, -36, 12, 9, b.C2, e * .5); b.l([(e * 14, -30), (e * 18, -26)], b.C3, 2)
+        b.l([(0, -44), (0, -38)], b.C3, 2); b.r(-6, -46, 6, -42, 1, b.C3)
+        for e in (-1, 1): b.l([(e * 20, 28), (e * 28, 40)], b.C3, 3)
+        b.e(0, 0, 34, None, b.C3); b.e(0, 0, 30, None, b.C2); b.e(0, 0, 25, None, b.C1)
+        for q in range(12): a = q * _P2 / 12; b.e(21 * math.cos(a), 21 * math.sin(a), 1.2 if q % 3 else 2, None, b.C3)
+        a = b.u * _P2 - math.pi / 2; b.l([(0, 0), (17 * math.cos(a), 17 * math.sin(a))], b.C3, 1.4); b.l([(0, 0), (0, -12)], b.C3, 2.4); b.e(0, 0, 2.4, None, (239, 68, 68))
+    if reo:
+        for e in (-1, 1): b.cl([(50 + e * 40, 14), (50 + e * 46, 18), (50 + e * 44, 26)], b.C3, 1.2)
+
+@_nd('og_danh_may', 'Máy đánh chữ', _OG, .85, 14, 86, 80, ['#FFFBEB', '#475569', '#1E293B'], .1)
+def _v(b):
+    n = int(b.u * 12); L = (b.u * 12) % 1
+    b.r(26, 2, 74, 40, 1, b.C1); [b.l([(32, 10 + q * 6), (32 + (40 if q < n % 5 else 40 * L if q == n % 5 else 0), 10 + q * 6)], b.M((60, 60, 70), 200), .8) for q in range(5)]
+    b.r(14, 36, 86, 44, 4, b.C3); b.e(12, 40, 4, None, b.C3); b.e(88, 40, 4, None, b.C3)
+    b.c([(6, 82), (12, 46), (88, 46), (94, 82)], b.C2)
+    for r_ in range(3):
+        for q in range(8 - r_):
+            x = 22 + r_ * 4 + q * 8; y = 58 + r_ * 8; an = 1.2 if (q + r_ * 3) == n % 21 % (8 - r_) + r_ * 3 else 0
+            b.e(x, y + an, 3, None, b.C3); b.e(x, y + an - .4, 2.4, None, b.C1)
+    b.r(30, 78, 70, 81, 1.4, b.C1)
+
+@_nd('og_hop_nhac', 'Hộp nhạc lên dây cót', _OG, 1, 11, 12, 80, ['#FDE68A', '#B45309', '#5B2A0A'], .3)
+def _v(b):
+    _not_bay(b, 50, 34, 4, 30, 8, (255, 214, 120))
+    with b(50, 42, -.6 - .3 * max(0, b.s_(1))): b.r(-40, -3, 0, 3, 2, b.C3); b.r(-40, -3, 0, 2, 2, b.C2)
+    b.r(12, 44, 88, 90, 4, b.C3); b.r(14, 46, 86, 88, 3, b.C2); b.r(14, 56, 86, 60, 0, b.C3)
+    b.r(30, 66, 70, 80, 2, b.pha(b.C2, b.C1, .3)); b.tim(50, 73, 8, (220, 38, 38))
+    with b(90, 68, b.u * _P2): b.l([(0, 0), (0, -8)], b.C1, 2); b.l([(0, -8), (5, -8)], b.C1, 2); b.e(5, -8, 2, None, b.C1)
+
+@_nd('og_bang_coi', 'Máy băng cối (reel)', _OG, 1.05, 12, 88, 76, ['#E2E8F0', '#64748B', '#0F172A'], .1)
+def _v(b):
+    b.r(6, 6, 94, 102, 5, b.C3); b.r(8, 8, 92, 100, 4, b.C2)
+    for x in (30, 70):
+        with b(x, 34, b.u * _P2 * (1 if x < 50 else 2)):
+            b.e(0, 0, 19, None, (200, 205, 215)); b.e(0, 0, 14 if x < 50 else 10, None, (80, 60, 40)); b.e(0, 0, 5, None, (200, 205, 215))
+            for a in (0, 2.09, 4.19): b.e(11 * math.cos(a), 11 * math.sin(a), 4, None, b.C3)
+            b.e(0, 0, 2, None, b.C3)
+    b.l([(16, 46), (30, 70), (70, 70), (84, 46)], (80, 60, 40), 1); b.r(36, 66, 64, 74, 2, b.C1)
+    for q in range(4): b.r(18 + q * 18, 82, 28 + q * 18, 92, 2, (239, 68, 68) if q == 1 else b.C1)
+    for q in range(2): a = b.u * _P2 * 3; b.l([(48 + q * 4, 58), (48 + q * 4 + 2 * math.sin(a + q), 54)], b.C1, .5)
+
+@_nd('og_mic_dung', 'Micro chân đứng & đèn chiếu', _OG, 1.30, 11, 12, 72, ['#FFFBEB', '#94A3B8', '#1E293B'], .7)
+def _v(b):
+    a = .12 * b.s_(1)
+    b.p([(50 + 12, 0), (50 - 12, 0), (50 - 40 + 60 * a, 130), (50 + 40 + 60 * a, 130)], b.M(b.C1, 60))
+    b.e(50 + 60 * a * 1.0, 126, 40, 6, b.M(b.C1, 80))
+    b.l([(50, 40), (50, 120)], b.C3, 2.4); b.l([(50, 120), (34, 128)], b.C3, 2.4); b.l([(50, 120), (66, 128)], b.C3, 2.4); b.l([(50, 120), (50, 128)], b.C3, 2.4)
+    b.r(44, 18, 56, 44, 6, b.C2)
+    for q in range(5): b.l([(45, 22 + q * 4), (55, 22 + q * 4)], b.C3, .6)
+    b.r(46, 42, 54, 46, 1, b.C3); b.lap(70, 26, 7, .3)
+
+@_nd('og_hoa_dia', 'Hoa hồng trên đĩa than', _OG, 1, 12, 88, 78, ['#FFE4E6', '#E11D48', '#14532D'], .3)
+def _v(b):
+    with b(50, 50, b.u * _P2 / 2):
+        b.e(0, 0, 44, None, (16, 16, 20)); [b.a(0, 0, r, r, 0, 360, (50, 50, 56), .4) for r in (38, 32, 26)]; b.e(0, 0, 14, None, (245, 220, 190)); b.e(0, 0, 2, None, (16, 16, 20))
+    with b(62, 62, -.6 + .05 * b.s_(1)):
+        b.l([(0, 0), (0, 40)], b.C3, 2); b.e(-6, 20, 8, 3, b.C3, -.6); b.e(6, 28, 8, 3, b.C3, .6)
+        b.e(0, -6, 12, 10, b.pha(b.C2, (0, 0, 0), .2)); b.e(0, -8, 10, 9, b.C2)
+        for q in range(3): b.a(0, -8, 3 + q * 2.6, 3 + q * 2.4, q * 70, q * 70 + 220, b.pha(b.C2, (0, 0, 0), .3), .8)
+
+# ---------------------------------------------------------------- CHỮ TRANG TRÍ
+@_nd('og_retro_hits', 'Retro Hits hoàng hôn', _OG, .50, 28, 50, 14, ['#FFFFFF', '#F97316', '#7E22CE'], .5)
+def _v(b):
+    R = 19; cx, cy = 50, 21
+    for q, f in enumerate(((254, 240, 138), (253, 186, 116), (249, 115, 22), (236, 72, 153), (168, 85, 247))):
+        y0 = cy - R + q * 6.4; y1 = y0 + (4.6 if q < 4 else 6.4); w0 = math.sqrt(max(0, R * R - (cy - y0) ** 2)); w1 = math.sqrt(max(0, R * R - min(R, abs(cy - y1)) ** 2))
+        b.p([(cx - w0, y0), (cx + w0, y0), (cx + w1, y1), (cx - w1, y1)], f)
+    b.chu('RETRO', 50, 33, 76, 15, b.C1, 1.2, b.C3); b.chu('HITS', 50, 44, 26, 6, b.C1, .6, b.C3)
+    for q in range(3): y = 25.5 + q * 1.6; b.l([(14 + q * 6, y), (86 - q * 6, y)], b.M(b.C3, 200 - q * 60), .5)
+
+@_nd('og_classic_hits', 'Classic Hits con dấu', _OG, 1, 11, 88, 22, ['#FFF7E0', '#B91C1C', '#FFF7E0'], .2)
+def _v(b):
+    with b(50, 50, .08 * b.s_(1)):
+        _con_dau(b, 0, 0, 44, b.C2, b.C1)
+        b.chu('CLASSIC', 0, -8, 56, 14, b.C2); b.chu('HITS', 0, 10, 40, 14, b.C2)
+        for e in (-1, 1): b.sao(e * 22, 26, 4, b.C2, 0, .45, 5)
+        b.sao(0, 28, 5, b.C2, 0, .45, 5); b.sao(0, -28, 5, b.C2, b.u * _P2 / 5, .45, 5)
+
+@_nd('og_since', 'Tem ★ Since 1960 ★', _OG, 1, 11, 12, 22, ['#1F2937', '#D4AF37', '#FFF7E0'], .4)
+def _v(b):
+    with b(50, 50, 0):
+        b.e(0, 0, 46, None, b.C2); b.e(0, 0, 42, None, b.C3); b.a(0, 0, 38, 38, 0, 360, b.C2, .8); b.a(0, 0, 26, 26, 0, 360, b.C2, .8)
+        for q in range(18): a = q * _P2 / 18; b.sao(32 * math.cos(a), 32 * math.sin(a), 2.6 * (.75 + .35 * max(0, b.s_(1, q / 18.0))), b.C2, a, .45, 5)
+    b.chu('SINCE', 50, 42, 30, 8, b.C2); b.chu('1960', 50, 56, 38, 13, b.C1)
+
+@_nd('og_vintage_vibes', 'Vintage Vibes', _OG, .42, 28, 50, 14, ['#FFF7ED', '#C2410C', '#431407'], .4)
+def _v(b):
+    b.chu('Vintage', 50, 15, 74, 22, b.C2, 1.0, b.C1); b.chu('· VIBES ·', 50, 34, 44, 7, b.C3)
+    for e in (-1, 1): b.cl([(50 + e * 26, 34), (50 + e * 38, 34 + 2 * math.sin(b.u * _P2)), (50 + e * 46, 32)], b.C2, .8)
+    b.lap(92, 6, 5, .3)
+
+@_nd('og_memory_lane', 'Biển đường Memory Lane', _OG, .80, 18, 88, 20, ['#FFFFFF', '#15803D', '#14532D'], .1)
+def _v(b):
+    b.r(46, 30, 54, 80, 1, (120, 125, 135))
+    with b(50, 24, .05 * b.s_(1)):
+        b.r(-46, -16, 46, 16, 4, b.C1); b.r(-44, -14, 44, 14, 3, b.C2)
+        b.l([(-42, -12), (42, -12), (42, 12), (-42, 12), (-42, -12)], b.C1, .7)
+        b.chu('MEMORY LANE', 0, 0, 74, 12, b.C1)
+    b.e(50, 80, 10, 2, b.M((0, 0, 0), 60))
+
+@_nd('og_hits_60s', 'Hits of the 60s', _OG, .48, 26, 50, 14, ['#FFFFFF', '#EC4899', '#0EA5E9'], .4)
+def _v(b):
+    for q in range(5): b.e(10 + q * 20, 24, 8 + 2 * b.s_(2, q * .2), None, b.M(b.C3 if q % 2 else b.C2, 90))
+    b.chu('HITS OF THE', 50, 12, 56, 8, b.C1, .5, b.C3); b.chu("60's", 50, 31, 50, 24, b.C2, 1.4, b.C1)
+
+@_nd('og_ky_uc', 'Ký ức ngọt ngào', _OG, .42, 30, 50, 14, ['#FFF1F2', '#F43F5E', '#881337'], .6)
+def _v(b):
+    b.chu('Ký ức', 50, 14, 46, 18, b.C2, 1.2, b.C1); b.chu('NGỌT NGÀO', 50, 33, 56, 9, b.C1, .6, b.C3)
+    for e in (-1, 1): b.tim(50 + e * 36, 18 + 2 * b.s_(2, e * .25), 9 * (1 + .1 * b.s_(2)), b.C2)
+
+@_nd('og_tinh_ca_xua', 'Những bản tình ca xưa', _OG, .40, 32, 50, 14, ['#FEF3C7', '#B45309', '#3B1F0A'], .4)
+def _v(b):
+    b.r(2, 4, 98, 36, 6, b.M(b.C3, 215))
+    b.chu('NHỮNG BẢN', 50, 12, 40, 6, b.C1); b.chu('TÌNH CA XƯA', 50, 25, 80, 13, b.C2, .5, b.C3)
+    for e in (-1, 1): b.not_nhac(50 + e * 44, 20 + 1.5 * b.s_(2, e * .25), 7, b.C2, e > 0)
+
+@_nd('og_timeless', 'Timeless Melodies', _OG, .42, 28, 50, 14, ['#F8FAFC', '#94A3B8', '#0F172A'], .5)
+def _v(b):
+    b.chu('TIMELESS', 50, 14, 76, 16, b.C1, .8, b.C3); b.chu('— melodies —', 50, 32, 50, 8, b.C2)
+    x = 12 + 76 * ((b.u * 2) % 1); b.p([(x - 4, 5), (x + 2, 5), (x - 4, 23), (x - 10, 23)], b.M(b.TR, 90))
+
+@_nd('og_tem_100', 'Tem 100% Oldies', _OG, 1, 11, 88, 22, ['#FDE68A', '#7C2D12', '#FDE68A'], .2)
+def _v(b):
+    with b(50, 50, -.18 + .05 * b.s_(1)):
+        _con_dau(b, 0, 0, 44, b.C2, b.C1, 22)
+        b.chu('100%', 0, -6, 50, 20, b.C2); b.chu('OLDIES', 0, 14, 42, 9, b.C2)
+        b.l([(-26, 22), (26, 22)], b.C2, .8); b.l([(-26, -22), (26, -22)], b.C2, .8)
+
+@_nd('og_dem_nhac', 'Đêm nhạc xưa (poster)', _OG, 1.30, 12, 12, 70, ['#FEF3C7', '#DC2626', '#1C1917'], .5)
+def _v(b):
+    b.r(6, 4, 94, 126, 3, b.C3); b.r(9, 7, 91, 123, 2, b.C1)
+    with b(50, 40, b.u * _P2 / 16):
+        for q in range(16): a = q * _P2 / 16; b.p([(0, 0), (40 * math.cos(a - .1), 40 * math.sin(a - .1)), (40 * math.cos(a + .1), 40 * math.sin(a + .1))], b.M(b.C2, 70))
+    b.r(9, 7, 91, 9, 0, b.C1)
+    b.e(50, 40, 18, None, b.C3); b.not_nhac(50, 42, 22, b.C1, True)
+    b.chu('ĐÊM NHẠC', 50, 72, 70, 13, b.C2); b.chu('XƯA', 50, 90, 50, 18, b.C3)
+    b.l([(18, 102), (82, 102)], b.C3, .6); b.chu('LIVE • 8 PM', 50, 112, 50, 7, b.C3)
+
+# ======== 9.35.0: nhóm "Chữ Oldies" (chữ tiếng Anh nhiều kiểu) ========
+_OGC = 'Chữ Oldies'
+def _bong_den_vien(b, x0, y0, x1, y1, buoc=5.0, f=(255, 236, 160), r=1.0):      # viền bóng đèn chạy kiểu rạp hát
+    ds = []
+    x = x0
+    while x <= x1: ds.append((x, y0)); x += buoc
+    y = y0 + buoc
+    while y <= y1: ds.append((x1, y)); y += buoc
+    x = x1 - buoc
+    while x >= x0: ds.append((x, y1)); x -= buoc
+    y = y1 - buoc
+    while y > y0: ds.append((x0, y)); y -= buoc
+    n = int(b.u * 9)
+    for q, (x, y) in enumerate(ds):
+        on = (q + n) % 3 == 0
+        b.e(x, y, r * (1.25 if on else 1), None, f if on else b.pha(f, (60, 40, 20), .55))
+
+def _chu_noi(b, t, x, y, w, h, f, sau, k=6, d=.5):      # chữ nổi 3D (đẩy lớp bóng xuống dưới - phải)
+    for q in range(k, 0, -1): b.chu(t, x + q * d * .6, y + q * d, w, h, sau)
+    b.chu(t, x, y, w, h, f)
+
+@_nd('ogc_now_playing', 'NOW PLAYING bảng đèn rạp hát', _OGC, .42, 30, 50, 14, ['#FFF1C1', '#DC2626', '#1C1917'], .6)
+def _v(b):
+    b.r(2, 2, 98, 40, 3, b.C3); b.r(6, 6, 94, 36, 2, b.C2); _bong_den_vien(b, 4, 4, 96, 38, 4.6, b.C1, .9)
+    b.chu('NOW PLAYING', 50, 16, 76, 12, b.C1, .6, b.C3); b.chu('OLDIES • ALL NIGHT', 50, 29, 50, 5, b.C1)
+
+@_nd('ogc_relax', 'Relax & Enjoy chữ viết', _OGC, .40, 28, 50, 14, ['#FFFFFF', '#93C5FD', '#1E3A8A'], .5)
+def _v(b):
+    b.chu('Relax', 36, 14, 50, 20, b.C1, 1.0, b.C3); b.chu('& Enjoy', 66, 30, 40, 12, b.C2, .8, b.C3)
+    b.cl([(14, 39), (40, 37 + 1.5 * b.s_(1)), (66, 40), (90, 38)], b.C2, 1)
+
+@_nd('ogc_radio', 'Oldies Radio mặt dò đài', _OGC, .45, 28, 50, 14, ['#FEF3C7', '#B45309', '#1C1917'], .3)
+def _v(b):
+    b.r(2, 2, 98, 43, 6, b.C3); b.r(5, 5, 95, 40, 5, b.C2)
+    b.chu('OLDIES RADIO', 50, 13, 70, 10, b.C1, .4, b.C3)
+    b.r(10, 22, 90, 36, 2, b.C1)
+    for q in range(17): x = 14 + q * 4.5; b.l([(x, 23), (x, 26 if q % 2 else 28)], b.C3, .5)
+    for q, t in enumerate(('88', '92', '96', '100', '104', '108')): b.chu(t, 14 + q * 14.4, 32, 8, 4, b.C3)
+    x = 14 + 72 * (.5 + .45 * math.sin(b.u * _P2)); b.l([(x, 22.5), (x, 35.5)], (220, 38, 38), 1.2)
+
+@_nd('ogc_hit_parade', 'Hit Parade ruy băng', _OGC, .40, 30, 50, 14, ['#FFFFFF', '#2563EB', '#1E3A8A'], .3)
+def _v(b):
+    for e in (-1, 1): b.p([(50 + e * 34, 14), (50 + e * 48, 14), (50 + e * 43, 22), (50 + e * 48, 30), (50 + e * 34, 30)], b.C3)
+    b.r(12, 8, 88, 28, 1, b.C2); b.chu('HIT PARADE', 50, 18, 66, 12, b.C1)
+    for q in range(5): b.sao(30 + q * 10, 35, 2.6 * (.8 + .3 * b.s_(2, q * .2)), (250, 204, 21), 0, .45, 5)
+
+@_nd('ogc_classic_love', 'Classic Love Songs', _OGC, .45, 30, 50, 14, ['#FFE4E6', '#E11D48', '#4C0519'], .7)
+def _v(b):
+    b.chu('CLASSIC', 50, 9, 40, 7, b.C1, .4, b.C3); b.chu('Love Songs', 50, 25, 84, 20, b.C2, 1.2, b.C1)
+    for q, X, Y, a, z in b.bay(4, 50, 40, 8, 80): b.tim(X, Y, 2.5 + 2 * z, b.M(b.C2, a))
+
+@_nd('ogc_best_70s', "Best of the 70's chữ nổi 3D", _OGC, .45, 28, 50, 14, ['#FDE047', '#F97316', '#7C2D12'], .3)
+def _v(b):
+    b.chu('BEST OF THE', 50, 9, 44, 7, b.C1, .4, b.C3)
+    with b(0, 1.2 * b.s_(2)): _chu_noi(b, "70's", 50, 27, 54, 24, b.C1, b.C3, 7, .45)
+
+@_nd('ogc_feel_good', 'Feel Good Oldies mặt trời', _OGC, .48, 28, 50, 14, ['#FFFFFF', '#FBBF24', '#EA580C'], .6)
+def _v(b):
+    with b(50, 22, b.u * _P2 / 12):
+        for q in range(12): a = q * _P2 / 12; b.p([(0, 0), (30 * math.cos(a - .1), 30 * math.sin(a - .1)), (30 * math.cos(a + .1), 30 * math.sin(a + .1))], b.M(b.C2, 110))
+    b.e(50, 22, 18, None, b.C2)
+    b.chu('FEEL GOOD', 50, 18, 60, 11, b.C1, .6, b.C3); b.chu('OLDIES', 50, 32, 50, 9, b.C1, .5, b.C3)
+
+@_nd('ogc_late_night', 'Late Night Oldies trăng sao', _OGC, .48, 28, 50, 14, ['#E0E7FF', '#818CF8', '#1E1B4B'], .7)
+def _v(b):
+    b.r(2, 4, 98, 44, 10, b.M(b.C3, 220))
+    b.p([(16 + 9 * math.cos(t), 18 + 9 * math.sin(t)) for t in b.np.linspace(.9, 5.4, 26)] + [(21 + 7 * math.cos(t), 15 + 7 * math.sin(t)) for t in b.np.linspace(4.9, 1.4, 26)], (253, 230, 138))
+    for q, (x, y) in enumerate(((84, 10), (92, 20), (78, 36), (30, 38))): b.sao(x, y, 2 * (.6 + .5 * b.s_(1, q * .3)), b.C1, 0, .45, 4)
+    b.chu('LATE NIGHT', 56, 18, 56, 11, b.C1); b.chu('O L D I E S', 56, 32, 44, 7, b.C2)
+
+@_nd('ogc_sunday', 'Sunday Morning Oldies', _OGC, .45, 28, 50, 14, ['#FFFBEB', '#F59E0B', '#78350F'], .3)
+def _v(b):
+    b.chu('Sunday', 50, 13, 56, 18, b.C2, .8, b.C3); b.chu('MORNING OLDIES', 50, 32, 64, 7, b.C1, .5, b.C3)
+    for e in (-1, 1): b.cl([(50 + e * 32, 38), (50 + e * 44, 38 + 1.2 * math.sin(b.u * _P2))], b.C2, .8)
+
+@_nd('ogc_easy', 'Easy Listening sóng mềm', _OGC, .42, 28, 50, 14, ['#ECFEFF', '#22D3EE', '#155E75'], .5)
+def _v(b):
+    for q in range(3): b.cl([(x, 34 + q * 2.4 + 1.6 * math.sin(x * .12 + b.u * _P2 + q)) for x in range(6, 96, 4)], b.M(b.C2, 220 - q * 60), .9)
+    b.chu('EASY', 50, 12, 40, 12, b.C1, .6, b.C3); b.chu('LISTENING', 50, 25, 66, 10, b.C2, .5, b.C3)
+
+@_nd('ogc_legends', 'Legends Never Die vương miện', _OGC, .50, 28, 50, 14, ['#FFF7D6', '#E6B422', '#1C1917'], .5)
+def _v(b):
+    with b(50, 10, 0, 1 + .05 * b.s_(2)):
+        b.p([(-14, 6), (-14, -4), (-8, 1), (0, -8), (8, 1), (14, -4), (14, 6)], b.C2); [b.e(x, y, 1.4, None, (220, 38, 38)) for x, y in ((-14, -4), (0, -8), (14, -4))]
+    b.chu('LEGENDS', 50, 26, 70, 14, b.C2, .8, b.C3); b.chu('NEVER DIE', 50, 40, 40, 7, b.C1, .4, b.C3)
+
+@_nd('ogc_golden_mel', 'Golden Melodies lấp lánh', _OGC, .42, 28, 50, 14, ['#FFFBEB', '#FACC15', '#713F12'], .8)
+def _v(b):
+    b.chu('Golden', 50, 15, 60, 20, b.C2, 1.0, b.C3); b.chu('MELODIES', 50, 33, 46, 8, b.C1, .4, b.C3)
+    for q, X, Y, a, z in b.bay(6, 50, 38, 34, 90): b.lap(X, Y, 2 + 3 * z, q * .17)
+
+@_nd('ogc_music_life', 'Music is Life', _OGC, .42, 26, 50, 14, ['#FFFFFF', '#F43F5E', '#0F172A'], .4)
+def _v(b):
+    b.chu('MUSIC', 34, 14, 50, 14, b.C1, .6, b.C3); b.chu('is', 64, 14, 10, 8, b.C2); b.chu('LIFE', 50, 32, 40, 14, b.C2, .6, b.C3)
+    k = 1 + .14 * max(0, b.s_(2)) ** 3; b.tim(84, 14, 14 * k, b.C2); b.not_nhac(84, 15, 8, b.C1, False)
+
+@_nd('ogc_turn_up', 'Turn It Up nút âm lượng', _OGC, .40, 26, 50, 14, ['#FFFFFF', '#22C55E', '#111827'], .4)
+def _v(b):
+    b.r(2, 4, 98, 36, 8, b.C3)
+    b.p([(8, 16), (14, 16), (20, 11), (20, 29), (14, 24), (8, 24)], b.C1)
+    for q in range(8):
+        h = 3 + q * 2.2; on = q <= int((.5 + .5 * math.sin(b.u * _P2)) * 8)
+        b.r(25 + q * 3.4, 30 - h, 27.4 + q * 3.4, 30, .4, b.C2 if on else b.M(b.C1, 50))
+    b.chu('TURN IT UP', 72, 20, 44, 10, b.C1)
+
+@_nd('ogc_press_play', 'Press Play', _OGC, .40, 26, 50, 14, ['#FFFFFF', '#EF4444', '#1F2937'], .4)
+def _v(b):
+    k = 1 + .08 * max(0, b.s_(2)) ** 2
+    with b(16, 20, 0, k): b.e(0, 0, 13, None, b.C2); b.p([(-4, -6), (7, 0), (-4, 6)], b.C1)
+    b.chu('PRESS', 62, 13, 40, 10, b.C1, .5, b.C3); b.chu('PLAY', 62, 28, 48, 14, b.C2, .6, b.C3)
+
+@_nd('ogc_side_a', 'SIDE A nhãn băng cassette', _OGC, .40, 26, 50, 14, ['#FFF7E0', '#F97316', '#1F2937'], .1)
+def _v(b):
+    b.r(2, 4, 98, 36, 2, b.C1); b.r(2, 4, 98, 12, 2, b.C2); b.chu('SIDE', 14, 8, 14, 5, b.C1); b.chu('A', 90, 8, 8, 6, b.C1)
+    for q in range(3): b.l([(8, 18 + q * 6), (92, 18 + q * 6)], b.M(b.C3, 60), .4)
+    b.chu('Oldies Mix', 50, 22, 62, 12, b.C3)
+    b.chu('90 min', 86, 33, 14, 4, b.C2)
+
+@_nd('ogc_vinyl_session', 'Vinyl Session', _OGC, .42, 28, 50, 14, ['#FFFFFF', '#A3A3A3', '#0A0A0A'], .3)
+def _v(b):
+    with b(84, 21, b.u * _P2): b.e(0, 0, 16, None, b.C3); [b.a(0, 0, r, r, 0, 360, (45, 45, 50), .4) for r in (14, 11.5, 9)]; b.e(0, 0, 6, None, (220, 38, 38)); b.e(0, 0, 1, None, b.C1); b.p([(0, 0), (16 * math.cos(-.7), 16 * math.sin(-.7)), (16 * math.cos(-.45), 16 * math.sin(-.45))], b.M(b.C1, 50))
+    b.chu('VINYL', 38, 15, 58, 14, b.C1, .6, b.C3); b.chu('SESSION', 38, 30, 46, 8, b.C2, .4, b.C3)
+
+@_nd('ogc_soulful_sunday', 'Soulful Sunday', _OGC, .42, 28, 50, 14, ['#FFF7ED', '#C2410C', '#431407'], .5)
+def _v(b):
+    b.r(2, 4, 98, 38, 17, b.C3); b.chu('Soulful', 50, 15, 56, 16, b.C1, .6, b.C2); b.chu('SUNDAY', 50, 30, 36, 8, b.C2)
+
+@_nd('ogc_jukebox_fav', 'Jukebox Favorites', _OGC, .45, 30, 50, 14, ['#FFFFFF', '#F472B6', '#38BDF8'], .7)
+def _v(b):
+    b.a(50, 46, 46, 40, 180, 360, b.C3, 3); b.a(50, 46, 42, 36, 180, 360, b.C2, 2.4)
+    for q in range(7): b.e(50 + 44 * math.cos(math.pi + q * math.pi / 6), 46 + 38 * math.sin(math.pi + q * math.pi / 6), 1.4, None, b.C1 if (q + int(b.u * 6)) % 2 else b.C3)
+    b.chu('JUKEBOX', 50, 26, 60, 12, b.C1, .6, b.C2); b.chu('FAVORITES', 50, 39, 50, 7, b.C1, .4, b.C3)
+
+@_nd('ogc_fm', 'Retro FM 88.5', _OGC, .38, 26, 50, 14, ['#FFFFFF', '#F59E0B', '#0F172A'], .8)
+def _v(b):
+    b.r(2, 3, 98, 35, 5, b.C3)
+    b.chu('RETRO', 26, 13, 36, 10, b.C1); b.chu('FM', 26, 26, 20, 9, b.C2)
+    s = _nhap_nhay(b, 1); b.r(50, 8, 94, 30, 2, b.M(b.C2, 40)); b.chu('88.5', 72, 19, 38, 16, b.M(b.C2, 255 * s), .6 * s, b.C3)
+    for q in range(3): z = (b.u * 2 + q / 3.0) % 1; b.a(46, 19, 2 + 6 * z, 2 + 6 * z, -40, 40, b.M(b.C1, 220 * (1 - z)), .6)
+
+@_nd('ogc_remember', 'Remember when... máy đánh chữ', _OGC, .32, 28, 50, 14, ['#1C1917', '#FFF7E0', '#78350F'], .1)
+def _v(b):
+    t = 'Remember when...'; n = min(len(t), int(b.u / .75 * len(t)) + 1) if b.u < .9 else len(t)
+    a = 255 if b.u < .9 else 255 * (1 - (b.u - .9) / .1)
+    b.r(2, 3, 98, 29, 2, b.M(b.C2, 235))
+    b.chu(t[:n] + ('|' if (b.u * 6) % 1 < .5 and b.u < .9 else ''), 50, 16, 8 + 84 * n / len(t), 12, b.M(b.C1, a))
+
+@_nd('ogc_unforget', 'Unforgettable kim tuyến', _OGC, .36, 30, 50, 14, ['#FFFFFF', '#E879F9', '#701A75'], .9)
+def _v(b):
+    b.chu('Unforgettable', 50, 16, 92, 20, b.C1, 1.2, b.C2)
+    for q in range(8): b.lap(8 + q * 12 + 3 * math.sin(q), 6 + (q % 3) * 10, 2.4 * (.5 + .5 * max(0, b.s_(2, q * .13))), q * .13)
+
+@_nd('ogc_night_drive', 'Night Drive synthwave', _OGC, .50, 30, 50, 14, ['#FFFFFF', '#F472B6', '#22D3EE'], .9)
+def _v(b):
+    R = 15
+    for q in range(6):
+        y0 = 6 + q * 3.2; w = math.sqrt(max(0, R * R - (21 - y0) ** 2)); b.r(50 - w, y0, 50 + w, y0 + 2.2, 0, b.pha((253, 224, 71), (236, 72, 153), q / 5.0))
+    for q in range(6): y = 32 + q * (2 + q * .5) + ((b.u * 4) % 1) * (2 + q * .5); b.l([(2, y), (98, y)], b.M(b.C3, 180), .4) if y < 50 else None
+    for q in range(-5, 6): b.l([(50 + q * 3, 32), (50 + q * 16, 50)], b.M(b.C3, 140), .35)
+    b.chu('NIGHT DRIVE', 50, 26, 84, 14, b.C1, 1.2, b.C2)
+
+@_nd('ogc_chill_board', 'Chill Oldies bảng phấn', _OGC, .60, 22, 50, 14, ['#FFFFFF', '#3F6212', '#78350F'], .1)
+def _v(b):
+    b.r(2, 2, 98, 58, 3, b.C3); b.r(6, 6, 94, 54, 1, (34, 46, 38))
+    b.chu('Chill', 50, 22, 60, 20, b.M(b.C1, 235)); b.chu('OLDIES', 50, 42, 44, 10, b.M((250, 230, 150), 235))
+    b.cl([(22, 50), (50, 52), (78, 50)], b.M(b.C1, 160), .6); b.r(70, 54, 84, 57, 1, (230, 230, 230))
+    x = 30 + 40 * ((b.u * 2) % 1); b.e(x, 33, .5, None, b.M(b.C1, 120))
+
+@_nd('ogc_top_100', 'Top 100 Oldies huy chương', _OGC, 1, 11, 88, 22, ['#FFF7D6', '#E6B422', '#7A1D1D'], .5)
+def _v(b):
+    for e in (-1, 1): b.p([(50 + e * 6, 60), (50 + e * 20, 96), (50 + e * 12, 92), (50 + e * 6, 100), (50 - e * 4, 64)], b.C3)
+    with b(50, 46, .1 * b.s_(1)):
+        b.sao(0, 0, 40, b.pha(b.C2, b.C3, .3), 0, .82, 16); b.e(0, 0, 32, None, b.C2); b.e(0, 0, 27, None, b.C1); b.a(0, 0, 24, 24, 0, 360, b.C2, .8)
+        b.chu('TOP', 0, -12, 18, 7, b.C3); b.chu('100', 0, 2, 34, 15, b.C3); b.chu('OLDIES', 0, 15, 26, 6, b.C3)
+
+@_nd('ogc_nonstop', 'Nonstop Oldies mũi tên vòng', _OGC, .40, 28, 50, 14, ['#FFFFFF', '#10B981', '#064E3B'], .4)
+def _v(b):
+    with b(14, 20, b.u * _P2):
+        b.a(0, 0, 10, 10, 20, 160, b.C2, 2.4); b.a(0, 0, 10, 10, 200, 340, b.C2, 2.4)
+        b.p([(10 * math.cos(math.radians(160)) - 3, 10 * math.sin(math.radians(160))), (10 * math.cos(math.radians(160)) + 3, 10 * math.sin(math.radians(160))), (10 * math.cos(math.radians(170)), 10 * math.sin(math.radians(170)) + 4)], b.C2)
+        b.p([(10 * math.cos(math.radians(340)) - 3, 10 * math.sin(math.radians(340))), (10 * math.cos(math.radians(340)) + 3, 10 * math.sin(math.radians(340))), (10 * math.cos(math.radians(350)), 10 * math.sin(math.radians(350)) - 4)], b.C2)
+    b.chu('NONSTOP', 60, 14, 64, 12, b.C1, .6, b.C3); b.chu('OLDIES 24/7', 60, 29, 44, 7, b.C2, .4, b.C3)
+
+@_nd('ogc_live', 'LIVE SESSION đèn REC', _OGC, .32, 24, 88, 10, ['#FFFFFF', '#EF4444', '#111111'], .5)
+def _v(b):
+    b.r(2, 3, 98, 29, 5, b.M(b.C3, 220))
+    on = (b.u * 2) % 1 < .55; b.e(12, 16, 5, None, b.C2 if on else b.M(b.C2, 70))
+    b.chu('LIVE', 34, 16, 26, 11, b.C1); b.chu('SESSION', 72, 16, 40, 8, b.C1)
+
+@_nd('ogc_dance', 'Dance All Night', _OGC, .45, 28, 50, 14, ['#FFFFFF', '#A855F7', '#F59E0B'], .8)
+def _v(b):
+    for q, t in enumerate('DANCE'):
+        y = 13 - 3 * max(0, math.sin(b.u * _P2 * 2 + q * .8)); b.chu(t, 18 + q * 16, y, 15, 16, _hsv_t(.75 + q * .05 + b.u, .6, 1.0), .8, (40, 0, 60))
+    b.chu('ALL NIGHT', 50, 34, 50, 9, b.C1, .5, b.C2)
+
+@_nd('ogc_romantic', 'Romantic Ballads hoa hồng', _OGC, .45, 30, 50, 14, ['#FFF1F2', '#BE123C', '#14532D'], .5)
+def _v(b):
+    with b(10, 24, .08 * b.s_(1)):
+        b.l([(0, 2), (2, 18)], b.C3, 1.2); b.e(3, 10, 4, 1.6, b.C3, .6)
+        b.e(0, -2, 7, 6, b.pha(b.C2, (0, 0, 0), .2)); b.e(0, -3, 6, 5.4, b.C2); [b.a(0, -3, 1.5 + q * 1.4, 1.5 + q * 1.3, q * 70, q * 70 + 220, b.pha(b.C2, (0, 0, 0), .3), .6) for q in range(3)]
+    b.chu('Romantic', 56, 16, 66, 18, b.C2, .8, b.C1); b.chu('BALLADS', 56, 34, 40, 8, b.C1, .4, b.C2)
+
+@_nd('ogc_metal_plate', 'Oldies biển kim loại', _OGC, .40, 26, 50, 14, ['#F8FAFC', '#94A3B8', '#334155'], .3)
+def _v(b):
+    b.r(2, 3, 98, 37, 4, b.C3); b.r(4, 5, 96, 35, 3, b.C2)
+    for x, y in ((8, 9), (92, 9), (8, 31), (92, 31)): b.e(x, y, 1.6, None, b.C3); b.l([(x - 1, y), (x + 1, y)], b.C1, .4)
+    _chu_noi(b, 'OLDIES', 50, 19, 66, 18, b.C1, b.C3, 3, .4)
+    x = 4 + 92 * ((b.u * 2) % 1); b.p([(x - 6, 5), (x, 5), (x - 8, 35), (x - 14, 35)], b.M(b.TR, 70))
+
+@_nd('ogc_speech', 'Bong bóng chữ Good Vibes Only', _OGC, .55, 24, 50, 14, ['#111827', '#FFFFFF', '#F472B6'], .2)
+def _v(b):
+    with b(50, 24, .04 * b.s_(1), 1 + .02 * b.s_(2)):
+        b.r(-44, -18, 44, 14, 12, b.C3); b.p([(-20, 13), (-6, 13), (-24, 26)], b.C3)
+        b.r(-46, -20, 42, 12, 12, b.C2); b.p([(-22, 11), (-8, 11), (-26, 24)], b.C2)
+        b.chu('GOOD VIBES', -2, -9, 64, 10, b.C1); b.chu('ONLY', -2, 3, 26, 8, b.C3)
+
+@_nd('ogc_glitch', 'Retro Music chữ nhiễu VHS', _OGC, .38, 28, 50, 14, ['#FFFFFF', '#22D3EE', '#F43F5E'], .6)
+def _v(b):
+    z = (b.u * 3) % 1; lech = 2.4 if z < .08 else .8
+    b.chu('RETRO MUSIC', 50 - lech, 18, 84, 16, b.M(b.C3, 200)); b.chu('RETRO MUSIC', 50 + lech, 18, 84, 16, b.M(b.C2, 200)); b.chu('RETRO MUSIC', 50, 18, 84, 16, b.C1)
+    if z < .08: b.r(4, 14 + 6 * math.sin(b.u * _P2 * 6), 96, 16 + 6 * math.sin(b.u * _P2 * 6), 0, b.M(b.C1, 120))
+    b.chu('PLAY ▶  00:00:00', 50, 33, 40, 4, b.M(b.C1, 200))
+
+for _k in ('og_oldies_neon', 'og_soul', 'og_golden', 'og_rnb', 'og_jazz', 'og_blues', 'og_rock', 'og_doowop', 'og_disco', 'og_funk', 'og_swing', 'og_love_songs',
+           'og_thap_nien', 'og_evergreen', 'og_retro_hits', 'og_classic_hits', 'og_since', 'og_vintage_vibes', 'og_memory_lane', 'og_hits_60s', 'og_timeless',
+           'og_tem_100', 'og_old_gold', 'og_throwback', 'og_golden_era', 'og_sweet_mem', 'og_good_old', 'og_80s'):
+    if _k in KIEU_TT: KIEU_TT[_k]['nhom'] = _OGC      # gom chữ tiếng Anh về 1 nhóm cho dễ tìm
+NHOM_TT = NHOM_TT[:NHOM_TT.index(_OG) + 1] + [_OGC] + NHOM_TT[NHOM_TT.index(_OG) + 1:]
+
+
 def _gop_nhac_gia(tong, fps):
     return nhac_gia(max(2, int(math.ceil(tong * fps)) + 2), fps)
 
@@ -10597,6 +12796,27 @@ def _luu_anh_dong(ds, p, fps):
     ds[0].save(p, 'WEBP', save_all=True, append_images=ds[1:], duration=int(1000 / fps), loop=0, quality=70, method=2)
 
 def tao_thumb_dong(loai, ma):
+    """Như _tao_thumb_dong_goc, thêm 1 ảnh đứng yên (khung giữa) để lưới mẫu không phải chạy hàng trăm ảnh động cùng lúc."""
+    kq = _tao_thumb_dong_goc(loai, ma)
+    try:
+        if kq and kq[1] and kq[1].endswith('.webp'):
+            p = os.path.join(THUMB_DIR, kq[1].rsplit('/', 1)[1]); pt = p[:-5] + '_t.jpg'
+            if os.path.exists(p) and not os.path.exists(pt):
+                from PIL import Image
+                with Image.open(p) as g:
+                    n_ = getattr(g, 'n_frames', 1)
+                    if n_ > 1: g.seek(n_ // 2)
+                    g.convert('RGB').save(pt + '.tmp.jpg', quality=88)
+                os.replace(pt + '.tmp.jpg', pt)
+    except Exception: pass
+    return kq
+
+def anh_tinh_cua(url):
+    """Ảnh đứng yên của 1 ảnh động minh hoạ (nếu đã có)."""
+    if not url or not url.endswith('.webp') or '/thumbs/' not in url: return None
+    return url[:-5] + '_t.jpg' if os.path.exists(os.path.join(THUMB_DIR, url.rsplit('/', 1)[1][:-5] + '_t.jpg')) else None
+
+def _tao_thumb_dong_goc(loai, ma):
     """Ảnh động minh hoạ: loai = 'song' | 'hieu_ung' | 'chuyen'. Lưu đệm nên chỉ dựng 1 lần. Trả về (mã, url|None)."""
     from PIL import Image
     ten = f"dg{3 if loai == 'song' else 6 if loai.startswith('vb_') else 2}_{loai}_" + hashlib.md5(str(ma).encode('utf-8')).hexdigest()[:10] + ".webp"
@@ -10782,7 +13002,7 @@ def tao_preview_tong(cfg, text, video_path='', khung='', logo='', logo_pos='tr',
     doi_xem = {k: khung.get(k) for k in ('doi', 'tg_doi')} if isinstance(khung, dict) else {}
     if len(ds_khung_xem) == 1: khung, ds_khung_xem = ds_khung_xem[0], []
     khung_ok = khung if (isinstance(khung, str) and khung and os.path.exists(khung)) else ''
-    logo_ok = logo if (logo and os.path.exists(logo)) else ''
+    logo_ok = lam_dia_logo(logo, (bo_cuc or {}).get('logo_xoay')) if (logo and os.path.exists(logo)) else ''
     co_loi = bool(cfg)
     co_song = bool(cfg_song and cfg_song.get('kieu') in KIEU_SONG)
     ds_hu = [m for m in (hieu_ung_video or []) if m in HIEU_UNG_VIDEO]
@@ -10970,10 +13190,11 @@ def tao_preview_lop(cfg, text, video_path='', khung='', logo='', logo_pos='tr', 
         viec.append(({**day, 'k': 'khung', 'loai': 'i'}, lambda: _lop_dung(('khung', mt(f_k), pw, ph), '.png', ve_k)))
     elif ds_kh: viec.append(({**day, 'k': 'khung'}, lambda: tong(('khung_n', [mt(f) for f in ds_kh], khung.get('doi'), khung.get('tg_doi')), '.webm', khung=khung)))
     if logo and os.path.exists(logo):
+        logo = lam_dia_logo(logo, (bo_cuc or {}).get('logo_xoay'))
         with Image.open(logo) as g: tl = g.height / float(g.width)
         def ve_l(ra):
             with Image.open(logo) as g: g = g.convert('RGBA'); w = min(g.width, 480); g.resize((w, max(1, int(w * tl))), Image.LANCZOS).save(ra)
-        viec.append(({'k': 'logo', 'loai': 'i', 'kieu': 'rieng', 'tl': tl, 'nam': True}, lambda: _lop_dung(('logo', mt(logo)), '.png', ve_l)))
+        viec.append(({'k': 'logo', 'loai': 'i', 'kieu': 'rieng', 'tl': tl, 'nam': True, 'xoay': (bo_cuc or {}).get('logo_xoay') or ''}, lambda: _lop_dung(('logo', mt(logo)), '.png', ve_l)))
     if cfg_song and isinstance(cfg_song.get('phu'), dict) and cfg_song['phu'].get('kieu') in KIEU_SONG:
         cs2 = {**{k: v for k, v in cfg_song['phu'].items() if k not in ('song_x', 'song_y')}, 'song_x': 50.0, 'song_y': 50.0}; sw2, sh2 = song_hop(cs2, pw, ph)
         viec.append(({**day, 'k': 'song2', 's0': float(cs2.get('song_size') or song_co_mac_dinh(cs2, pw, ph)), 'hop': [sw2 * 100.0 / pw, sh2 * 100.0 / ph], 'nhip': True}, lambda: tong(('song', sorted(cs2.items(), key=str), mt(nhac)), '.webm', cfg_song=cs2, nhac=nhac)))
@@ -11762,6 +13983,9 @@ def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, d
             if getattr(chat_luong, 'nhanh', False):      # chế độ Nhanh nhất: tối đa 30 hình/giây và Full HD
                 if chung_fps > 30: chung_fps = int(round(chung_fps / 2.0)) if chung_fps >= 48 else 30
                 z = min(1.0, 1080.0 / min(w, h)); w, h = int(w * z) // 2 * 2, int(h * z) // 2 * 2; target_size = (w, h)
+            if 0 < min(w, h) < 1080:      # nền 720p hoặc nhỏ hơn -> phóng lên Full HD (cạnh ngắn = 1080)
+                z = 1080.0 / min(w, h); w, h = int(round(w * z / 2)) * 2, int(round(h * z / 2)) * 2; target_size = (w, h)
+                print(f"🔼 [DỰ ÁN {safe_name}] Video nền {w_goc}x{h_goc} -> xuất Full HD {w}x{h}")
             c_goc.close()
         except Exception:
             raise Exception(f"Video nền đầu tiên bị hỏng: {os.path.basename(ds_video[0])}")
@@ -11805,13 +14029,8 @@ def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, d
 
         # -------------- THUẬT TOÁN NỐI (giữ nguyên: chỉ 1 clip thì tách nửa sau + nửa đầu) --------------
         if len(ds_video_hop_le) == 1:
-            v0 = ds_video_hop_le[0]
-            full_dur = get_video_duration(v0)
-            mid_point = full_dur / 2.0
-            segments = [
-                {"path": v0, "trim": (mid_point, full_dur)},
-                {"path": v0, "trim": (0, mid_point)},
-            ]
+            # chỉ 1 video: chạy đúng thứ tự từ đầu tới cuối, hết video thì chuyển cảnh về đầu (không cắt nửa sau lên trước nữa)
+            segments = [{"path": ds_video_hop_le[0], "trim": None}]
         else:
             segments = [{"path": v, "trim": None} for v in ds_video_hop_le]
 
@@ -11833,11 +14052,16 @@ def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, d
                         if not getattr(_lg, 'is_animated', False):      # tên có dấu %, ảnh WebP / CMYK... ffmpeg đọc không chắc -> đổi về PNG chuẩn
                             _p = os.path.abspath(os.path.join(project_temp, 'logo_chuan.png')); _lg.convert('RGBA').save(_p); file_logo_ok = _p
                 except Exception as _e: print(f"⚠️ Không đọc được logo '{os.path.basename(file_logo)}': {str(_e)[:100]}")
+                file_logo_ok = lam_dia_logo(file_logo_ok, (bo_cuc or {}).get('logo_xoay'), project_temp)
                 print(f"🏷️ [DỰ ÁN {safe_name}] Dùng logo kênh (chỉ video nền): {os.path.basename(file_logo)}")
             else:
                 print(f"⚠️ [DỰ ÁN {safe_name}] Không tìm thấy file logo, bỏ qua.")
 
         # Nhiều khung theo thời gian: khung + logo được đè ở bước ghép cuối (video nền lặp lại nên không gắn sẵn vào nền được)
+        _ds_kl = khung_trong_lich(khung_lich)
+        if len(_ds_kl) == 1 and (khung_lich or {}).get('kieu') != 'moc' and not file_khung_ok:
+            file_khung_ok, khung_lich = _ds_kl[0], None
+            print(f"🖼️ [DỰ ÁN {safe_name}] 1 khung PNG suốt video -> vẽ sẵn vào video nền: {os.path.basename(file_khung_ok)}")
         dung_lich_khung = bool(khung_trong_lich(khung_lich))
         logo_cuoi = ""
         if dung_lich_khung:
@@ -11846,6 +14070,13 @@ def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, d
         elif khung_lich:
             print(f"⚠️ [DỰ ÁN {safe_name}] Không tìm thấy file khung nào trong lịch khung, bỏ qua.")
 
+        tt_nen_cfg, tt_nen = [v for v in tt_co(cfg_tt) if v.get('khi', 'suot') != 'doan'], []
+        if tt_nen_cfg:
+            try:
+                print(f"🌸 [DỰ ÁN {safe_name}] Vẽ sẵn {len(tt_nen_cfg)} nhãn dán suốt video vào video nền: " + ', '.join(tt_ten(v) for v in tt_nen_cfg))
+                tt_nen = chuan_bi_tt(tt_nen_cfg, w, h, chung_fps, 0.0, 9e9, project_temp, 'ttn') or []
+            except Exception: print(f"⚠️ [DỰ ÁN {safe_name}] Không dựng được nhãn dán để vẽ vào nền -> ghép ở bước cuối như cũ:\n{traceback.format_exc()[-300:]}"); tt_nen = []
+        if not tt_nen: tt_nen_cfg = []
         T = tg_hieu_ung
         seg_durs_est = []
         for seg in segments:
@@ -11865,11 +14096,13 @@ def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, d
         else:
             print(f"🎬 [DỰ ÁN {safe_name}] Gộp {len(segments)} đoạn thành 1 video nền (hiệu ứng: {hieu_ung})...")
         stage_video = _stage_status(update_status_func, _map(5), _map(65))
+        kv_gio_ma = next((m for m in (hieu_ung_video or []) if HIEU_UNG_VIDEO.get(m, ('', ''))[1] == 'kv' and kv_co_gio(m, w, h)), None)
+        if kv_gio_ma: print(f"⏱️ [DỰ ÁN {safe_name}] Giờ chạy / thanh tiến trình trong khung sẽ chạy theo từng bài nhạc")
         if che_do_video == 'xuyen_suot':
             # Dựng 1 "đơn vị lặp" có chuyển cảnh ngay điểm nối đầu-cuối, sau đó lặp bằng concat copy -> rất nhanh
-            phoi_dur = _dung_nen((ds_video_hop_le, True, target_size, chung_fps, v_speed, hieu_ung, T, ''.join(cl_nen), cl_nen.nhanh, cl_nen.tam, file_khung_ok, file_logo if file_logo_ok else '', logo_pos, logo_size, bo_cuc, hieu_ung_video), safe_name, lambda: build_phoi_video([{"path": ds_video_hop_le[0], "trim": None}], target_size, chung_fps, v_speed, hieu_ung, T, F_PHOI, cl_nen, stage_video, index, safe_name, file_khung_ok, loop_mode=True, file_logo=file_logo_ok, logo_pos=logo_pos, logo_size=logo_size, bo_cuc=bo_cuc, hieu_ung_video=hieu_ung_video), F_PHOI, safe_name)
+            phoi_dur = _dung_nen((ds_video_hop_le, True, target_size, chung_fps, v_speed, hieu_ung, T, ''.join(cl_nen), cl_nen.nhanh, cl_nen.tam, file_khung_ok, file_logo if file_logo_ok else '', logo_pos, logo_size, bo_cuc, hieu_ung_video, repr(tt_nen_cfg)), safe_name, lambda: build_phoi_video([{"path": ds_video_hop_le[0], "trim": None}], target_size, chung_fps, v_speed, hieu_ung, T, F_PHOI, cl_nen, stage_video, index, safe_name, file_khung_ok, loop_mode=True, file_logo=file_logo_ok, logo_pos=logo_pos, logo_size=logo_size, bo_cuc=bo_cuc, hieu_ung_video=hieu_ung_video, file_dau=F_PHOI[:-4] + '_dau.mp4', kv_bo_gio=bool(kv_gio_ma), tt_nen=tt_nen), F_PHOI, safe_name)
         else:
-            phoi_dur = _dung_nen((ds_video_hop_le, False, target_size, chung_fps, v_speed, hieu_ung, T, ''.join(cl_nen), cl_nen.nhanh, cl_nen.tam, file_khung_ok, file_logo if file_logo_ok else '', logo_pos, logo_size, bo_cuc, hieu_ung_video), safe_name, lambda: build_phoi_video(segments, target_size, chung_fps, v_speed, hieu_ung, T, F_PHOI, cl_nen, stage_video, index, safe_name, file_khung_ok, file_logo=file_logo_ok, logo_pos=logo_pos, logo_size=logo_size, bo_cuc=bo_cuc, hieu_ung_video=hieu_ung_video), F_PHOI, safe_name)
+            phoi_dur = _dung_nen((ds_video_hop_le, False, target_size, chung_fps, v_speed, hieu_ung, T, ''.join(cl_nen), cl_nen.nhanh, cl_nen.tam, file_khung_ok, file_logo if file_logo_ok else '', logo_pos, logo_size, bo_cuc, hieu_ung_video, repr(tt_nen_cfg)), safe_name, lambda: build_phoi_video(segments, target_size, chung_fps, v_speed, hieu_ung, T, F_PHOI, cl_nen, stage_video, index, safe_name, file_khung_ok, loop_mode=True, file_logo=file_logo_ok, logo_pos=logo_pos, logo_size=logo_size, bo_cuc=bo_cuc, hieu_ung_video=hieu_ung_video, file_dau=F_PHOI[:-4] + '_dau.mp4', kv_bo_gio=bool(kv_gio_ma), tt_nen=tt_nen), F_PHOI, safe_name)
         print(f"✅ [DỰ ÁN {safe_name}] Dựng xong video nền, thời lượng {phoi_dur:.1f}s")
         gc.collect()
 
@@ -11922,7 +14155,9 @@ def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, d
                     print(f"⚠️ [DỰ ÁN {safe_name}] Không tạo được chuyển cảnh Outro, dùng cắt thẳng.")
 
         # Bridge đã chứa sẵn 1 lượt video nền, nên tính thời lượng cố định theo file thực tế rồi mới tính số vòng lặp ở giữa
-        fixed = (bridge_in_dur if bridge_in_ok else (thoi_gian_intro_seq if co_intro else 0)) + \
+        F_DAU = F_PHOI[:-4] + '_dau.mp4'; co_dau = not bridge_in_ok and os.path.exists(F_DAU) and os.path.getsize(F_DAU) > 0
+        dau_dur = get_video_duration(F_DAU) if co_dau else 0.0
+        fixed = dau_dur + (bridge_in_dur if bridge_in_ok else (thoi_gian_intro_seq if co_intro else 0)) + \
                 (bridge_out_dur if bridge_out_ok else (thoi_gian_outro_seq if co_outro else 0))
         remaining = tong_thoi_gian_nhac - fixed
         mid_loops = math.ceil(remaining / phoi_dur) if (phoi_dur > 0 and remaining > 0) else 0
@@ -11933,6 +14168,7 @@ def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, d
         with open(F_LOOP, "w", encoding="utf-8") as f:
             if bridge_in_ok: f.write(f"file '{_p(F_BRIDGE_IN)}'\n")
             elif co_intro: f.write(f"file '{_p(F_INTRO_TAM)}'\n")
+            if co_dau: f.write(f"file '{_p(F_DAU)}'\n")
             for _ in range(mid_loops): f.write(f"file '{_p(F_PHOI)}'\n")
             if bridge_out_ok: f.write(f"file '{_p(F_BRIDGE_OUT)}'\n")
             elif co_outro: f.write(f"file '{_p(F_OUTRO_TAM)}'\n")
@@ -12018,21 +14254,28 @@ def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, d
                 song_nguon, nhip_lop, ly_do_khong_song = None, [], str(e)[:80]
                 print(f"⚠️ [DỰ ÁN {safe_name}] Không vẽ được sóng nhạc, xuất video không có sóng:\n{traceback.format_exc()[-600:]}")
         sub_goi, tt_goi = None, None
-        if tt_co(cfg_tt):
+        tt_cuoi = [v for v in tt_co(cfg_tt) if not tt_nen_cfg or v.get('khi', 'suot') == 'doan']
+        if tt_cuoi:
             try:
-                print(f"🌸 [DỰ ÁN {safe_name}] Đang dựng {len(tt_co(cfg_tt))} nhãn dán trang trí: " + ', '.join(tt_ten(v) for v in tt_co(cfg_tt)))
-                tt_goi = chuan_bi_tt(cfg_tt, w, h, chung_fps, khoang_vb[0], khoang_vb[1], project_temp, 'tt') or None
+                print(f"🌸 [DỰ ÁN {safe_name}] Đang dựng {len(tt_cuoi)} nhãn dán trang trí: " + ', '.join(tt_ten(v) for v in tt_cuoi))
+                tt_goi = chuan_bi_tt(tt_cuoi, w, h, chung_fps, khoang_vb[0], khoang_vb[1], project_temp, 'tt') or None
             except Exception: print(f"⚠️ [DỰ ÁN {safe_name}] Không dựng được nhãn dán trang trí:\n{traceback.format_exc()[-400:]}")
         if sub_co(cfg_sub):
             try:
                 sub_goi = chuan_bi_sub(cfg_sub, w, h, chung_fps, khoang_vb[0], khoang_vb[1], project_temp, 'sub', file_logo)
-                if sub_goi: print(f"🔔 [DỰ ÁN {safe_name}] Nút subscribe '{KIEU_SUB[cfg_sub['kieu']][0]}' hiện {sub_goi['so']} lần")
+                if sub_goi: print(f"🔔 [DỰ ÁN {safe_name}] Nút subscribe '{KIEU_SUB[cfg_sub['kieu']][0]}' hiện {'suốt video' if sub_goi.get('suot') else ('rồi ẩn liên tục' if sub_goi.get('vong') else str(sub_goi['so']) + ' lần')}")
                 else: print(f"⚠️ [DỰ ÁN {safe_name}] Video quá ngắn nên không hiện nút subscribe.")
             except Exception: print(f"⚠️ [DỰ ÁN {safe_name}] Không dựng được nút subscribe:\n{traceback.format_exc()[-400:]}")
         if ds_vb and not vb_lop:      # phân tích nhạc lỗi: vẫn giữ chữ, chỉ bỏ phần đập theo nhịp thật
             try: vb_lop = tao_van_ban(ds_vb, w, h, tong_thoi_gian_nhac, project_temp, khoang=khoang_vb)
             except Exception: print(f"⚠️ [DỰ ÁN {safe_name}] Không dựng được văn bản:\n{traceback.format_exc()[-400:]}")
-        lop_nhac = bool(song_nguon or nhip_lop or vb_lop or khung_lop or sub_goi or tt_goi)
+        kv_gio_goi = None
+        if kv_gio_ma:
+            moc_, bai_ = 0.0, []
+            for bai in ds_audio_thu_tu:
+                dd_ = do_dai_chinh_xac(bai); bai_.append((moc_, dd_)); moc_ += dd_
+            kv_gio_goi = {'ma': kv_gio_ma, 'w': w, 'h': h, 'fps': chung_fps, 'bai': bai_, 't0': kt0, 't1': kt1 if co_outro else 9e9}
+        lop_nhac = bool(song_nguon or nhip_lop or vb_lop or khung_lop or sub_goi or tt_goi or kv_gio_goi)
 
         def _dung_cuoi(dich, ass):
             """Dựng lại video cuối với sóng nhạc / hiệu ứng nhịp / lời. Sóng lỗi thì thử lại chỉ với lời. Trả về True nếu ra file."""
@@ -12040,19 +14283,19 @@ def render_du_an_cach_ly(ten_file_xuat, ds_video, ds_nhac_hay, ds_nhac_thuong, d
             nhan_buoc = " + ".join([t for t, c in (("khung", khung_lop), ("sóng nhạc", song_nguon or nhip_lop), ("subscribe", sub_goi), ("trang trí", tt_goi), ("văn bản", vb_lop), ("lời", ass)) if c])
             def _on(ten, pct): stage_final(index, f"Ghép {nhan_buoc} - {ten}", "pink-400", pct)
             font_loi = (cfg_loi or {}).get('font') if ass else ''
-            if (tt_goi or vb_lop) and not (ass or song_nguon or nhip_lop or khung_lop or sub_goi):
+            if (tt_goi or vb_lop) and not (ass or song_nguon or nhip_lop or khung_lop or sub_goi or kv_gio_goi):
                 try:
                     if _ghep_theo_vong(F_LOOP, F_NHAC_TAM, F_PHOI, project_temp, dich, chat_luong, do_dai_chinh_xac(F_NHAC_TAM) or du_kien_tong_dur, chung_fps, tt_goi, vb_lop, ds_vb if vb_lop else [], khoang_vb, _on, safe_name): return True
                 except Exception: print(f"ℹ️ [{safe_name}] Ghép theo vòng lỗi -> dựng toàn bộ:\n{traceback.format_exc()[-400:]}")
             if lop_nhac:
                 if ghep_loi_vao_video(F_LOOP, F_NHAC_TAM, ass, project_temp, dich, chat_luong, flags, du_kien_tong_dur, _on, safe_name, font_loi,
-                                      song=song_nguon, nhip=nhip_lop, so_khung=so_khung, kich_thuoc=(w, h), fps_song=fps_song, van_ban=vb_lop, khung=khung_lop, chan_loi=chan_loi, sub=sub_goi, fps_ra=chung_fps, trang_tri=tt_goi):
+                                      song=song_nguon, nhip=nhip_lop, so_khung=so_khung, kich_thuoc=(w, h), fps_song=fps_song, van_ban=vb_lop, khung=khung_lop, chan_loi=chan_loi, sub=sub_goi, fps_ra=chung_fps, trang_tri=tt_goi, kv_gio=kv_gio_goi):
                     if song_nguon and song_nguon.loi: ly_do_khong_song = song_nguon.loi
                     return True
                 ly_do_khong_song = "ghép lỗi, xem log.txt"
                 if vb_lop and (song_nguon or nhip_lop):      # thử lại không có sóng, vẫn giữ chữ
-                    if ghep_loi_vao_video(F_LOOP, F_NHAC_TAM, ass, project_temp, dich, chat_luong, flags, du_kien_tong_dur, _on, safe_name, font_loi, van_ban=vb_lop, khung=khung_lop, kich_thuoc=(w, h), chan_loi=chan_loi, sub=sub_goi, fps_ra=chung_fps, trang_tri=tt_goi): return True
-            return bool(ass or khung_lop or sub_goi or tt_goi) and ghep_loi_vao_video(F_LOOP, F_NHAC_TAM, ass, project_temp, dich, chat_luong, flags, du_kien_tong_dur, _on, safe_name, font_loi, khung=khung_lop, kich_thuoc=(w, h), chan_loi=chan_loi, sub=sub_goi, fps_ra=chung_fps, trang_tri=tt_goi)
+                    if ghep_loi_vao_video(F_LOOP, F_NHAC_TAM, ass, project_temp, dich, chat_luong, flags, du_kien_tong_dur, _on, safe_name, font_loi, van_ban=vb_lop, khung=khung_lop, kich_thuoc=(w, h), chan_loi=chan_loi, sub=sub_goi, fps_ra=chung_fps, trang_tri=tt_goi, kv_gio=kv_gio_goi): return True
+            return bool(ass or khung_lop or sub_goi or tt_goi or kv_gio_goi) and ghep_loi_vao_video(F_LOOP, F_NHAC_TAM, ass, project_temp, dich, chat_luong, flags, du_kien_tong_dur, _on, safe_name, font_loi, khung=khung_lop, kich_thuoc=(w, h), chan_loi=chan_loi, sub=sub_goi, fps_ra=chung_fps, trang_tri=tt_goi, kv_gio=kv_gio_goi)
 
         da_ghep_loi = False
         xuat_hai_ban = bool(loi_ok and cfg_loi and cfg_loi.get('xuat_ca_hai'))
@@ -12222,7 +14465,7 @@ import time, json, hashlib, asyncio, webbrowser, copy
 import urllib.request
 from urllib.parse import urljoin
 
-APP_VERSION = "9.3.5"
+APP_VERSION = "9.4.0"
 # Link tới file version.json trên mạng (xem hướng dẫn: GitHub raw / hosting bất kỳ, phải là HTTPS)
 UPDATE_URL = "https://raw.githubusercontent.com/duongcamphong/renstudio/main/version.json"
 LAUNCHER_VERSION = int(os.environ.get('RSP_LAUNCHER_VERSION', '999'))   # 999 = chạy từ mã nguồn
@@ -12353,7 +14596,7 @@ def tinh_handles(bc, vi_tri_loi, co_chu, show_loi, logo_file, logo_pos, logo_siz
 def bo_cuc_tu_bc(bc):
     lg, kh = bc.get('logo'), bc.get('khung') or [50.0, 50.0, 100.0]
     return {'logo_tuy_chinh': lg is not None, 'logo_x': float(lg[0]) if lg else 90.0, 'logo_y': float(lg[1]) if lg else 10.0,
-            'khung_x': float(kh[0]), 'khung_y': float(kh[1]), 'khung_scale': float(kh[2])}
+            'khung_x': float(kh[0]), 'khung_y': float(kh[1]), 'khung_scale': float(kh[2]), 'logo_xoay': bc.get('logo_xoay') or 'khong'}
 
 def ap_bc_vao_song(cfg, bc):
     """Ghi vị trí / cỡ kéo thả vào cấu hình sóng nhạc (chưa kéo thì dùng mặc định của từng kiểu)."""
@@ -12500,6 +14743,12 @@ def main_page():
               }
             }
           }
+          function apXoay(e, d){
+            if(!document.getElementById('rsp-xoay-css')){ var c = document.createElement('style'); c.id = 'rsp-xoay-css'; c.textContent = '@keyframes rspXoay{from{rotate:0deg}to{rotate:360deg}}@keyframes rspLac{from{rotate:-17deg}to{rotate:17deg}}'; document.head.appendChild(c); }
+            var a = {dia_than:'rspXoay 2.4s linear infinite', dia_tron:'rspXoay 4s linear infinite', xoay_cham:'rspXoay 12s linear infinite', xoay_nhanh:'rspXoay 4s linear infinite', lac:'rspLac 1.25s ease-in-out infinite alternate'}[d.xoay] || '';
+            if(e.style.animation !== a) e.style.animation = a;
+            e.style.transformOrigin = a ? '0 0' : '';      // lớp đặt bằng translate(-50%,-50%): tâm hình nằm ở góc 0 0 của khung -> quay quanh đúng tâm logo
+          }
           window.rspLop = function(id, ds){
             var pn = P[id] || (P[id] = {cfg:null, H:{}}), st = stageEl(id); if(!st) return; pn.L = pn.L || {};
             if(pn.st !== st){ pn.st = st; pn.L = {}; st.innerHTML = ''; }
@@ -12507,12 +14756,12 @@ def main_page():
             ds.forEach(function(d, z){
               var m = d.u !== undefined ? 'u' + d.u : d.k; if(d.cho){ co[m] = 1; return; }      // lớp đang dựng: giữ lớp cũ
               var L = pn.L[m] || (pn.L[m] = {d:d, el:null}); co[m] = 1;
-              if(L.url === d.url){ (L.cho ? (L.dm = d) : (L.d = d)); [L.el, L.cho, L.hop].forEach(function(e){ if(e) e.style.zIndex = z*2+1; }); return; }
+              if(L.url === d.url){ (L.cho ? (L.dm = d) : (L.d = d)); [L.el, L.cho].forEach(function(e){ if(e) apXoay(e, d); }); [L.el, L.cho, L.hop].forEach(function(e){ if(e) e.style.zIndex = z*2+1; }); return; }
               if(L.cho) L.cho.remove();
               L.url = d.url; L.dm = d; if(!L.el) L.d = d;
               var e = document.createElement(d.loai === 'v' ? 'video' : 'img'); L.cho = e;
               e.style.cssText = 'position:absolute;max-width:none;object-fit:fill;pointer-events:' + (d.nam ? 'auto;cursor:grab;touch-action:none' : 'none') + ';user-select:none;visibility:hidden;z-index:' + (z*2+1);
-              e.draggable = false; e.className = 'rsp-lop'; e.setAttribute('data-k', m);
+              e.draggable = false; e.className = 'rsp-lop'; e.setAttribute('data-k', m); apXoay(e, d);
               var xong = function(){      // lớp mới tải xong mới thay lớp cũ nên hình không bị nháy
                 if(L.cho !== e) return; if(L.el) L.el.remove(); L.el = e; L.cho = null; L.d = L.dm; e.style.visibility = 'inherit'; layout(id);
                 if(d.nhip){ var w = wrapEl(id), b = w && w.querySelector('video:not(.rsp-lop)'); try { if(b && b.duration && e.duration) e.currentTime = b.currentTime % e.duration; } catch(_){} }
@@ -12986,6 +15235,14 @@ setInterval(function(){ var c = document.querySelector('.rsp-log .q-scrollarea__
             mt = ui.label(mo_ta).classes('muc-mt')
         return td, mt
 
+    ui.add_head_html('''<script>
+(function(){ if (window.rspDong) return; window.rspDong = 1;
+  document.addEventListener('mouseover', function(e){ var c = e.target.closest && e.target.closest('.cursor-pointer'); if (!c) return;
+    c.querySelectorAll('img[data-dong]').forEach(function(t){ if (!t.dataset.tinh) t.dataset.tinh = t.getAttribute('src'); if (t.getAttribute('src') !== t.dataset.dong) t.setAttribute('src', t.dataset.dong); }); });
+  document.addEventListener('mouseout', function(e){ var c = e.target.closest && e.target.closest('.cursor-pointer'); if (!c || (e.relatedTarget && c.contains(e.relatedTarget))) return;
+    c.querySelectorAll('img[data-dong]').forEach(function(t){ if (t.dataset.tinh) t.setAttribute('src', t.dataset.tinh); }); });
+})();
+</script>''')
     ui.add_head_html('<style>' + ANH_MAU_CSS + '</style>'); ui.add_head_html('<style id="rsp-mau">' + css_mau_gd(doc_mau_gd()) + '</style>')
     try: ti_le_keo = float(open(os.path.join(os.path.dirname(os.path.abspath(PREVIEW_DIR)), 'be_rong.txt')).read())
     except Exception: ti_le_keo = 0.0
@@ -13154,7 +15411,7 @@ setInterval(function(){ var c = document.querySelector('.rsp-log .q-scrollarea__
                             c = co_hang(k); hang.classes(replace='hang-file' + (' hang-co' if c else '') + (' hang-chinh' if k == 'video_auto' else ''))
                             for n_ in nut: n_.set_visibility(c)
                         n_i = len(app_state.get('ds_intro') or []); hang_intro.set_visibility(n_i > 1); gc_intro.set_visibility(n_i > 0)
-                        o_khung.set_visibility(co_hang('khung')); hang_logo.set_visibility(co_hang('logo')); [e_.set_visibility(so_video() > 1) for e_ in (lbl_nhieu, hang_che_do)]; lbl_mode_hint.set_visibility(False)
+                        o_khung.set_visibility(co_hang('khung')); hang_logo.set_visibility(co_hang('logo')); hang_logo2.set_visibility(co_hang('logo')); [e_.set_visibility(so_video() >= 1) for e_ in (lbl_nhieu, hang_che_do)]; lbl_nhieu.text = 'Bạn chọn nhiều video, muốn làm thế nào?' if so_video() > 1 else 'Bạn chọn 1 video, muốn làm thế nào?'; lbl_mode_hint.set_visibility(False)
                         btn_doi_chieu.set_visibility(co_hang('nhac_chuan') and co_hang('nhac_hay'))
                     def _reset_row(key):
                         if key in row_refs:
@@ -13607,6 +15864,12 @@ setInterval(function(){ var c = document.querySelector('.rsp-log .q-scrollarea__
                                           on_change=lambda e: app_state.__setitem__('logo_pos', e.value or 'tr')).props('dark outlined dense').classes('grow basis-0 min-w-0')
                                 num_logo_size = ui.number('Cỡ logo (% bề ngang)', value=app_state.get('logo_size', 12), min=3, max=50, step=1, format='%.0f',
                                           on_change=lambda e: app_state.__setitem__('logo_size', e.value or 12)).props('dark outlined dense').classes('w-[150px] shrink-0')
+                            hang_logo2 = ui.row().classes('w-full items-center gap-2 o-kem')
+                            with hang_logo2:
+                                def _doi_logo_xoay(e):
+                                    bc_state['logo_xoay'] = e.value or 'khong'
+                                    ui.notify('Logo: ' + LOGO_XOAY.get(e.value or 'khong', ''), position='top', timeout=1800)
+                                sel_logo_xoay = ui.select(LOGO_XOAY, value=bc_state.get('logo_xoay') or 'khong', label='Logo xoay hay đứng yên', on_change=_doi_logo_xoay).props('dark outlined dense').classes('grow basis-0 min-w-0')
                         with nhom('Chọn nhạc', 'Chọn thư mục chứa bài hát. Có 1 loại là đủ, không cần chọn hết.') as muc['the'][('nhac',)]:
                             media_row('Nhạc Chuẩn', 'nhac_chuan', 'music_note', True)
                             media_row('Nhạc Ưu Tiên', 'nhac_hay', 'library_music', True)
@@ -13908,7 +16171,7 @@ var t = e.scrollWidth; if (t > e.clientWidth) e.style.fontSize = Math.max(11, Ma
 
                 # ---------- NHÃN DÁN SÓNG NHẠC / HIỆU ỨNG / CHUYỂN TIẾP ----------
                 with ui.card().classes('w-full muc-the the-cao') as muc['the'][('fx',)]:
-                    fx = {'tab': 'song', 'loai': 'Tất cả', 'song': None, 'song2': None, 'hu': [], 'url': {}, 'img': {}, 'dang_nap': set(), 'vb': [vb_mac_dinh(0)], 'vb_i': 0, 'vb_loai': 'Tất cả mẫu', 'vb_khoa': False, 'sub': sub_mac_dinh(), 'tt': [], 'tt_i': 0, 'tt_loai': 'Tất cả', 'tt_khoa': False, 'nd_loai': 'Sóng nhạc'}
+                    fx = {'tab': 'song', 'loai': 'Tất cả', 'song': None, 'song2': None, 'hu': [], 'kv_chu': {}, 'url': {}, 'img': {}, 'dang_nap': set(), 'vb': [vb_mac_dinh(0)], 'vb_i': 0, 'vb_loai': 'Tất cả mẫu', 'vb_khoa': False, 'sub': sub_mac_dinh(), 'tt': [], 'tt_i': 0, 'tt_loai': 'Tất cả', 'tt_khoa': False, 'nd_loai': 'Sóng nhạc'}
                     VB_MUC = {'Hiệu ứng vào': 'vb_vao', 'Hiệu ứng lặp': 'vb_lap', 'Hiệu ứng ra': 'vb_ra'}
                     VB_KHOA = {'vb_mau': 'mau_chu', 'vb_vao': 'vao', 'vb_lap': 'lap', 'vb_ra': 'ra'}
                     TAB_FX = {'van_ban': ('Văn bản', 'title'), 'song': ('Nhãn dán', 'graphic_eq'), 'tt': ('Trang trí', 'local_florist'), 'hieu_ung': ('Hiệu ứng', 'auto_awesome'), 'chuyen': ('Chuyển tiếp', 'compare_arrows')}
@@ -13941,7 +16204,10 @@ var t = e.scrollWidth; if (t > e.clientWidth) e.style.fontSize = Math.max(11, Ma
                         return sel_hieu_ung.value == ma
 
                     def _gan_anh(el, url):
-                        el._props.__setitem__('src', url) or el.update()
+                        t_ = anh_tinh_cua(url)
+                        if t_: el._props['src'] = t_; el._props['data-dong'] = url      # rê chuột vào mới chạy (xem đoạn JS rspDong)
+                        else: el._props['src'] = url
+                        el.update()
 
                     MO_TA_FX = {'van_ban': 'Tối đa 4 lớp chữ, mỗi lớp có mẫu và hiệu ứng riêng', 'song': 'Sóng nhạc nhảy theo bài hát và nút Subscribe', 'tt': 'Hình động trang trí, dùng cùng lúc tối đa 12 cái', 'hieu_ung': 'Chọn tối đa 3 hiệu ứng phủ lên video nền', 'chuyen': 'Cách nối giữa các video nền, intro và outro'}
                     fx['vb_the'] = 'mau'
@@ -14082,6 +16348,11 @@ var t = e.scrollWidth; if (t > e.clientWidth) e.style.fontSize = Math.max(11, Ma
                     with o_dang: o_chinh = ui.expansion('Chỉnh thêm', icon='tune').classes('w-full').props('dense dark')
                     with hang_dung: lbl_fx = ui.label('').classes('o-ten-dung')
                     with hang_dung: nut_bo = ui.button('Bỏ', icon='close', color=None, on_click=lambda: bo_dang_dung()).props('flat no-caps dense').classes('nut-bo')
+                    with o_dang: hang_bo_song = ui.row().classes('w-full gap-2')
+                    with hang_bo_song:
+                        nut_bo_s1 = ui.button('Xoá sóng 1', icon='delete', color=None, on_click=lambda: xoa_song(1)).props('unelevated no-caps dense').classes('btn-phu px-3 grow basis-0 min-w-0')
+                        nut_bo_s2 = ui.button('Xoá sóng 2', icon='delete', color=None, on_click=lambda: xoa_song(2)).props('unelevated no-caps dense').classes('btn-phu px-3 grow basis-0 min-w-0')
+                    hang_bo_song.set_visibility(False)
                     # ---------- Thiết lập nhãn dán trang trí đang chọn ----------
                     with o_chinh: pan_tt = ui.column().classes('w-full gap-2')
                     with pan_tt:
@@ -14144,7 +16415,7 @@ var t = e.scrollWidth; if (t > e.clientWidth) e.style.fontSize = Math.max(11, Ma
                     # ---------- Thiết lập nút subscribe ----------
                     def _ghi_sub(k, v):
                         fx['sub'][k] = v
-                        if k == 'khi': num_sub_moi.set_visibility(v == 'lap')
+                        if k == 'khi': num_sub_hien.set_visibility(v != 'suot')
                     with o_chinh: pan_sub = ui.column().classes('w-full gap-2')
                     with pan_sub:
                         with ui.row().classes('w-full gap-2'):
@@ -14153,8 +16424,7 @@ var t = e.scrollWidth; if (t > e.clientWidth) e.style.fontSize = Math.max(11, Ma
                             ui.select(VB_MAU_CHU, value='', label='Màu nút', on_change=lambda e: _ghi_sub('mau', e.value or '')).props('dark outlined dense').classes('grow basis-[100px] min-w-0')
                         with ui.row().classes('w-full gap-2'):
                             ui.select(SUB_KHI, value='lap', label='Hiện lúc nào', on_change=lambda e: _ghi_sub('khi', e.value or 'lap')).props('dark outlined dense').classes('grow basis-[140px] min-w-0')
-                            num_sub_moi = ui.number('Cứ cách (giây)', value=60, min=5, max=7200, step=5, format='%.0f', on_change=lambda e: _ghi_sub('moi', float(e.value)) if e.value else None).props('dark outlined dense').classes('grow basis-[90px] min-w-0')
-                            ui.number('Mỗi lần hiện (giây)', value=5, min=3, max=20, step=1, format='%.0f', on_change=lambda e: _ghi_sub('hien', float(e.value)) if e.value else None).props('dark outlined dense').classes('grow basis-[100px] min-w-0')
+                            num_sub_hien = ui.number('Mỗi lần hiện (giây)', value=5, min=3, max=20, step=1, format='%.0f', on_change=lambda e: _ghi_sub('hien', float(e.value)) if e.value else None).props('dark outlined dense').classes('grow basis-[100px] min-w-0')
                             num_sub_co = ui.number('Cỡ %', value=30, min=4, max=100, step=2, format='%.0f', on_change=lambda e: _co_sub(e.value)).props('dark outlined dense').classes('grow basis-[70px] min-w-0')
                         with ui.row().classes('w-full gap-2 items-center flex-nowrap'):
                             sel_sub_anh = ui.select(SUB_ANH, value='logo', label='Ảnh trong thẻ kênh', on_change=lambda e: _doi_sub_anh(e.value)).props('dark outlined dense').classes('w-[180px] shrink-0')
@@ -14195,14 +16465,36 @@ var t = e.scrollWidth; if (t > e.clientWidth) e.style.fontSize = Math.max(11, Ma
                             ui.notify(f"Sóng nhạc: {HUONG_SONG.get(e.value, '')}. Bấm Xem trước để thấy.", position='top', timeout=2500)
                         sel_song_huong = ui.select(HUONG_SONG, value='ngang', label='Hướng sóng nhạc', on_change=_doi_huong_song).classes('grow basis-[200px] min-w-0').props('dark outlined dense')
                     with o_dang: row_chuyen = ui.row().classes('w-full gap-2')
+                    with o_dang: row_kv = ui.column().classes('w-full gap-2')
+                    def _kv_dang(): return next((m for m in fx['hu'] if m in KHUNG_VIDEO), None)
+                    def _kv_go(e=None):
+                        m = _kv_dang()
+                        if not m or fx.get('_kv_nap'): return
+                        fx['kv_chu'][m] = [inp_kv_t.value or '', inp_kv_p.value or '']
+                    with row_kv:
+                        lbl_kv = ui.label('Chữ trên khung').classes('nhan-muc')
+                        inp_kv_t = ui.input('Tiêu đề', on_change=_kv_go).props('dark outlined dense clearable').classes('w-full')
+                        inp_kv_p = ui.input('Chữ phụ', on_change=_kv_go).props('dark outlined dense clearable').classes('w-full')
+                        ui.label('Video của bạn nằm trong khung, nền mờ phía sau lấy từ chính video đó. Sóng nhạc, nhãn dán vẫn đặt chồng lên được.').classes('goi-y text-[11px] text-slate-500 leading-snug')
+                    row_kv.set_visibility(False)
+                    def _kv_nap():
+                        m = _kv_dang()
+                        if not m: return
+                        d_ = KHUNG_VIDEO[m]; t_, p_ = fx['kv_chu'].get(m) or [d_[3], d_[4]]
+                        fx['_kv_nap'] = True
+                        try:
+                            lbl_kv.text = 'Chữ trên khung: ' + d_[0]
+                            inp_kv_t.props(f'label="{d_[1]}"'); inp_kv_t.value = t_
+                            inp_kv_p.set_visibility(bool(d_[2])); inp_kv_p.props(f'label="{d_[2] or "Chữ phụ"}"'); inp_kv_p.value = p_
+                        finally: fx['_kv_nap'] = False
                     with o_dang: lbl_fx_ghi_chu = ui.label('').classes('goi-y text-[11px] text-slate-500 leading-snug')
 
                     lbl_fx_ghi_chu.set_visibility(False)
                     def _cap_nhat_nhan_fx():
                         tab = fx['tab']
                         kho = _kho(tab)
-                        row_fx_song.set_visibility(kho == 'song' and bool(fx['song'])); row_fx_song2.set_visibility(kho == 'song' and bool(fx['song2'])); row_chuyen.set_visibility(tab == 'chuyen'); pan_sub.set_visibility(kho == 'sub' and bool(fx['sub']['kieu'])); co_ = {'song': bool(fx['song']), 'sub': bool(fx['sub']['kieu']), 'tt': bool(fx['tt']), 'hieu_ung': bool(fx['hu'])}.get(kho, False)
-                        hang_dung.set_visibility(co_); o_chinh.set_visibility(kho == 'tt' or (co_ and kho != 'hieu_ung')); pan_tt.set_visibility(kho == 'tt'); o_dang.set_visibility(co_ or kho in ('tt', 'chuyen'))
+                        row_kv.set_visibility(kho == 'hieu_ung' and bool(_kv_dang())); row_fx_song.set_visibility(kho == 'song' and bool(fx['song'])); row_fx_song2.set_visibility(kho == 'song' and bool(fx['song2'])); row_chuyen.set_visibility(tab == 'chuyen'); pan_sub.set_visibility(kho == 'sub' and bool(fx['sub']['kieu'])); co_ = {'song': bool(fx['song']), 'sub': bool(fx['sub']['kieu']), 'tt': bool(fx['tt']), 'hieu_ung': bool(fx['hu'])}.get(kho, False)
+                        hang_dung.set_visibility(co_); hai_song = kho == 'song' and bool(fx['song']) and bool(fx['song2']); hang_bo_song.set_visibility(hai_song); nut_bo.set_visibility(not hai_song); (setattr(nut_bo_s1, 'text', 'Xoá sóng 1: ' + KIEU_SONG[fx['song']]['ten']), setattr(nut_bo_s2, 'text', 'Xoá sóng 2: ' + KIEU_SONG[fx['song2']]['ten'])) if hai_song else None; o_chinh.set_visibility(kho == 'tt' or (co_ and kho != 'hieu_ung')); pan_tt.set_visibility(kho == 'tt'); o_dang.set_visibility(co_ or kho in ('tt', 'chuyen'))
                         for l, el in tt_el.items():
                             so = len(fx['tt']) if l == 'Đang dùng' else sum(1 for v in fx['tt'] if KIEU_TT.get(v['kieu'], {}).get('nhom') == l)
                             el.text = f'{l} ({so})' if so else l
@@ -14302,11 +16594,7 @@ var t = e.scrollWidth; if (t > e.clientWidth) e.style.fontSize = Math.max(11, Ma
                             if fx['sub']['kieu']: num_sub_co.value = KIEU_SUB[ma][2]
                         elif tab == 'song':
                             if fx['nd_loai'] == 'Subscribe': fx['nd_loai'] = 'Sóng nhạc'
-                            if ma == fx['song']:      # bỏ sóng 1 -> sóng 2 (nếu có) lên làm sóng 1
-                                fx['song'], fx['song2'] = fx['song2'], None
-                                bc_state['song'], bc_state['song_size'] = bc_state.get('song2'), bc_state.get('song2_size')
-                                bc_state['song2'] = bc_state['song2_size'] = None
-                                if fx['song']: sel_song_mau.value, sel_song_nhay.value, sel_song_huong.value = sel_song2_mau.value, sel_song2_nhay.value, sel_song2_huong.value
+                            if ma == fx['song']: return xoa_song(1)      # bỏ sóng 1 -> sóng 2 (nếu có) lên làm sóng 1
                             elif ma == fx['song2']: fx['song2'] = None; bc_state['song2'] = bc_state['song2_size'] = None
                             elif not fx['song']: fx['song'] = ma; bc_state['song_size'] = None
                             else:
@@ -14318,12 +16606,29 @@ var t = e.scrollWidth; if (t > e.clientWidth) e.style.fontSize = Math.max(11, Ma
                         elif tab == 'hieu_ung':
                             if ma is None: fx['hu'] = []
                             elif ma in fx['hu']: fx['hu'] = [m for m in fx['hu'] if m != ma]
+                            elif ma in KHUNG_VIDEO and any(m in KHUNG_VIDEO for m in fx['hu']):      # chỉ 1 khung video: đổi sang khung mới
+                                fx['hu'] = [ma if m in KHUNG_VIDEO else m for m in fx['hu']]
                             elif len(fx['hu']) >= 3:
                                 ui.notify('Tối đa 3 hiệu ứng cùng lúc. Hãy bỏ bớt 1 cái trước.', type='warning', position='top'); return
                             else: fx['hu'] = fx['hu'] + [ma]
+                            _kv_nap()
                         else:
                             sel_hieu_ung.value = ma      # ô "Chuyển cảnh" đổi -> tự vẽ lại lưới
                             return
+                        ve_fx()
+
+                    def xoa_song(n):
+                        if n == 2 or not fx['song2']:
+                            if n == 2: fx['song2'] = None; bc_state['song2'] = bc_state['song2_size'] = None
+                            else: fx['song'] = None; bc_state['song'] = bc_state['song_size'] = None
+                        else:      # xoá sóng 1 -> sóng 2 lên làm sóng 1, giữ nguyên chỗ đặt / cỡ / màu / hướng của nó
+                            vt, co = bc_state.get('song2'), bc_state.get('song2_size')
+                            fx['song'], fx['song2'] = fx['song2'], None
+                            sel_song_mau.value, sel_song_nhay.value, sel_song_huong.value = sel_song2_mau.value, sel_song2_nhay.value, sel_song2_huong.value
+                            bc_state['song'], bc_state['song_size'] = vt, co      # đặt lại sau khi đổi hướng (đổi hướng tự xoá chỗ đặt)
+                            bc_state['song2'] = bc_state['song2_size'] = None
+                        if fx['song']: n_song.value = float(bc_state.get('song_size') or KIEU_SONG[fx['song']]['rong'])
+                        ui.notify(f'Đã xoá sóng {n}.', position='top', timeout=1800)
                         ve_fx()
 
                     def nhan_doi_song():
@@ -15077,7 +17382,7 @@ var t = e.scrollWidth; if (t > e.clientWidth) e.style.fontSize = Math.max(11, Ma
                                 "che_do_nhac": che_do_nhac_dung,
                                 "chat_luong": sel_chat_luong.value,
                                 "cfg_loi": dict(cfg_loi) if cfg_loi else None,
-                                "cfg_song": lay_cfg_song(), "hieu_ung_video": chot_hieu_ung(fx['hu'] + loc_ds()), "van_ban": vb_co_chu(fx['vb']), "sub": sub_co(fx['sub']), "tt": tt_co(fx['tt']),
+                                "cfg_song": lay_cfg_song(), "hieu_ung_video": chot_hieu_ung(kv_gan_chu(fx['hu'], fx['kv_chu']) + loc_ds()), "van_ban": vb_co_chu(fx['vb']), "sub": sub_co(fx['sub']), "tt": tt_co(fx['tt']),
                                 "bia": None, "ds_bai": bia["ds_bai"],
                                 "trang_thai": "Chờ xử lý", "color": "slate-400", "progress": 0
                             }
@@ -15258,7 +17563,7 @@ var t = e.scrollWidth; if (t > e.clientWidth) e.style.fontSize = Math.max(11, Ma
                             khung = {'ds': khung_trong_lich(lich_), 'doi': lich_.get('doi'), 'tg_doi': lich_.get('tg_doi')} if lich_ else (app_state.get('ds_khung') or [''])[0]
                         text = inp_pv.value if cfg else ''
                         bc = lay_bo_cuc()
-                        cfg_s, hu = lay_cfg_song(), list(fx['hu']) + loc_ds()
+                        cfg_s, hu = lay_cfg_song(), kv_gan_chu(list(fx['hu']), fx['kv_chu']) + loc_ds()
                         vb = vb_co_chu(fx['vb'])
                         nhac = _nhac_xem_thu(app_state) if (cfg_s or hu or vb) else ''
                         sb, tt = sub_co(fx['sub']), tt_co(fx['tt'])
@@ -15797,4 +18102,9 @@ except Exception: pass
 app.add_static_files('/rsp_font', os.path.abspath(FONTS_DIR))
 app.add_static_files('/rsp_preview', os.path.abspath(PREVIEW_DIR))
 _ico = resource_path('icon.ico')
-ui.run(title="Render Studio Pro", port=8080, reload=False, dark=True, native=True, window_size=(1300, 850), favicon=_ico if os.path.exists(_ico) else None)
+_them_run = {}
+try:
+    import inspect as _insp
+    if 'reconnect_timeout' in _insp.signature(ui.run).parameters: _them_run['reconnect_timeout'] = 3600.0
+except Exception: pass
+ui.run(title="Render Studio Pro", port=8080, reload=False, dark=True, native=True, window_size=(1300, 850), favicon=_ico if os.path.exists(_ico) else None, **_them_run)
